@@ -16,7 +16,7 @@ MHL project of the four agents (Drogon, Three-Eyed Raven, Gendry and Samwell Tar
 | `<agent>/schema.sql` | SQLite schema of each agent (`drogon`, `raven`, `gendry`, `samwell`), idempotent; Drogon's is the single source of the API tables |
 | `<agent>/validate.mh` | Startup validation: the declaration of the agent's variables (`<Agent>Config`) and a workflow that only validates and exits |
 | `<agent>/*.test.mh` | Tests of the pure rule of `validate.mh` and of the schema constraints |
-| `VARIABLES.md` | Reference of the variables per agent: requiredness, format, unit, default, example and sensitivity |
+| `VARIABLES.md` | Reference of the variables per agent and of the API: requiredness, format, unit, default, example and sensitivity |
 | `tests/support.mh` | Test support: project root, temporary files, process `mhl run` (also with `env -i`, or with the variables in the `env:` option of `cmd.exec`) and search for values in the output and in the `--state-dir` |
 | `tests/configs.mh` | Valid test configurations of the four agents and generic checks of the declarations |
 | `tests/schemas.mh` | Expected tables and indexes per agent and insertion of test rows |

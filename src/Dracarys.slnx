@@ -1,0 +1,6 @@
+<Solution>
+  <Folder Name="/api/">
+    <Project Path="api/Dracarys.Api/Dracarys.Api.csproj" />
+    <Project Path="api/Dracarys.Api.Tests/Dracarys.Api.Tests.csproj" />
+  </Folder>
+</Solution>

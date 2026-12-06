@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!-- Dracarys HTTP API (F02-E02): Minimal APIs over Drogon's SQLite. -->
+  <PropertyGroup>
+    <RootNamespace>Dracarys.Api</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 11.0.0 brings SQLitePCLRaw 3.x; 10.0.0 brought SQLitePCLRaw.lib.e_sqlite3 2.1.11,
+         with NU1903 (GHSA-2m69-gcr7-jv3q). See F02-T01. -->
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Dracarys.Api.Tests" />
+  </ItemGroup>
+</Project>

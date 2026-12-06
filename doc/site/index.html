@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#110e14">
+  <meta name="description" content="Arquitetura, casos de uso e contrato da API do Dracarys, projeto de execução, correção assistida por IA e migração de automações .NET legadas.">
+  <title>Dracarys — Automações .NET legadas</title>
+  <link rel="icon" href="assets/dracarys-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
+</head>
+<body id="topo">
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+    <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 7v10m0-4h5a7 7 0 0 0 7-5"/></symbol>
+    <symbol id="i-tools" viewBox="0 0 24 24"><path d="M14 6a5 5 0 0 0-5.9 6L3.9 16.2a2.6 2.6 0 0 0 3.7 3.7l4.2-4.2A5 5 0 0 0 18 9.8l-3.4 3.4L11 9.6 14.4 6.2Z"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></symbol>
+    <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-14-2 18"/></symbol>
+    <symbol id="i-doc" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm8 0v5h5M8 12h7m-7 4h7"/></symbol>
+    <symbol id="i-graph" viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="5" rx="1"/><rect x="2.5" y="16" width="7" height="5" rx="1"/><rect x="14.5" y="16" width="7" height="5" rx="1"/><path d="M12 8v4m-6 4v-4h12v4"/></symbol>
+    <symbol id="i-issue" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4m0 4h.01"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m9 5 11 7-11 7V5Z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 5a1 1 0 0 0-1-1H6a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M4 17v4h16v-4"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14m-7-7v14"/></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.86c-2.8.61-3.39-1.19-3.39-1.19-.46-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.9 1.53 2.34 1.1 2.91.84.09-.65.35-1.1.63-1.35-2.23-.25-4.57-1.12-4.57-4.95 0-1.09.39-1.99 1.03-2.69-.11-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.03a9.55 9.55 0 0 1 5 0c1.91-1.3 2.75-1.03 2.75-1.03.55 1.38.21 2.4.1 2.65.64.7 1.03 1.6 1.03 2.69 0 3.84-2.34 4.69-4.58 4.94.36.31.68.92.68 1.85v2.77c0 .27.18.58.69.48A10 10 0 0 0 12 2Z"/></symbol>
+  </svg>
+
+  <a class="skip-link" href="#conteudo">Pular para o conteúdo</a>
+  <header class="header">
+    <div class="wrap header-inner">
+      <a class="brand" href="#topo" aria-label="Dracarys, início">
+        <img src="assets/dracarys-mark.svg" width="36" height="36" alt="">
+        <span>Dracarys</span>
+      </a>
+      <nav aria-label="Navegação principal">
+        <a href="#arquitetura">Arquitetura</a>
+        <a href="#casos">Casos de uso</a>
+        <a href="#api">API</a>
+      </nav>
+      <a class="button button-small button-quiet" href="https://github.com/mh-language/dracarys"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg>GitHub</a>
+    </div>
+  </header>
+
+  <main id="conteudo">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="wrap hero-inner">
+        <div class="hero-visual" aria-hidden="true">
+          <img src="assets/dracarys-hero.webp" width="1536" height="1024" alt="" fetchpriority="high">
+          <span class="spark spark-one"></span>
+          <span class="spark spark-two"></span>
+          <span class="spark spark-three"></span>
+        </div>
+        <div class="hero-copy">
+          <a class="project-status" href="#estado"><span></span>Projeto em desenvolvimento</a>
+          <h1 id="hero-title">Novo fôlego para<br><em>automações .NET.</em></h1>
+          <p>Execute automações legadas, prepare correções com IA para revisão humana e migre do .NET Framework para o .NET moderno.</p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="#arquitetura"><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg>Explorar arquitetura</a>
+            <a class="button button-quiet" href="#api"><svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg>Ver contrato da API</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="stack" aria-label="Tecnologias do projeto">
+      <ul class="wrap">
+        <li><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span>MHL <small>3.1.0</small></span></li>
+        <li><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg><span>ASP.NET Core <small>11</small></span></li>
+        <li><svg class="icon" aria-hidden="true"><use href="#i-db"/></svg><span>SQLite</span></li>
+        <li><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg><span>GitHub</span></li>
+      </ul>
+    </div>
+
+    <section class="wrap section" id="arquitetura" aria-labelledby="architecture-title">
+      <div class="section-heading">
+        <p class="eyebrow">Arquitetura</p>
+        <h2 id="architecture-title">Quatro agentes, um monorepo.</h2>
+        <p>Os agentes trabalham sobre as automações do GitHub. Cada um tem seu próprio banco SQLite, e a API acessa apenas o banco do Drogon.</p>
+      </div>
+
+      <div class="agents">
+        <article class="agent agent-run">
+          <span class="agent-icon"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg></span>
+          <h3>Drogon</h3><p class="agent-role">Execução</p>
+          <p>Executa a versão selecionada, registra o resultado e abre uma issue quando a falha exige correção.</p>
+        </article>
+        <article class="agent agent-monitor">
+          <span class="agent-icon"><svg class="icon" aria-hidden="true"><use href="#i-branch"/></svg></span>
+          <h3>Three-Eyed Raven</h3><p class="agent-role">Sincronização</p>
+          <p>Mantém a cópia local atualizada, recebe notificações A2A e é o único agente que abre pull requests.</p>
+        </article>
+        <article class="agent agent-fix">
+          <span class="agent-icon"><svg class="icon" aria-hidden="true"><use href="#i-tools"/></svg></span>
+          <h3>Gendry</h3><p class="agent-role">Correção</p>
+          <p>Investiga a issue com assistência de IA, valida a candidata e encaminha o commit ao monitor.</p>
+        </article>
+        <article class="agent agent-migrate">
+          <span class="agent-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg></span>
+          <h3>Samwell Tarly</h3><p class="agent-role">Migração</p>
+          <p>Avalia até uma automação por dia por monorepo e publica uma release quando a candidata passa pela validação.</p>
+        </article>
+      </div>
+
+      <div class="diagram" data-tabs>
+        <div class="diagram-toolbar">
+          <h3><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg> Fluxos entre componentes</h3>
+          <button class="button button-small button-quiet" type="button" data-play hidden><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span>Animar fluxo</span></button>
+        </div>
+        <div class="tab-buttons" data-tab-list hidden aria-label="Fluxos entre componentes">
+          <button type="button" data-tab="fluxo-execucao">Execução</button>
+          <button type="button" data-tab="fluxo-correcao">Correção</button>
+          <button type="button" data-tab="fluxo-migracao">Migração</button>
+        </div>
+        <section class="diagram-panel" id="fluxo-execucao" data-panel aria-labelledby="fluxo-execucao-titulo">
+          <h4 id="fluxo-execucao-titulo" data-tab-heading>Execução sob demanda</h4>
+          <ol class="flow">
+            <li><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg><strong>Cliente</strong><small>Envia pelo gateway</small></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg><strong>API .NET 11</strong><small>Registra a solicitação</small></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-db"/></svg><strong>SQLite do Drogon</strong><small>Persiste o comando</small></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><strong>Drogon</strong><small>Executa a automação</small></li>
+          </ol>
+          <p class="diagram-note">Após gravar o comando, a API responde <code>202</code> com a URL de consulta em <code>Location</code>. O Drogon grava o resultado no mesmo banco.</p>
+        </section>
+        <section class="diagram-panel" id="fluxo-correcao" data-panel aria-labelledby="fluxo-correcao-titulo">
+          <h4 id="fluxo-correcao-titulo" data-tab-heading>Da falha à revisão</h4>
+          <ol class="flow">
+            <li><svg class="icon" aria-hidden="true"><use href="#i-issue"/></svg><strong>Issue no GitHub</strong><small>Aberta pelo Drogon</small></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-tools"/></svg><strong>Gendry</strong><small>Publica a candidata validada</small></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-branch"/></svg><strong>Three-Eyed Raven</strong><small>Confere o commit e abre o PR</small></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg><strong>Equipe</strong><small>Revisa e decide o merge</small></li>
+          </ol>
+          <p class="diagram-note">O Gendry solicita a abertura ao monitor pela skill A2A <code>OpenPullRequest</code>. Se o commit da branch mudou, a candidata volta para validação.</p>
+        </section>
+        <section class="diagram-panel" id="fluxo-migracao" data-panel aria-labelledby="fluxo-migracao-titulo">
+          <h4 id="fluxo-migracao-titulo" data-tab-heading>Da avaliação ao catálogo</h4>
+          <ol class="flow">
+            <li><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg><strong>Samwell Tarly</strong><small>Avalia e valida a candidata</small></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg><strong>GitHub Release</strong><small>Disponibiliza a versão validada</small></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-branch"/></svg><strong>Three-Eyed Raven</strong><small>Sincroniza a release</small></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><strong>Drogon</strong><small>Pode executar a nova versão</small></li>
+          </ol>
+          <p class="diagram-note">O Samwell Tarly notifica o monitor pela skill A2A <code>RegisterRelease</code>. A versão migrada e o perfil precisam estar habilitados na instância.</p>
+        </section>
+      </div>
+    </section>
+
+    <section class="section section-tinted" id="casos" aria-labelledby="cases-title">
+      <div class="wrap">
+        <div class="section-heading">
+          <p class="eyebrow">Casos de uso</p>
+          <h2 id="cases-title">Acompanhe a extração de pedidos.</h2>
+          <p>Três exemplos com os dados simulados dos cenários de aceite do projeto.</p>
+        </div>
+        <div class="cases">
+          <details class="case">
+            <summary><span class="case-icon"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg></span><span class="case-title"><strong>Executar a extração sob demanda</strong><small>Execução · EX-01</small></span><svg class="icon case-toggle" aria-hidden="true"><use href="#i-plus"/></svg></summary>
+            <div class="case-body">
+              <p>Operações solicita <code>extract-orders</code> para <time datetime="2026-12-03">03/12/2026</time>. A API enfileira o comando. O Drogon usa a versão sincronizada e um perfil compatível com o host.</p>
+              <p>A consulta da mesma execução devolve <code>succeeded</code> e dois pedidos, <code>P-1001</code> e <code>P-1002</code>, no valor total de R$ 200,00.</p>
+            </div>
+          </details>
+          <details class="case">
+            <summary><span class="case-icon"><svg class="icon" aria-hidden="true"><use href="#i-tools"/></svg></span><span class="case-title"><strong>Corrigir uma mudança no seletor</strong><small>Correção · EX-09 e CO-01</small></span><svg class="icon case-toggle" aria-hidden="true"><use href="#i-plus"/></svg></summary>
+            <div class="case-body">
+              <p>A aplicação de teste muda <code>orders</code> para <code>orders-v2</code>. A extração falha com <code>ELEMENT_NOT_FOUND</code> e o Drogon abre uma issue conforme a política do cenário.</p>
+              <p>O Gendry prepara uma versão que aceita os dois seletores e a valida com o Drogon. O Three-Eyed Raven abre o PR com as evidências, e a equipe avalia a integração.</p>
+            </div>
+          </details>
+          <details class="case">
+            <summary><span class="case-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg></span><span class="case-title"><strong>Migrar Windows Forms para Console</strong><small>Migração · MI-02</small></span><svg class="icon case-toggle" aria-hidden="true"><use href="#i-plus"/></svg></summary>
+            <div class="case-body">
+              <p>Quando o perfil de destino é compatível, o Samwell Tarly substitui a entrada pela interface por argumentos e compara os resultados, os códigos de saída e os efeitos da origem e da candidata.</p>
+              <p>Após a validação, a release vincula o novo commit ao perfil de destino. O monitor sincroniza a versão, e a anterior segue disponível para seleção.</p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap section" id="api" aria-labelledby="api-title">
+      <div class="section-heading">
+        <p class="eyebrow">Referência HTTP</p>
+        <h2 id="api-title">Solicite e consulte uma execução.</h2>
+        <p>O contrato OpenAPI 0.1.0 define operações assíncronas. Os exemplos usam um gateway local ilustrativo.</p>
+      </div>
+      <div class="api-layout">
+        <div>
+          <ul class="endpoints" aria-label="Operações da API">
+            <li><span class="method post">POST</span><code>/v1/executions</code><p>Registra o comando. A resposta <code>202</code> indica que o comando foi aceito.</p></li>
+            <li><span class="method get">GET</span><code>/v1/executions/{execution_id}</code><p>Devolve o estado e o resultado. Uma execução com falha retorna HTTP <code>200</code> com <code>status: failed</code>.</p></li>
+            <li><span class="method post">POST</span><code>/v1/internal/validations</code><p>Registra a validação de uma candidata do Gendry.</p></li>
+          </ul>
+          <a class="button button-small button-quiet" href="../openapi.yaml" download><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Baixar OpenAPI</a>
+        </div>
+        <div class="code-window" data-tabs>
+          <div class="code-toolbar">
+            <p><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg> Extração de pedidos</p>
+            <button class="button button-small button-quiet" type="button" data-copy hidden><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copiar</span></button>
+          </div>
+          <div class="tab-buttons" data-tab-list hidden aria-label="Exemplos HTTP">
+            <button type="button" data-tab="exemplo-solicitacao">Solicitar</button>
+            <button type="button" data-tab="exemplo-consulta">Consultar</button>
+            <button type="button" data-tab="exemplo-resultado">Resultado</button>
+          </div>
+          <section id="exemplo-solicitacao" data-panel aria-labelledby="exemplo-solicitacao-titulo">
+            <h3 id="exemplo-solicitacao-titulo" data-tab-heading>Solicitação</h3>
+            <pre><code><span class="syntax-hot">curl</span> -i http://localhost:8080/v1/executions \
+  -H <span class="syntax-value">'Content-Type: application/json'</span> \
+  -H <span class="syntax-value">'Idempotency-Key: extract-orders-2026-12-03'</span> \
+  -d <span class="syntax-value">'{
+    "automation_id": "extract-orders",
+    "parameters": {"reference_date": "2026-12-03"}
+  }'</span></code></pre>
+            <p class="code-note">Repetir a mesma chave com o mesmo conteúdo na janela de retenção retorna o ID original.</p>
+          </section>
+          <section id="exemplo-consulta" data-panel aria-labelledby="exemplo-consulta-titulo">
+            <h3 id="exemplo-consulta-titulo" data-tab-heading>Consulta</h3>
+            <pre><code><span class="syntax-comment"># Consulte o endereço recebido em Location na resposta 202.</span>
+<span class="syntax-hot">curl</span> -i http://localhost:8080/v1/executions/4ed42947-38a3-4bd1-9682-d87f82a1888d</code></pre>
+            <p class="code-note">Enquanto o comando está na fila ou em execução, a API retorna <code>pending</code> ou <code>running</code>.</p>
+          </section>
+          <section id="exemplo-resultado" data-panel aria-labelledby="exemplo-resultado-titulo">
+            <h3 id="exemplo-resultado-titulo" data-tab-heading>Resultado</h3>
+            <pre><code>{
+  "id": <span class="syntax-value">"4ed42947-38a3-4bd1-9682-d87f82a1888d"</span>,
+  "automation_id": <span class="syntax-value">"extract-orders"</span>,
+  "origin": <span class="syntax-value">"manual"</span>,
+  "status": <span class="syntax-value">"succeeded"</span>,
+  "created_at": <span class="syntax-value">"2026-12-03T13:00:00Z"</span>,
+  "finished_at": <span class="syntax-value">"2026-12-03T13:00:30Z"</span>,
+  "attempts": <span class="syntax-hot">1</span>,
+  "result": {
+    "summary": <span class="syntax-value">"Orders extracted."</span>,
+    "exit_code": <span class="syntax-hot">0</span>,
+    "data": {
+      "order_ids": [<span class="syntax-value">"P-1001"</span>, <span class="syntax-value">"P-1002"</span>],
+      "total_orders": <span class="syntax-hot">2</span>,
+      "total_amount_cents": <span class="syntax-hot">20000</span>
+    }
+  }
+}</code></pre>
+            <p class="code-note">Exemplo de resposta HTTP <code>200</code> baseado nos dados da fixture.</p>
+          </section>
+          <p class="sr-only" data-copy-status aria-live="polite"></p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-tinted" id="estado" aria-labelledby="status-title">
+      <div class="wrap project-layout">
+        <div class="section-heading">
+          <p class="eyebrow">Implantação e progresso</p>
+          <h2 id="status-title">Linux com Docker. Windows nativo.</h2>
+          <p>O projeto prevê as duas modalidades em EC2 ou on-premises. O Linux atende automações Console compatíveis. Automações Windows Forms rodam no Windows, na sessão de desktop dedicada do Drogon.</p>
+          <p class="status-note"><strong>Estado em 6 de dezembro de 2026</strong><br>A fundação está concluída. Os diagramas descrevem a arquitetura prevista para as próximas fases.</p>
+        </div>
+        <div class="sources" aria-label="Documentos do repositório">
+          <a href="../solucao.md"><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg><span><strong>Especificação da solução</strong><small>Arquitetura, componentes e diagramas de sequência</small></span></a>
+          <a href="../comunicacao-a2a.md"><svg class="icon" aria-hidden="true"><use href="#i-branch"/></svg><span><strong>Comunicação A2A</strong><small>Skills, notificações e confirmações</small></span></a>
+          <a href="../cenarios-de-teste.md"><svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg><span><strong>Cenários de aceite</strong><small>Execução, correção, migração e integração</small></span></a>
+          <a href="../fixtures-de-teste.md"><svg class="icon" aria-hidden="true"><use href="#i-db"/></svg><span><strong>Fixtures de teste</strong><small>Dados simulados para reproduzir os cenários</small></span></a>
+          <a href="../../specs/progresso.md"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span><strong>Progresso por fase</strong><small>Tarefas concluídas e evidências de aceite</small></span></a>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap section brand-section" id="marca" aria-labelledby="brand-title">
+      <div class="section-heading">
+        <p class="eyebrow">Identidade visual</p>
+        <h2 id="brand-title">A marca do Dracarys.</h2>
+        <p>Uma chama 2D com uma janela de terminal no centro. Todos os arquivos têm fundo transparente.</p>
+      </div>
+      <div class="brand-assets">
+        <a href="assets/dracarys-mark.svg" download><span class="brand-sample"><img src="assets/dracarys-mark.svg" width="60" height="60" alt=""></span><span class="asset-label">Ícone do app <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></span></a>
+        <a href="assets/dracarys-wordmark.svg" download><span class="brand-sample"><img src="assets/dracarys-wordmark.svg" width="185" height="61" alt=""></span><span class="asset-label">Assinatura horizontal <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></span></a>
+        <a href="assets/dracarys-mono.svg" download><span class="brand-sample brand-sample-light"><img src="assets/dracarys-mono.svg" width="68" height="68" alt=""></span><span class="asset-label">Versão monocromática <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></span></a>
+      </div>
+      <a class="button button-small button-quiet brand-download" href="assets/dracarys-mark.png" download><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Baixar símbolo em PNG</a>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <a class="brand" href="#topo" aria-label="Dracarys, início"><img src="assets/dracarys-mark.svg" width="34" height="34" alt=""><span>Dracarys</span></a>
+      <nav aria-label="Navegação do rodapé">
+        <a href="#arquitetura">Arquitetura</a>
+        <a href="#marca">Marca</a>
+        <a href="https://github.com/mh-language/dracarys">Repositório</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

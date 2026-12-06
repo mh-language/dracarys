@@ -1,6 +1,6 @@
-# Environment variables of the agents
+# Environment variables of the agents and the API
 
-Reference of the variables that each agent reads at startup (F01-T09). Each `<agent>/validate.mh` declares its own from `common/variables.mh`, with the common ones and the domain formats, and from `common/config.mh`, with the types. The same `Config.require_valid` runs in Drogon's cycle and in the `on session_start` of the other agents' loops. The names are final since Phase 01.
+Reference of the variables that each agent reads at startup (F01-T09) and, in the section "API", of those that the HTTP API reads (F02-T02). Each `<agent>/validate.mh` declares its own from `common/variables.mh`, with the common ones and the domain formats, and from `common/config.mh`, with the types. The same `Config.require_valid` runs in Drogon's cycle and in the `on session_start` of the other agents' loops. The names are final since Phase 01.
 
 With a missing or invalid variable, the agent does not start. `mhl run <agent>/validate.mh` exits with 1 and writes to stderr a single message, which cites each variable with a problem, never the value:
 
@@ -55,6 +55,8 @@ A command started by `cmd.exec` would receive the whole environment of `mhl`, `-
 ## Comparison with the declarations (F01-CA09)
 
 The tables of the sections "Common to all agents", "Drogon", "Three-Eyed Raven", "Gendry" and "Samwell Tarly" are compared with the declarations of the four `validate.mh` by `src/agents/tests/variables.test.mh`. The test checks the name, the order, the requiredness, the default and the sensitive mark. The common ones are part of each agent's declaration.
+
+The section "API" is compared with `ApiConfiguration.Declaration` (name, order, requiredness and default) by `VariablesDocumentationTests`, in `src/api/Dracarys.Api.Tests`, because the API is C# and has no `validate.mh`.
 
 The section "Outside the `validate.mh` declarations" stays **out of the comparison**. Its variables are not declared in any `validate.mh`: the AI provider credentials, the MHL runtime and the test variables.
 
@@ -140,6 +142,23 @@ The Raven's three A2A servers each get their own token in `MHL_SERVE_TOKEN` (see
 | `SAMWELL_GITHUB_TOKEN` | yes | Samwell's GitHub credential: publishes migration commits, tags and releases. | — | — | `ghp_…` | yes |
 | `SAMWELL_RAVEN_URL` | yes | `https://` or `http://` URL of the Raven's A2A server for Samwell. | — | — | `http://raven-a2a-samwell:8712` | no |
 | `SAMWELL_RAVEN_TOKEN` | yes | Samwell's credential on the `raven-a2a-samwell` server. | — | — | `…` | yes |
+
+## API
+
+The HTTP API (`src/api/Dracarys.Api`, C#) is not an MHL agent and has no `validate.mh`. It validates these variables at startup with the agents' rules: an empty value, or one with only spaces, counts as missing; the spaces at the ends are ignored; the message cites each variable with a problem, never the value. With a missing or invalid variable, the API does not start: `dotnet Dracarys.Api.dll` exits with 1 and writes to stderr a single message:
+
+```text
+invalid configuration at startup: DRACARYS_API_DB: missing; DRACARYS_API_IDEMPOTENCY_RETENTION: expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)
+```
+
+| Name | Required | Type and format | Unit | Default | Example | Sensitive |
+|---|---|---|---|---|---|---|
+| `DRACARYS_API_DB` | yes | Absolute path of Drogon's SQLite, the same file as `DROGON_DB`. The API opens it for reading and writing in WAL mode, never creates it and never creates tables. While the file or its tables are missing, it answers 503 `PERSISTENCE_UNAVAILABLE`. | — | — | `/var/lib/dracarys/drogon.db` | no |
+| `DRACARYS_DATA_DIR` | yes | Absolute path of the instance's persistent directory, the same as the agents'. A validation request needs `candidates/<candidate_version_id>.tar` in it. | — | — | `/var/lib/dracarys` | no |
+| `DRACARYS_API_IDEMPOTENCY_RETENTION` | no | Duration of the retention window of an `Idempotency-Key`. Within it, the same key with the same content on the same operation returns the original id, and with other content 409 `IDEMPOTENCY_CONFLICT`; after it, the key can be reused. | `ms`, `s`, `m` or `h` | `24h` | `24h` | no |
+| `ASPNETCORE_URLS` | yes | One or more `http://` or `https://` URLs separated by `;`, where Kestrel listens. Required, so that the address never depends on a default of the host or of the image. | — | — | `http://+:8080` | no |
+
+The API has no credential: it accepts requests without authentication, and the gateway in front of it authenticates when the environment requires it.
 
 ## Outside the `validate.mh` declarations
 

@@ -74,6 +74,8 @@ Este glossário é a fonte única da correspondência entre os nomes. Antes de c
 | `DRACARYS_RELOGIO_DESLOCAMENTO` | `DRACARYS_CLOCK_OFFSET` |
 | `DRACARYS_MAX_CICLOS` | `DRACARYS_MAX_CYCLES` |
 | `DRACARYS_TESTE_*` | `DRACARYS_TEST_*` (`AGENT`, `SCENARIO`, `TIMEOUT`) |
+| `DRACARYS_API_BANCO` (API, Fase 02) | `DRACARYS_API_DB` |
+| `DRACARYS_API_IDEMPOTENCIA_RETENCAO` (API, Fase 02) | `DRACARYS_API_IDEMPOTENCY_RETENTION` |
 | `DROGON_BANCO` | `DROGON_DB` |
 | `DROGON_AUTOMACOES_HABILITADAS` | `DROGON_ENABLED_AUTOMATIONS` |
 | `DROGON_PERFIS_HABILITADOS` | `DROGON_ENABLED_PROFILES` |
@@ -151,6 +153,17 @@ Os valores de `*_AI_MODE` (`CLI`, `API`) e de `*_AI_PROVIDER` (`claude`, `codex`
 | `CONFLITO_IDEMPOTENCIA` | `IDEMPOTENCY_CONFLICT` |
 | `CATALOGO_INDISPONIVEL` | `CATALOG_UNAVAILABLE` |
 | `PERSISTENCIA_INDISPONIVEL` | `PERSISTENCE_UNAVAILABLE` |
+| `PERFIL_INCOMPATIVEL` (na validação interna) | `PROFILE_INCOMPATIBLE` |
+
+Os códigos abaixo nasceram em inglês na Fase 02 (F02-T08), para os erros que a especificação não nomeava. O `type` de todo Problem é `urn:dracarys:problem:` seguido do código em kebab-case, como nos exemplos do OpenAPI: `AUTOMATION_DISABLED` vira `urn:dracarys:problem:automation-disabled`.
+
+| Código | HTTP | Resposta do OpenAPI | Quando |
+|---|---|---|---|
+| `MALFORMED_REQUEST` | 400 | `MalformedRequest` | O corpo não é um único valor JSON válido (inclui propriedade repetida) ou não pôde ser lido. |
+| `INVALID_DATA` | 422 | `InvalidData` | O corpo foge do esquema (campo ausente, vazio, de outro tipo ou a mais), o `Idempotency-Key` não tem de 1 a 128 caracteres, o `candidate_version_id` não serve como nome de arquivo ou o `execution_id` não é UUID. |
+| `EXECUTION_NOT_FOUND` | 404 | `ResourceNotFound` | Não há comando com o `execution_id` consultado. |
+| `CANDIDATE_NOT_FOUND` | 404 | `ResourceNotFound` | Não existe `DRACARYS_DATA_DIR/candidates/<candidate_version_id>.tar` na instância. |
+| `INTERNAL_ERROR` | 500 | — | Falha inesperada da API. A resposta não traz dados internos; o log guarda a exceção. |
 
 ## Banco do Drogon (fonte do contrato com a API)
 
@@ -269,7 +282,6 @@ Os specs das fases ainda não implementadas citam estes nomes de contrato. Quem 
 
 | Português | Inglês |
 |---|---|
-| `DRACARYS_API_BANCO`, `DRACARYS_API_IDEMPOTENCIA_RETENCAO` (Fase 02) | `DRACARYS_API_DB`, `DRACARYS_API_IDEMPOTENCY_RETENTION` |
 | `src/testes/FornecedorIaSimulado/` (Fase 03) | `src/tests/FakeAiProvider/` |
 | `src/testes/ia-dubles/cli-simulado.mh` | `src/tests/fake-ai/fake-cli.mh` |
 | `src/testes/Dracarys.Testes.Dubles.Tests/`, `src/testes/TelaPedidosWinForms/`, `monorepo-teste/construir.mh` | `src/tests/Dracarys.Fakes.Tests/`, `src/tests/OrdersScreenWinForms/`, `test-monorepo/build.mh` |
