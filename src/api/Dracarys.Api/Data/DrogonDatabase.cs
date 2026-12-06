@@ -12,14 +12,24 @@ namespace Dracarys.Api.Data;
 /// </summary>
 internal sealed class DrogonDatabase(ApiSettings settings)
 {
-    /// <summary>How long a statement waits for a lock held by Drogon or by another request.</summary>
-    public const int BusyTimeoutMilliseconds = 5000;
+    /// <summary>
+    /// How long a statement waits for a lock held by Drogon or by another request, before the
+    /// request answers 503. Two settings must agree: SQLite's <c>busy_timeout</c>, which waits
+    /// inside each step, and the command timeout of Microsoft.Data.Sqlite, which otherwise
+    /// retries <c>SQLITE_BUSY</c> until its default of 30 seconds.
+    /// </summary>
+    public const int BusyTimeoutSeconds = 5;
 
+    public const int BusyTimeoutMilliseconds = BusyTimeoutSeconds * 1000;
+
+    // No pooling: every request opens the file that is at the path now. A pooled connection
+    // would keep using a file deleted or replaced under it, as if it were still there.
     readonly string connectionString = new SqliteConnectionStringBuilder
     {
         DataSource = settings.DatabasePath,
         Mode = SqliteOpenMode.ReadWrite,
-        Pooling = true,
+        Pooling = false,
+        DefaultTimeout = BusyTimeoutSeconds,
     }.ToString();
 
     /// <summary>An open connection in WAL mode, with <c>busy_timeout</c> set.</summary>

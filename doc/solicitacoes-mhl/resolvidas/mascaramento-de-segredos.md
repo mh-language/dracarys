@@ -1,8 +1,8 @@
 # Solicitação: regra de mascaramento documentada e marcação explícita de segredos
 
-**Situação.** Atendida no MHL 3.1.0 (2026-12-06): `env(nome, sensitive: true)` e a regra automática documentada na skill `mhl-tools`. Os critérios 1 a 4 foram verificados. [Verificação](../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101).
+**Situação.** Resolvida no MHL 3.1.0 (2026-12-06): `env(nome, sensitive: true)` e a regra automática documentada na skill `mhl-tools`. Os critérios 1 a 4 foram verificados. [Verificação](../../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101).
 
-**Versão testada.** MHL 3.0.0, em macOS 26.6.2 arm64. Investigação: [achado lateral da Fase 00](../investigacao-mhl-3.md#achado-lateral--mascaramento-de-segredos-no-log), corrigido em 2026-12-06.
+**Versão testada.** MHL 3.0.0, em macOS 26.6.2 arm64. Investigação: [achado lateral da Fase 00](../../investigacao-mhl-3.md#achado-lateral--mascaramento-de-segredos-no-log), corrigido em 2026-12-06.
 
 **Impacto no projeto.** O Dracarys usa o mascaramento do log como rede de segurança para credenciais. A regra que decide o que é mascarado só existe no fonte (`internal/features/auth/resolver.go`, funções `LooksSecretName` e `plausibleSecret`). A skill `mhl-tools` só cita o mascaramento de `env()` em `command`/`args` de agentes e em propriedades de extensão. A regra tem três condições:
 - **Nome da variável:** contém `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PASSPHRASE` ou `CREDENTIAL`, ou contém `KEY` junto de `API`, `ACCESS`, `PRIVATE`, `SECRET`, `CLIENT`, `ENCRYPT` ou `SIGNING`.

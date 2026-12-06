@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text.Json.Nodes;
 using Dracarys.Api.Configuration;
@@ -35,34 +36,70 @@ public sealed class DataLayerTests : IDisposable
         query.CommandText = "PRAGMA busy_timeout;";
         Assert.Equal((long)DrogonDatabase.BusyTimeoutMilliseconds, query.ExecuteScalar());
 
+        // The retry of Microsoft.Data.Sqlite stops at the same bound as SQLite's busy handler.
+        Assert.Equal(DrogonDatabase.BusyTimeoutSeconds, opened.DefaultTimeout);
+        Assert.Equal(DrogonDatabase.BusyTimeoutSeconds, query.CommandTimeout);
+
         query.CommandText = "PRAGMA journal_mode;";
         Assert.Equal("wal", query.ExecuteScalar());
     }
 
     [Fact]
-    public async Task A_request_waits_for_a_lock_held_by_drogon_instead_of_failing()
+    public async Task A_request_waits_for_a_lock_held_by_drogon_and_gives_up_after_the_busy_timeout()
     {
         host.Db.WithFixtureCatalog();
+        _ = host.Client;
 
-        using var drogon = host.Db.Open();
-        using (var begin = drogon.CreateCommand())
+        // Released within the busy timeout: the request waits for the lock and is accepted.
+        using (var drogon = host.Db.HoldWriteLock())
         {
-            begin.CommandText = "BEGIN IMMEDIATE;";
-            begin.ExecuteNonQuery();
+            var request = Task.Run(() => host.Post("/v1/executions", Body), TestContext.Current.CancellationToken);
+            await Task.Delay(500, TestContext.Current.CancellationToken);
+            Assert.False(request.IsCompleted, "the request should wait for the write lock");
+
+            drogon.Release();
+
+            using var response = await request;
+            await Responses.AssertAccepted(response);
         }
 
-        var request = Task.Run(() => host.Post("/v1/executions", Body), TestContext.Current.CancellationToken);
-        await Task.Delay(500, TestContext.Current.CancellationToken);
-        Assert.False(request.IsCompleted, "the request should wait for the write lock");
-
-        using (var commit = drogon.CreateCommand())
+        // Held beyond it: 503 after about BusyTimeoutSeconds, not after the 30 s that
+        // Microsoft.Data.Sqlite would otherwise keep retrying SQLITE_BUSY.
+        using (host.Db.HoldWriteLock())
         {
-            commit.CommandText = "COMMIT;";
-            commit.ExecuteNonQuery();
+            var elapsed = Stopwatch.StartNew();
+            using var response = await Task.Run(() => host.Post("/v1/executions", Body), TestContext.Current.CancellationToken);
+            elapsed.Stop();
+
+            await Responses.AssertProblem(response, HttpStatusCode.ServiceUnavailable, "PERSISTENCE_UNAVAILABLE");
+            Assert.InRange(
+                elapsed.Elapsed,
+                TimeSpan.FromSeconds(DrogonDatabase.BusyTimeoutSeconds) - TimeSpan.FromMilliseconds(500),
+                TimeSpan.FromSeconds(DrogonDatabase.BusyTimeoutSeconds + 3));
         }
 
-        using var response = await request;
-        await Responses.AssertAccepted(response);
+        Assert.Equal(1L, host.Db.CountCommands());
+    }
+
+    [Fact]
+    public async Task A_database_deleted_while_the_api_runs_answers_503_and_is_not_recreated()
+    {
+        host.Db.WithFixtureCatalog();
+        var id = await host.PostAccepted("/v1/executions", Body);
+
+        // Every request opens the file at the path: none keeps using the deleted one.
+        foreach (var file in new[] { host.DatabasePath, host.DatabasePath + "-wal", host.DatabasePath + "-shm" })
+        {
+            File.Delete(file);
+        }
+
+        using var post = await host.Post("/v1/executions", Body);
+        await Responses.AssertProblem(post, HttpStatusCode.ServiceUnavailable, "PERSISTENCE_UNAVAILABLE");
+
+        using var get = await host.Get($"/v1/executions/{id}");
+        await Responses.AssertProblem(get, HttpStatusCode.ServiceUnavailable, "PERSISTENCE_UNAVAILABLE");
+
+        Assert.False(File.Exists(host.DatabasePath));
     }
 
     [Fact]

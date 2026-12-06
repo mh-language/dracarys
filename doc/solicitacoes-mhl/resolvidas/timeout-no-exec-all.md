@@ -1,8 +1,8 @@
 # Solicitação: resultado por comando quando um item do `cmd.exec_all` estoura o timeout
 
-**Situação.** Atendida no MHL 3.1.0 (2026-12-06): `on_timeout: "result"` em `cmd.exec` e `cmd.exec_all`. Os critérios 1 a 3 foram verificados no macOS; o 4 (Windows) fica para a Fase 11. O item que estoura é encerrado com SIGKILL, sem carência. [Verificação](../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101).
+**Situação.** Resolvida no MHL 3.1.0 (2026-12-06): `on_timeout: "result"` em `cmd.exec` e `cmd.exec_all`. Os critérios 1 a 3 foram verificados no macOS; o 4 (Windows) fica para a Fase 11. O item que estoura é encerrado com SIGKILL, sem carência. [Verificação](../../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101).
 
-**Versão testada.** MHL 3.0.0, em macOS 26.6.2 arm64. Investigação: [F00-T06](../investigacao-mhl-3.md#f00-t06--cmdexec_all).
+**Versão testada.** MHL 3.0.0, em macOS 26.6.2 arm64. Investigação: [F00-T06](../../investigacao-mhl-3.md#f00-t06--cmdexec_all).
 
 **Impacto no projeto.** O Drogon executa até N automações em paralelo, em lotes, com `cmd.exec_all`, e cada uma tem um timeout de tentativa. Quando uma estoura, o `cmd.exec_all` inteiro lança, e os resultados das demais, inclusive as já concluídas, se perdem. Como `spawn` só aceita `<Agent>.run(...)`, não há outra forma de rodar comandos em paralelo com tratamento por item. O contorno é envolver cada automação com `timeout -k <carência> <limite>` (GNU coreutils), que transforma o estouro em saída 124. No Windows não há equivalente direto.
 

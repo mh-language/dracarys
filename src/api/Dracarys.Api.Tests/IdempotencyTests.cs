@@ -154,8 +154,32 @@ public sealed class IdempotencyTests : IDisposable
     {
         _ = host.Client;
 
-        var responses = await Task.WhenAll(Enumerable.Range(0, 20).Select(_ =>
-            Task.Run(() => host.Post(Executions, Body, "fixture-ex01-01"), TestContext.Current.CancellationToken)));
+        // Drogon holds the write lock while the 20 requests arrive, so they are all inside the
+        // API at the same time when it is released: without the serialization of BEGIN IMMEDIATE
+        // and the re-read after the unique index, some of them would fail. A dedicated thread
+        // releases the lock, so the release does not wait for the thread pool that the blocked
+        // requests occupy.
+        var drogon = host.Db.HoldWriteLock();
+        var requests = new Task<HttpResponseMessage>[20];
+        var completedBeforeRelease = -1;
+
+        for (var i = 0; i < requests.Length; i++)
+        {
+            requests[i] = Task.Run(() => host.Post(Executions, Body, "fixture-ex01-01"), TestContext.Current.CancellationToken);
+        }
+
+        var release = new Thread(() =>
+        {
+            Thread.Sleep(TimeSpan.FromSeconds(1));
+            completedBeforeRelease = requests.Count(request => request.IsCompleted);
+            drogon.Dispose();
+        });
+        release.Start();
+
+        var responses = await Task.WhenAll(requests);
+        release.Join();
+
+        Assert.Equal(0, completedBeforeRelease);
 
         var ids = new List<string>();
 

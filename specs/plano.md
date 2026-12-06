@@ -31,7 +31,7 @@ Os cenários de `cenarios-de-teste.md` com as fixtures de `fixtures-de-teste.md`
 Fontes: skills em `~/dev/mhl-lang/skills/` e `CHANGELOG.md`, conferidas na Fase 00 e na verificação do 3.1.0 ([`doc/investigacao-mhl-3.md`](../doc/investigacao-mhl-3.md)). Os itens marcados com 3.1.0 mudaram nessa versão; os demais valem desde o 3.0.0.
 - **A2A e MCP.** Os clientes saíram do runtime e só funcionam com os pacotes `mhl.a2a` e `mhl.mcp`. Os agentes chamam o Raven por `http.post` JSON-RPC (`message/send` e `tasks/get`), sem pacote. O `mhl serve a2a` (`--addr`, `--token`/`MHL_SERVE_TOKEN`) não mudou. Ele não tem `--state-dir` nem limite de concorrência, não deduplica por `messageId` e perde as tarefas ao reiniciar (`-32001`). Desde a 3.1.0, `--principal-header` passa um cabeçalho para `context.principal`, mas confia em quem tiver o token, que é um só por servidor.
 - **SQLite.** Vem do pacote `mhl.data.sqlite` **1.0.1**, da release `packages-v1.1.1`: `…/packages-v1.1.1/mhl-sql-sqlite.tar.gz#sha256=fd50dfc293de380b151d6f5a837fa0673baa44763d5b34efe3a31d45228dc03b`, conforme o `SHA256SUMS` publicado. A cópia em `~/dev/mhl-lang/src/mhl-packages/dist/release/` é um build local, com outro hash, e não é usada (F00-T08).
-  - Cada declaração `extension data` tem a própria conexão, e um `path` calculado segue cada chamada (1.0.1). O 1.0.0 abria um único banco por processo (F01-T05; [solicitação](../doc/solicitacoes-mhl/sqlite-um-banco-por-processo.md), atendida). A declaração continua única, `Sqlite`, em `common/db.mh`: `Db.open(Agent.X)` escolhe o banco do agente, com o caminho lido de `<AGENT>_DB` no ponto de uso, e pode trocar de agente no mesmo processo. Nos testes, cada agente tem o próprio arquivo.
+  - Cada declaração `extension data` tem a própria conexão, e um `path` calculado segue cada chamada (1.0.1). O 1.0.0 abria um único banco por processo (F01-T05; [solicitação](../doc/solicitacoes-mhl/resolvidas/sqlite-um-banco-por-processo.md), atendida). A declaração continua única, `Sqlite`, em `common/db.mh`: `Db.open(Agent.X)` escolhe o banco do agente, com o caminho lido de `<AGENT>_DB` no ponto de uso, e pode trocar de agente no mesmo processo. Nos testes, cada agente tem o próprio arquivo.
   - Métodos: `query`, `queryRow`, `queryValue`, `exec` e `execScript`. Só há escrita com `read_only: false`.
   - Cada chamada roda uma instrução. A exceção é `execScript`, que roda várias em uma transação, sem parâmetros.
   - Os argumentos são variádicos (`Db.query(sql, a, b)`); um array vira **um** argumento, em texto JSON.
@@ -128,7 +128,7 @@ A preparação do repositório já criou na raiz: `.claude/skills/` com as skill
   - As listas `retry` e `open_issue` por código de falha vêm da configuração.
   - Sem versão disponível (MO-05), o comando continua `pending`.
 - **Agendamento.** É do sistema operacional (decisão do usuário): o crontab do contêiner do Drogon (`CRON_TZ=<time_zone>`) ou as tarefas do Agendador de Tarefas no Windows. Um disparo agendado grava um comando `scheduled` com `schedule_key = <automation>@<YYYY-MM-DDTHH:MM local>`, por `INSERT … ON CONFLICT DO NOTHING`, só com `DROGON_SCHEDULER_ENABLED=true`. O marcador `{local_date}` dos parâmetros usa `DROGON_TIME_ZONE`. Um disparo perdido com o contêiner parado não é recuperado.
-  - `clock.mh` converte para o fuso com `time.format(…, zone:)` e valida o fuso pela própria conversão, igual no Linux, no macOS e no Windows. Antes do 3.1.0, usava `date` com `TZ` e `pwsh` 7 (F00-T14; [solicitação](../doc/solicitacoes-mhl/fuso-horario.md), atendida).
+  - `clock.mh` converte para o fuso com `time.format(…, zone:)` e valida o fuso pela própria conversão, igual no Linux, no macOS e no Windows. Antes do 3.1.0, usava `date` com `TZ` e `pwsh` 7 (F00-T14; [solicitação](../doc/solicitacoes-mhl/resolvidas/fuso-horario.md), atendida).
   - `DRACARYS_CLOCK_OFFSET` desloca o relógio, só para testes.
 - **GitHub.** `github.mh` cobre cerca de dez endpoints REST com `GITHUB_API_URL` configurável: issues, labels, PRs, refs de branch e releases.
   - Os estados da issue são labels: `dracarys:fix`, `dracarys:in-progress` e `dracarys:in-review`.
@@ -176,7 +176,7 @@ Cada fase termina com `mhl lint src/agents` limpo, `mhl test` passando, a verifi
 |---|---|---|---|
 | 0. Testes iniciais do MHL 3.0.0 | Programas de teste em `specs/fase-00-testes-iniciais-mhl/sondas/` (ver lista abaixo) e o resultado registrado em `doc/investigacao-mhl-3.md` | — | `mhl run` em cada teste |
 | 1. Fundação | Estrutura de `src/`, `mhlproj.json`, `pin.json` do `mhl.data.sqlite` com sha256 e bundle local, `common/` (configuração, banco, shell, git, relógio) e os esquemas dos quatro agentes | IN-04 | `mhl lint && mhl test`. `env -i PATH=$PATH mhl run src/agents/drogon/validate.mh` sai com 1 e cita a variável em stderr. Com `abc` no timeout, cita o formato. |
-| 2. API | Os 3 endpoints do OpenAPI, idempotência com hash do corpo, Problem Details com `code` e erros 404, 409, 422 e 503 | Exemplos HTTP das fixtures (202 e repetição; 409 `IDEMPOTENCY_CONFLICT`) | `dotnet test src/api` |
+| 2. API | Os 3 endpoints do OpenAPI, idempotência com hash do corpo, Problem Details com `code` e erros 404, 409, 422 e 503 | Exemplos HTTP das fixtures (202 e repetição; 409 `IDEMPOTENCY_CONFLICT`) | `dotnet test src/Dracarys.slnx --filter "FullyQualifiedName~Dracarys.Api"` |
 | 3. Dublês de teste | FakeGitHub, FakeTargetApp, automações A, B e auditoria em .NET 8 e o construtor do monorepo de teste | — | `dotnet test src/tests` |
 | 4. Sincronização no Raven | Clone, fetch, pull, refs de disponibilidade, retentativa e registro das falhas | MO-01, MO-02, MO-04, MO-05, MO-06 | `mhl test src/agents/raven` e E2E com git over HTTP e falhas injetadas |
 | 5. Execução no Drogon | Catálogo, reserva atômica, materialização, compilação, execução, tentativas, timeout, simultaneidade e classificação | EX-01, EX-05, EX-06, EX-07, EX-08, EX-10, MO-03, IN-02 | `docker compose -f src/tests/e2e/compose.test.yml up -d --build && mhl test src/tests/e2e` |
@@ -243,7 +243,7 @@ As limitações do MHL vão para `doc/solicitacoes-mhl/`, no formato que a `solu
 - controle do ambiente do processo filho;
 - resultado por comando quando um item do `cmd.exec_all` estoura o timeout.
 
-As quatro foram escritas na Fase 00 (F00-T16), e mais duas depois: um banco por processo no SQLite e mascaramento de segredos. As seis foram atendidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1.
+As quatro foram escritas na Fase 00 (F00-T16), e mais duas depois: um banco por processo no SQLite e mascaramento de segredos. As seis foram resolvidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1 e estão em `doc/solicitacoes-mhl/resolvidas/`. O controle do que foi aberto e resolvido é o [`README.md`](../doc/solicitacoes-mhl/README.md) da pasta.
 
 ## Verificação de ponta a ponta (final)
 1. `mhl lint src/agents` imprime `No problems found.`, e `mhl test src/agents` sai com 0.

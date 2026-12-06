@@ -1,8 +1,8 @@
 # Solicitação: `context.principal` vazio no `mhl serve a2a`
 
-**Situação.** Atendida no MHL 3.1.0 (2026-12-06): `--principal-header` passa o cabeçalho para `context.principal`. Os critérios 1 a 4 foram verificados. O cabeçalho só identifica o remetente quando um gateway o fixa, porque o token é compartilhado. [Verificação](../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101).
+**Situação.** Resolvida no MHL 3.1.0 (2026-12-06): `--principal-header` passa o cabeçalho para `context.principal`. Os critérios 1 a 4 foram verificados. O cabeçalho só identifica o remetente quando um gateway o fixa, porque o token é compartilhado. [Verificação](../../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101).
 
-**Versão testada.** MHL 3.0.0, em macOS 26.6.2 arm64. Investigação: [F00-T10](../investigacao-mhl-3.md#f00-t10--mhl-serve-a2a). A mesma limitação já havia sido observada no MHL 2.3.0 ([comunicação A2A](../comunicacao-a2a.md#solicitação-aos-mantenedores-do-mhl)).
+**Versão testada.** MHL 3.0.0, em macOS 26.6.2 arm64. Investigação: [F00-T10](../../investigacao-mhl-3.md#f00-t10--mhl-serve-a2a). A mesma limitação já havia sido observada no MHL 2.3.0 ([comunicação A2A](../../comunicacao-a2a.md#solicitação-aos-mantenedores-do-mhl)).
 
 **Impacto no projeto.** O Three-Eyed Raven recebe notificações do Drogon, do Gendry e do Samwell Tarly e só deve aceitar de cada remetente as operações dele; em especial, só o Gendry pode pedir um pull request. Sem a identidade do chamador no workflow, o Raven sobe um `mhl serve a2a` por remetente, cada um com o seu token e só a skill daquele remetente. São três processos e três portas onde um bastaria.
 

@@ -30,7 +30,7 @@ Pare e consulte o usuário quando:
 - uma tarefa depender de uma decisão marcada como provisória;
 - uma limitação do MHL impedir um requisito.
 
-Registre o caso em "Bloqueios e decisões" do `progresso.md`. A limitação do MHL também vira uma solicitação em `doc/solicitacoes-mhl/`, no formato da seção "Limitações do MHL" da `solucao.md`, e o requisito fica pendente.
+Registre o caso em "Bloqueios e decisões" do `progresso.md`. A limitação do MHL também vira uma solicitação em `doc/solicitacoes-mhl/`, no formato da seção "Limitações do MHL" da `solucao.md`, e o requisito fica pendente. A solicitação entra no controle `doc/solicitacoes-mhl/README.md`, que descreve como abrir e como dar baixa; a resolvida vai para `doc/solicitacoes-mhl/resolvidas/`.
 
 ## Regras de implementação
 - **Linguagens.**

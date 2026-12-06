@@ -137,6 +137,9 @@ public sealed class DrogonDb(string path)
         statement.ExecuteNonQuery();
     }
 
+    /// <summary>Drogon holding the write lock (<c>BEGIN IMMEDIATE</c>) on its own connection.</summary>
+    public WriteLock HoldWriteLock() => new(Open());
+
     /// <summary>A connection outside the pool, so that the file is released when it closes.</summary>
     public SqliteConnection Open()
     {
@@ -159,5 +162,43 @@ public sealed class DrogonDb(string path)
         {
             statement.Parameters.AddWithValue(name, value ?? DBNull.Value);
         }
+    }
+}
+
+/// <summary>
+/// A write lock held as Drogon holds it during a cycle: <c>BEGIN IMMEDIATE</c> until
+/// <see cref="Release"/> (or the end of the scope) commits.
+/// </summary>
+public sealed class WriteLock : IDisposable
+{
+    readonly SqliteConnection connection;
+    bool released;
+
+    internal WriteLock(SqliteConnection connection)
+    {
+        this.connection = connection;
+        Run("BEGIN IMMEDIATE;");
+    }
+
+    public void Release()
+    {
+        if (!released)
+        {
+            released = true;
+            Run("COMMIT;");
+        }
+    }
+
+    public void Dispose()
+    {
+        Release();
+        connection.Dispose();
+    }
+
+    void Run(string sql)
+    {
+        using var statement = connection.CreateCommand();
+        statement.CommandText = sql;
+        statement.ExecuteNonQuery();
     }
 }

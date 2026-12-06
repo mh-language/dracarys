@@ -1,8 +1,8 @@
 # Solicitação: conversão de fuso horário em `time.*`
 
-**Situação.** Atendida no MHL 3.1.0 (2026-12-06): `zone:` em `time.format` e `time.parse`, com a base de fusos embutida no `mhl`. Os critérios 1 a 4 foram verificados no macOS e no Linux sem `tzdata`; o Windows fica para a Fase 11. [Verificação](../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101).
+**Situação.** Resolvida no MHL 3.1.0 (2026-12-06): `zone:` em `time.format` e `time.parse`, com a base de fusos embutida no `mhl`. Os critérios 1 a 4 foram verificados no macOS e no Linux sem `tzdata`; o Windows fica para a Fase 11. [Verificação](../../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101).
 
-**Versão testada.** MHL 3.0.0 (`mhl version`), em macOS 26.6.2 arm64 e no contêiner `debian:bookworm-slim` arm64. Investigação: [F00-T14](../investigacao-mhl-3.md#f00-t14--fuso-horário).
+**Versão testada.** MHL 3.0.0 (`mhl version`), em macOS 26.6.2 arm64 e no contêiner `debian:bookworm-slim` arm64. Investigação: [F00-T14](../../investigacao-mhl-3.md#f00-t14--fuso-horário).
 
 **Impacto no projeto.** O Samwell Tarly roda o ciclo diário de migração em um horário `HH:MM` de um fuso IANA, por exemplo `08:00` em `America/Sao_Paulo`. O Drogon calcula a data e o minuto locais de cada disparo agendado, para a chave do disparo e o marcador `{data_local}`. Sem conversão de fuso no MHL, o `common/clock.mh` chama um processo externo para obter a hora local: `date` com `TZ` no Linux e `pwsh` 7 no Windows. Isso acrescenta uma dependência por sistema operacional, e o `date` aceita um fuso inexistente sem erro, devolvendo a hora UTC. A validação do fuso também depende do sistema (`/usr/share/zoneinfo` ou a exceção do `pwsh`).
 

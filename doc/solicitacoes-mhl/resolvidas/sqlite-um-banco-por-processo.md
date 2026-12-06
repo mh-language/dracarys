@@ -1,6 +1,6 @@
 # Solicitação: uma conexão por declaração no `mhl.data.sqlite`
 
-**Situação.** Atendida no `mhl.data.sqlite` 1.0.1, da release `packages-v1.1.1` (2026-12-06): uma conexão por declaração. Os critérios 1 a 4 foram verificados no macOS e no Linux. [Verificação](../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101).
+**Situação.** Resolvida no `mhl.data.sqlite` 1.0.1, da release `packages-v1.1.1` (2026-12-06): uma conexão por declaração. Os critérios 1 a 4 foram verificados no macOS e no Linux. [Verificação](../../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101).
 
 **Versão testada.** MHL 3.0.0 com o pacote `mhl.data.sqlite` 1.0.0 (release `packages-v1.1.0`, sha256 `6ed87fc287cf5e975f715ad1f19d7f6c8a2d544c0d1fbef437781657401ff4cf`), carregado por bundle, em macOS 26.6.2 arm64. Encontrado na Fase 01, ao escrever `src/agents/common/db.mh` (F01-T05).
 

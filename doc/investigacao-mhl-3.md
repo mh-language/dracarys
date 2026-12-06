@@ -14,20 +14,20 @@ Os arquivos e as saídas das sondas mantêm os nomes da época, em português. A
 | [T03](#f00-t03--env-e-o-arquivo-env) | `env()` devolve `""` para ausente, e o `./.env` pode ser desligado. | confirmada | os agentes partem com `--env-file` vazio |
 | [T04](#f00-t04--checkpoint) | `var`, `const`, `mem` e entradas vão em claro para o checkpoint; o estado do loop é pequeno. | confirmada | SIGTERM não roda `session_end`: recuperação na partida é obrigatória |
 | [T05](#f00-t05--cmdexec-com-timeout-vindo-de-env) | O timeout de `cmd.exec` vem de env e mata a árvore. | confirmada | |
-| [T05](#f00-t05--cmdexec-com-timeout-vindo-de-env) | Cada processo recebe só as credenciais que usa. | **refutada**: o filho herda todo o ambiente | risco aceito pelo usuário; [solicitação](solicitacoes-mhl/ambiente-do-processo-filho.md) |
-| [T06](#f00-t06--cmdexec_all) | O `cmd.exec_all` executa um lote com timeout por comando e resultado por comando. | **refutada**: um timeout derruba o lote inteiro | timeout da tentativa por `timeout -k` na Fase 05; [solicitação](solicitacoes-mhl/timeout-no-exec-all.md) |
+| [T05](#f00-t05--cmdexec-com-timeout-vindo-de-env) | Cada processo recebe só as credenciais que usa. | **refutada**: o filho herda todo o ambiente | risco aceito pelo usuário; [solicitação](solicitacoes-mhl/resolvidas/ambiente-do-processo-filho.md) |
+| [T06](#f00-t06--cmdexec_all) | O `cmd.exec_all` executa um lote com timeout por comando e resultado por comando. | **refutada**: um timeout derruba o lote inteiro | timeout da tentativa por `timeout -k` na Fase 05; [solicitação](solicitacoes-mhl/resolvidas/timeout-no-exec-all.md) |
 | [T07](#f00-t07--timeout-de-step) | O timeout de step pode vir de env. | não se aplica: só literal | daemons sem timeout de step |
 | [T08](#f00-t08--extensão-mhldatasqlite-100) | A extensão SQLite 1.0.0 é fixada pelo sha256 `32c4499b…` e vendorizada no projeto. | **refutada**: hash de um build local; o lock vendorizado quebra no Linux | sha256 `6ed87fc2…`; extensão por `pin.json` + bundle nas Fases 01 e 10 |
 | [T08](#f00-t08--extensão-mhldatasqlite-100) | WAL, `UPDATE … RETURNING`, coluna `JSON` e `json_each(?1)` funcionam. | confirmada | |
 | [T09](#f00-t09--concorrência-no-sqlite) | Processos `mhl` e .NET gravam juntos em WAL, e a reserva entrega cada item uma vez. | confirmada | |
 | [T10](#f00-t10--mhl-serve-a2a) | Envelope A2A, token, concorrência e SQLite no workflow servido. | confirmada | |
-| [T10](#f00-t10--mhl-serve-a2a) | `context.principal` vazio. | confirmada a limitação | um servidor A2A por remetente; [solicitação](solicitacoes-mhl/principal-no-a2a.md) |
+| [T10](#f00-t10--mhl-serve-a2a) | `context.principal` vazio. | confirmada a limitação | um servidor A2A por remetente; [solicitação](solicitacoes-mhl/resolvidas/principal-no-a2a.md) |
 | [T11](#f00-t11--git-com-repositório-bare) | Reserva por ref com `--force-with-lease` tem um único vencedor; CAS; árvore vazia; `archive` + `tar`. | confirmada (local e HTTP) | GitHub real pendente (IN-06) |
 | [T11](#f00-t11--git-com-repositório-bare) | O credential helper do agente entrega o token só ao `git`. | **refutada em parte**: helpers de sistema (`osxkeychain`, `manager`) também recebem e gravam o token | todo `git` remoto zera a lista de helpers antes do helper de env |
 | [T12](#f00-t12--http) | `.json` em Problem Details; timeout de env; não-2xx como valor. | confirmada | cabeçalhos lidos pelo nome canônico do Go |
 | [T13](#f00-t13--agentes-de-ia) | `agent` com `command`, `cwd` e `timeout` configuráveis; `claude -p` como não-root. | confirmada | falhas do Claude Code saem em stdout; edição real pendente de credencial |
-| [T14](#f00-t14--fuso-horário) | O MHL não converte fusos; `date` e `pwsh` convertem. | confirmada a limitação | validar o fuso antes de usar; [solicitação](solicitacoes-mhl/fuso-horario.md) |
-| [Lateral](#achado-lateral--mascaramento-de-segredos-no-log) | Segredos lidos por `env()` são mascarados no log. | confirmada para nomes com aparência de credencial e valores de 6 ou mais caracteres (corrigido em 2026-12-06) | credenciais próprias terminam em `_TOKEN`; [solicitação](solicitacoes-mhl/mascaramento-de-segredos.md) |
+| [T14](#f00-t14--fuso-horário) | O MHL não converte fusos; `date` e `pwsh` convertem. | confirmada a limitação | validar o fuso antes de usar; [solicitação](solicitacoes-mhl/resolvidas/fuso-horario.md) |
+| [Lateral](#achado-lateral--mascaramento-de-segredos-no-log) | Segredos lidos por `env()` são mascarados no log. | confirmada para nomes com aparência de credencial e valores de 6 ou mais caracteres (corrigido em 2026-12-06) | credenciais próprias terminam em `_TOKEN`; [solicitação](solicitacoes-mhl/resolvidas/mascaramento-de-segredos.md) |
 
 As premissas refutadas, três por inteiro e a do helper do T11 em parte, têm decisão aprovada pelo usuário em [`progresso.md`](../specs/progresso.md#bloqueios-e-decisões). O timeout por `timeout -k` (T06), a extensão por `pin.json` + bundle (T08) e o helper vazio antes do helper de env (T11) são contornos. A herança de ambiente (T05) ficou como risco aceito até o MHL oferecer controle de ambiente. A regra de nome `_TOKEN` do achado lateral também foi aprovada.
 
@@ -196,7 +196,7 @@ saida: VALOR exit=0 stdout_bytes=200000000;  maximum resident set size 884260864
 - **Não há limite** de stdout capturado: 200 MB voltaram inteiros, com cerca de 880 MB de memória residente.
 
 **Consequência.** Muda o desenho em dois pontos, registrados em "Bloqueios e decisões":
-1. **Credenciais herdadas.** A `solucao.md` pede que "cada integração recebe somente as credenciais que usa". Uma automação do Drogon, um build de código gerado por IA no Gendry ou no Samwell e o próprio CLI de IA veem o token do GitHub do agente. O contorno seria pôr `env -u <NOME> …` à frente do argv no Linux. **O usuário decidiu aceitar a herança como risco**, sem remoção. A limitação vira a solicitação `doc/solicitacoes-mhl/ambiente-do-processo-filho.md`; quando o MHL oferecer controle de ambiente, o wrapper passa a remover as credenciais.
+1. **Credenciais herdadas.** A `solucao.md` pede que "cada integração recebe somente as credenciais que usa". Uma automação do Drogon, um build de código gerado por IA no Gendry ou no Samwell e o próprio CLI de IA veem o token do GitHub do agente. O contorno seria pôr `env -u <NOME> …` à frente do argv no Linux. **O usuário decidiu aceitar a herança como risco**, sem remoção. A limitação vira a solicitação `doc/solicitacoes-mhl/resolvidas/ambiente-do-processo-filho.md`; quando o MHL oferecer controle de ambiente, o wrapper passa a remover as credenciais.
 2. **Saída sem limite.** A saída de automações, builds e CLIs de IA pode ser grande. O wrapper guarda no SQLite só um trecho final limitado (por exemplo, 64 KiB) de stdout e stderr, e o resultado da automação continua vindo pelo arquivo `--dracarys-resultado`.
 
 ## F00-T06 — `cmd.exec_all`
@@ -449,7 +449,7 @@ $ grep -r token-certo $TMP/.mhl → nada
 **Consequência.** Confirma o plano: um `mhl serve a2a` por remetente, cada um com o seu token (`MHL_SERVE_TOKEN`, fora do argv) e só a skill daquele remetente; entrega pendente com reenvio pelo mesmo identificador; idempotência pela chave no SQLite do Raven. Ajustes de detalhe para a Fase 07:
 1. O cliente trata `401` como erro de configuração (não reenvia sem fim), `-32602` e `failed` como recusa definitiva, e `-32001` como "reenviar".
 2. Como não há limite de concorrência, as skills do Raven precisam ser seguras sob execução simultânea; o `ON CONFLICT` no SQLite cobre isso.
-3. A limitação do principal vira a solicitação `doc/solicitacoes-mhl/principal-no-a2a.md`.
+3. A limitação do principal vira a solicitação `doc/solicitacoes-mhl/resolvidas/principal-no-a2a.md`.
 
 ## F00-T11 — git com repositório bare
 
@@ -658,7 +658,7 @@ injecao: ERRO fuso com caracteres inválidos
 2. A validação da configuração confere o fuso antes de usá-lo: no Linux, pela existência de `/usr/share/zoneinfo/<fuso>`, já que o `date` não falha; no Windows, pela exceção do `pwsh`. A imagem Docker garante o pacote `tzdata`, e o instalador Windows exige `pwsh` 7.
 3. O horário local é calculado por um processo externo a partir da época Unix (`time.diff(instante, "1970-01-01T00:00:00Z")`), e a lógica de agenda recebe só o texto `AAAA-MM-DD HH:MM`.
 
-A limitação vira a solicitação `doc/solicitacoes-mhl/fuso-horario.md`. A homologação do `pwsh` no Windows fica para a Fase 11.
+A limitação vira a solicitação `doc/solicitacoes-mhl/resolvidas/fuso-horario.md`. A homologação do `pwsh` no Windows fica para a Fase 11.
 
 ## Achado lateral — mascaramento de segredos no log
 
@@ -687,7 +687,7 @@ depois: [REDACTED] [REDACTED] [REDACTED] [REDACTED] valor-pass-5 valor-auth-6 va
 - `env("NOME", "padrao")` não mascara, como a skill `mhl-tools` documenta.
 - `PASS`, `AUTH`, `PAT` e nomes em português (`SENHA`, `CHAVE`, `CREDENCIAL`) **não** são mascarados, e não há forma explícita de marcar um valor como segredo. A regra de nome não está documentada nas skills.
 
-**Consequência.** Não muda o desenho: credenciais continuam fora de logs (`AGENTS.md`), e o mascaramento é só uma rede de segurança. As credenciais com nome definido pelo Dracarys terminam em `_TOKEN` e são lidas com `env(nome)`, sem padrão. As de nome fixado pelo fornecedor também são mascaradas. A falta de documentação e de marcação explícita virou a [solicitação de mascaramento de segredos](solicitacoes-mhl/mascaramento-de-segredos.md).
+**Consequência.** Não muda o desenho: credenciais continuam fora de logs (`AGENTS.md`), e o mascaramento é só uma rede de segurança. As credenciais com nome definido pelo Dracarys terminam em `_TOKEN` e são lidas com `env(nome)`, sem padrão. As de nome fixado pelo fornecedor também são mascaradas. A falta de documentação e de marcação explícita virou a [solicitação de mascaramento de segredos](solicitacoes-mhl/resolvidas/mascaramento-de-segredos.md).
 
 
 ## Verificação do MHL 3.1.0 e do `mhl.data.sqlite` 1.0.1

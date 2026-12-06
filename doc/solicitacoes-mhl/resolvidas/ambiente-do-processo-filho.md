@@ -1,8 +1,8 @@
 # Solicitação: controle do ambiente de `cmd.exec`, `cmd.exec_all` e `agent`
 
-**Situação.** Atendida no MHL 3.1.0 (2026-12-06): `env:`, `env_remove:` e `env_clear:` em `cmd.exec`, `cmd.exec_all` e agentes `cli/*`. Os critérios 1 a 3 foram verificados no macOS; o 4 (Windows) fica para a Fase 11. [Verificação](../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101).
+**Situação.** Resolvida no MHL 3.1.0 (2026-12-06): `env:`, `env_remove:` e `env_clear:` em `cmd.exec`, `cmd.exec_all` e agentes `cli/*`. Os critérios 1 a 3 foram verificados no macOS; o 4 (Windows) fica para a Fase 11. [Verificação](../../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101).
 
-**Versão testada.** MHL 3.0.0, em macOS 26.6.2 arm64. Investigação: [F00-T05](../investigacao-mhl-3.md#f00-t05--cmdexec-com-timeout-vindo-de-env) e [F00-T13](../investigacao-mhl-3.md#f00-t13--agentes-de-ia).
+**Versão testada.** MHL 3.0.0, em macOS 26.6.2 arm64. Investigação: [F00-T05](../../investigacao-mhl-3.md#f00-t05--cmdexec-com-timeout-vindo-de-env) e [F00-T13](../../investigacao-mhl-3.md#f00-t13--agentes-de-ia).
 
 **Impacto no projeto.** A especificação do Dracarys exige que cada integração receba somente as credenciais que usa. Os agentes iniciam automações .NET, compilam e testam código gerado por IA e chamam CLIs de IA. Como todo processo filho herda o ambiente inteiro do `mhl`, inclusive o que veio do `--env-file`, uma automação ou um build veria o token do GitHub do agente. Um contorno possível seria pôr `env -u <NOME> …` à frente de cada argv no Linux, mas no Windows não há `env`, e a forma equivalente depende de um shell. O projeto aceitou a herança como risco até o MHL oferecer controle de ambiente.
 

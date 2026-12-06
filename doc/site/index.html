@@ -22,7 +22,9 @@
     <symbol id="i-doc" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm8 0v5h5M8 12h7m-7 4h7"/></symbol>
     <symbol id="i-graph" viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="5" rx="1"/><rect x="2.5" y="16" width="7" height="5" rx="1"/><rect x="14.5" y="16" width="7" height="5" rx="1"/><path d="M12 8v4m-6 4v-4h12v4"/></symbol>
     <symbol id="i-issue" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4m0 4h.01"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="m9 5 11 7-11 7V5Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14m6-14v14" stroke-width="2.5"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 5a1 1 0 0 0-1-1H6a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M4 17v4h16v-4"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14m-7-7v14"/></symbol>
@@ -78,8 +80,243 @@
     <section class="wrap section" id="arquitetura" aria-labelledby="architecture-title">
       <div class="section-heading">
         <p class="eyebrow">Arquitetura</p>
-        <h2 id="architecture-title">Quatro agentes, um monorepo.</h2>
-        <p>Os agentes trabalham sobre as automações do GitHub. Cada um tem seu próprio banco SQLite, e a API acessa apenas o banco do Drogon.</p>
+        <h2 id="architecture-title">Dracarys por dentro.</h2>
+        <p>Acompanhe como os serviços da implantação Linux trocam mensagens, executam automações e persistem dados no Docker Compose.</p>
+      </div>
+
+      <div class="system-diagram" data-tabs data-architecture>
+        <div class="diagram-toolbar system-toolbar">
+          <h3><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg> Implantação Docker</h3>
+          <div class="system-controls" data-system-controls role="group" hidden aria-label="Controles da demonstração">
+            <button class="button button-small button-quiet" type="button" data-step-back aria-label="Etapa anterior">Anterior</button>
+            <button class="button button-small button-primary" type="button" data-system-play><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span>Reproduzir</span></button>
+            <button class="button button-small button-quiet" type="button" data-step-next aria-label="Próxima etapa">Próxima</button>
+          </div>
+        </div>
+        <div class="system-scenarios">
+          <div class="tab-buttons system-tabs" data-tab-list hidden aria-label="Cenários de arquitetura">
+            <button type="button" data-tab="mapa-geral">Visão geral</button>
+            <button type="button" data-tab="mapa-execucao">Execução</button>
+            <button type="button" data-tab="mapa-correcao">Correção</button>
+            <button type="button" data-tab="mapa-migracao">Migração</button>
+          </div>
+          <p class="system-count" data-system-count hidden aria-hidden="true"></p>
+        </div>
+        <p class="sr-only" data-system-status aria-live="polite"></p>
+        <section class="system-panel system-overview" id="mapa-geral" data-panel aria-labelledby="mapa-geral-titulo">
+          <h4 id="mapa-geral-titulo" data-tab-heading>Como ler o mapa</h4>
+          <p>Os serviços <code>validate-*</code> checam a configuração antes da partida. Cada agente persiste seu estado no próprio SQLite, e a API acessa o SQLite do Drogon. Escolha um cenário para seguir as mensagens e os dados pelo mapa.</p>
+        </section>
+        <section class="system-panel" id="mapa-execucao" data-panel aria-labelledby="mapa-execucao-titulo">
+          <h4 id="mapa-execucao-titulo" data-tab-heading>Execução sob demanda</h4>
+          <ol class="system-steps">
+            <li data-step="client-gateway gateway-api api-store"><strong>Registrar a solicitação</strong><p>O cliente envia <code>POST /v1/executions</code> pelo NGINX. A API grava o comando no SQLite do Drogon e retorna <code>202</code> com a URL de consulta.</p></li>
+            <li data-step="cron-drogon -drogon-store"><strong>Reservar um comando</strong><p>O <code>supercronic</code> dispara o ciclo do Drogon. O agente reserva um comando pendente no SQLite e fixa o commit da execução.</p></li>
+            <li data-step="repo-drogon drogon-automation automation-target"><strong>Executar a automação</strong><p>O Drogon materializa a versão do monorepo local e executa a automação Console no perfil .NET configurado. A automação acessa a aplicação-alvo.</p></li>
+            <li data-step="-automation-target -drogon-automation drogon-store"><strong>Persistir o resultado</strong><p>O Drogon recebe a saída da automação e grava o resultado da tentativa no próprio SQLite. O vínculo com o comando original permite que a API devolva o resultado ao cliente.</p></li>
+            <li data-step="-api-store -gateway-api -client-gateway"><strong>Devolver o resultado</strong><p>Com <code>GET /v1/executions/{execution_id}</code>, a API consulta o SQLite e devolve o estado e o resultado pelo gateway.</p></li>
+          </ol>
+        </section>
+        <section class="system-panel" id="mapa-correcao" data-panel aria-labelledby="mapa-correcao-titulo">
+          <h4 id="mapa-correcao-titulo" data-tab-heading>Correção com revisão humana</h4>
+          <ol class="system-steps">
+            <li data-step="drogon-github drogon-a2a a2a-raven-db"><strong>Abrir a issue de falha</strong><p>Se a política classifica a falha como corrigível, o Drogon abre a issue no GitHub. A skill A2A <code>RegisterIssue</code> registra no SQLite do Raven o vínculo com a execução.</p></li>
+            <li data-step="-gendry-github gendry-store"><strong>Reservar a issue</strong><p>O Gendry obtém a issue e reserva o trabalho pela ref compartilhada no GitHub. A tentativa fica no SQLite do Gendry.</p></li>
+            <li data-step="gendry-ai"><strong>Preparar uma candidata</strong><p>O Gendry usa o fornecedor de IA configurado por CLI ou API, aplica a alteração em uma área de trabalho e executa as verificações disponíveis.</p></li>
+            <li data-step="gendry-api api-store -drogon-store drogon-automation"><strong>Validar pelo mesmo executor</strong><p>Quando a validação exige executar a automação, o Gendry envia a versão candidata e o perfil à API interna. O Drogon reserva o comando e valida a candidata a partir do volume.</p></li>
+            <li data-step="gendry-github gendry-a2a"><strong>Publicar e notificar o Raven</strong><p>O Gendry publica a branch validada e chama <code>OpenPullRequest</code> no servidor A2A do Three-Eyed Raven dedicado ao Gendry.</p></li>
+            <li data-step="pr-github a2a-raven-db -gendry-a2a"><strong>Entregar o PR para revisão</strong><p>O Raven confere o commit, abre ou recupera o PR e registra o resultado no seu SQLite. O Gendry recebe a confirmação e encaminha a issue para revisão humana.</p></li>
+          </ol>
+        </section>
+        <section class="system-panel" id="mapa-migracao" data-panel aria-labelledby="mapa-migracao-titulo">
+          <h4 id="mapa-migracao-titulo" data-tab-heading>Migração e sincronização da release</h4>
+          <ol class="system-steps">
+            <li data-step="samwell-github samwell-store"><strong>Reservar o ciclo diário</strong><p>O Samwell Tarly reserva a data no GitHub e seleciona até uma automação .NET Framework por monorepo. O SQLite guarda a automação escolhida e seu histórico.</p></li>
+            <li data-step="samwell-ai samwell-store"><strong>Avaliar e migrar a automação</strong><p>O Samwell avalia dependências e usa IA para preparar a candidata em uma área isolada. Registra as decisões e os bloqueios no seu SQLite.</p></li>
+            <li data-step="samwell-store"><strong>Validar origem e candidata</strong><p>O Samwell compara o comportamento em perfis compatíveis. Para validar uma origem .NET Framework, é necessário Windows. Sem ambiente compatível, o ciclo registra o bloqueio e encerra.</p></li>
+            <li data-step="samwell-github samwell-a2a a2a-raven-db"><strong>Publicar e notificar</strong><p>Com validação bem-sucedida, o Samwell publica a tag e a release no GitHub, chama <code>RegisterRelease</code> e o Raven registra a entrega pendente no seu SQLite.</p></li>
+            <li data-step="-raven-github raven-repo raven-store"><strong>Sincronizar a release</strong><p>O <code>raven-sync</code> consulta a release no GitHub, confere a tag e o manifesto, atualiza o catálogo no clone local e marca a release como consumida.</p></li>
+            <li data-step="-samwell-a2a repo-drogon"><strong>Disponibilizar a versão</strong><p>O Samwell recebe a confirmação A2A. O Drogon pode selecionar o novo commit quando a versão migrada e o perfil estiverem habilitados.</p></li>
+          </ol>
+        </section>
+        <figure class="system-figure">
+          <p class="map-scroll-hint">Deslize para explorar o mapa completo.</p>
+          <div class="system-viewport" role="region" aria-label="Mapa da implantação Docker" tabindex="0">
+            <svg class="system-map" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 612" role="img" aria-labelledby="system-map-title" aria-describedby="system-map-description">
+              <title id="system-map-title">Componentes do Dracarys em uma implantação Docker</title>
+              <desc id="system-map-description">Fora da implantação, o cliente acessa o gateway NGINX e os serviços comunicam-se com GitHub, aplicação-alvo e fornecedor de IA. Dentro do Compose, API, Drogon, Three-Eyed Raven, Gendry e Samwell Tarly usam a mesma imagem. O Drogon roda com supercronic e executa a automação .NET. O Raven sincroniza o monorepo e tem três serviços A2A, um por remetente. O volume contém o monorepo, os quatro bancos SQLite, áreas de trabalho, candidatas e registros. A API usa o SQLite do Drogon.</desc>
+              <defs>
+                <marker id="system-arrow" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M1 1l5 3-5 3" fill="none" stroke="#b296ac" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+                </marker>
+                <marker id="system-arrow-start" viewBox="0 0 8 8" refX="2" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M7 1l-5 3 5 3" fill="none" stroke="#b296ac" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+                </marker>
+              </defs>
+              <rect class="map-boundary" x="26" y="110" width="1068" height="485" rx="16"/>
+              <rect class="map-group map-drogon-group" x="254" y="166" width="216" height="265" rx="12"/>
+              <rect class="map-group map-volume" x="41" y="463" width="1038" height="118" rx="11"/>
+              <g class="map-node node-raven map-a2a-group" data-node="raven-a2a">
+                <rect x="493" y="305" width="200" height="128" rx="11"/>
+              </g>
+              <g class="map-edges" aria-hidden="true">
+              <path data-overview="" data-route="client-gateway" data-from="client" data-to="gateway" d="M196 53H240"/>
+              <path data-overview="" data-route="gateway-api" data-from="gateway" data-to="api" d="M305 80v74H138v29"/>
+              <path class="edge-store" data-overview="" data-route="api-store" data-from="api" data-to="drogon-db" d="M138 251V506"/>
+              <path class="edge-store" data-overview="" data-route="drogon-store" data-from="drogon" data-to="drogon-db" d="M311 251v23H205v232"/>
+              <path data-route="cron-drogon" data-from="cron" data-to="drogon" d="M342 295v-39"/>
+              <path class="edge-store" data-route="repo-drogon" data-from="repo" data-to="drogon" d="M308 510v-69h-66V222h27"/>
+              <path data-route="drogon-automation" data-from="drogon" data-to="automation" d="M450 224h9v171h-5"/>
+              <path data-route="automation-target" data-from="automation" data-to="target" d="M416 418v24h65V90h309v-6"/>
+              <path data-route="drogon-github" data-from="drogon" data-to="github" d="M424 188V97h125V84"/>
+              <path class="edge-a2a" data-route="drogon-a2a" data-from="drogon" data-to="raven-issue" d="M450 207h19v146h28"/>
+              <path data-route="raven-github" data-from="raven-sync" data-to="github" d="M593 188V84"/>
+              <path class="edge-store" data-overview="" data-route="raven-repo" data-from="raven-sync" data-to="repo" d="M533 251v38h-59v204h-64v13"/>
+              <path class="edge-store" data-route="raven-store" data-from="raven-sync" data-to="raven-db" d="M645 251v32h56v205h-47v18"/>
+              <path class="edge-store" data-overview="" data-route="a2a-raven-db" data-from="raven-a2a" data-to="raven-db" d="M592 433v73"/>
+              <path data-route="pr-github" data-from="raven-pr" data-to="github" d="M684 375h13V92h-46v-8"/>
+              <path data-route="gendry-github" data-from="gendry" data-to="github" d="M806 188v-67H634V84"/>
+              <path data-route="gendry-ai" data-from="gendry" data-to="ai" d="M856 188v-34h112V84"/>
+              <path data-route="gendry-api" data-from="gendry" data-to="api" d="M748 188v-36H186v31"/>
+              <path class="edge-a2a" data-route="gendry-a2a" data-from="gendry" data-to="raven-pr" d="M765 251v119h-55v11h-22"/>
+              <path class="edge-store" data-overview="" data-route="gendry-store" data-from="gendry" data-to="gendry-db" d="M821 251v255"/>
+              <path data-route="samwell-github" data-from="samwell" data-to="github" d="M981 188v-83H670V84"/>
+              <path data-route="samwell-ai" data-from="samwell" data-to="ai" d="M1045 188V84"/>
+              <path class="edge-a2a" data-route="samwell-a2a" data-from="samwell" data-to="raven-release" d="M940 251v192H662v-21"/>
+              <path class="edge-store" data-overview="" data-route="samwell-store" data-from="samwell" data-to="samwell-db" d="M1002 251v255"/>
+              </g>
+              <circle class="map-packet" data-packet="" r="4" visibility="hidden" aria-hidden="true"/>
+
+              <text x="50" y="140" class="map-boundary-label">Serviços no Docker Compose</text>
+              <text x="1071" y="140" text-anchor="end" class="map-group-label">Mesma imagem · validate-* na partida</text>
+              <text x="270" y="181" class="map-group-label">serviço drogon</text>
+              <text x="506" y="326" class="map-group-label">Raven · servidores A2A</text>
+              <text x="55" y="490" class="map-boundary-label">Volume persistente</text>
+              <text x="1068" y="490" text-anchor="end" class="map-group-label">Áreas de trabalho · candidatas · registros</text>
+
+            <g class="map-node external-node" data-node="client">
+              <rect x="40" y="25" width="156" height="55" rx="9"/>
+              <use href="#i-code" x="51" y="44" width="18" height="18"/>
+              <text x="77" y="50">Cliente</text>
+              <text class="map-node-detail" x="77" y="67">Solicita e consulta</text>
+            </g>
+            <g class="map-node external-node" data-node="gateway">
+              <rect x="244" y="25" width="170" height="55" rx="9"/>
+              <use href="#i-graph" x="255" y="44" width="18" height="18"/>
+              <text x="281" y="50">Gateway externo</text>
+              <text class="map-node-detail" x="281" y="67">NGINX · HTTP</text>
+            </g>
+            <g class="map-node external-node" data-node="github">
+              <rect x="515" y="25" width="164" height="55" rx="9"/>
+              <use href="#i-github" x="526" y="44" width="18" height="18"/>
+              <text x="552" y="50">GitHub</text>
+              <text class="map-node-detail" x="552" y="67">Git · issues · PRs</text>
+            </g>
+            <g class="map-node external-node" data-node="target">
+              <rect x="735" y="25" width="160" height="55" rx="9"/>
+              <use href="#i-terminal" x="746" y="44" width="18" height="18"/>
+              <text x="772" y="50">Aplicação-alvo</text>
+              <text class="map-node-detail" x="772" y="67">Sistema integrado</text>
+            </g>
+            <g class="map-node external-node" data-node="ai">
+              <rect x="932" y="25" width="153" height="55" rx="9"/>
+              <use href="#i-code" x="943" y="44" width="18" height="18"/>
+              <text x="969" y="50">Fornecedor de IA</text>
+              <text class="map-node-detail" x="969" y="67">CLI ou API</text>
+            </g>
+            <g class="map-node node-api" data-node="api">
+              <rect x="50" y="188" width="176" height="63" rx="9"/>
+              <use href="#i-doc" x="61" y="211" width="18" height="18"/>
+              <text x="87" y="217">API ASP.NET Core</text>
+              <text class="map-node-detail" x="87" y="234">.NET 11</text>
+            </g>
+            <g class="map-node node-drogon" data-node="drogon">
+              <rect x="274" y="188" width="176" height="63" rx="9"/>
+              <use href="#i-terminal" x="285" y="211" width="18" height="18"/>
+              <text x="311" y="217">Drogon</text>
+              <text class="map-node-detail" x="311" y="234">Workflow MHL por ciclo</text>
+            </g>
+            <g class="map-node node-raven" data-node="raven-sync">
+              <rect x="498" y="188" width="188" height="63" rx="9"/>
+              <use href="#i-branch" x="509" y="211" width="18" height="18"/>
+              <text x="535" y="217">Three-Eyed Raven</text>
+              <text class="map-node-detail" x="535" y="234">raven-sync · Git</text>
+            </g>
+            <g class="map-node node-gendry" data-node="gendry">
+              <rect x="732" y="188" width="153" height="63" rx="9"/>
+              <use href="#i-tools" x="743" y="211" width="18" height="18"/>
+              <text x="769" y="217">Gendry</text>
+              <text class="map-node-detail" x="769" y="234">Correção assistida</text>
+            </g>
+            <g class="map-node node-samwell" data-node="samwell">
+              <rect x="918" y="188" width="153" height="63" rx="9"/>
+              <use href="#i-layers" x="929" y="211" width="18" height="18"/>
+              <text x="955" y="217">Samwell Tarly</text>
+              <text class="map-node-detail" x="955" y="234">Migração .NET</text>
+            </g>
+            <g class="map-node node-drogon" data-node="cron">
+              <rect x="274" y="295" width="176" height="49" rx="9"/>
+              <use href="#i-clock" x="285" y="311" width="18" height="18"/>
+              <text x="311" y="317">supercronic</text>
+              <text class="map-node-detail" x="311" y="334">Crontab</text>
+            </g>
+            <g class="map-node node-drogon" data-node="automation">
+              <rect x="274" y="369" width="176" height="49" rx="9"/>
+              <use href="#i-code" x="285" y="385" width="18" height="18"/>
+              <text x="311" y="391">Automação .NET</text>
+              <text class="map-node-detail" x="311" y="408">Console no Linux</text>
+            </g>
+            <g class="map-node storage-node" data-node="drogon-db">
+              <rect x="50" y="510" width="176" height="62" rx="9"/>
+              <use href="#i-db" x="61" y="532" width="18" height="18"/>
+              <text x="87" y="538">SQLite do Drogon</text>
+              <text class="map-node-detail" x="87" y="555">Comandos e resultados</text>
+            </g>
+            <g class="map-node storage-node" data-node="repo">
+              <rect x="274" y="510" width="176" height="62" rx="9"/>
+              <use href="#i-branch" x="285" y="532" width="18" height="18"/>
+              <text x="311" y="538">Monorepo local</text>
+              <text class="map-node-detail" x="311" y="555">Commits e catálogo</text>
+            </g>
+            <g class="map-node storage-node" data-node="raven-db">
+              <rect x="498" y="510" width="188" height="62" rx="9"/>
+              <use href="#i-db" x="509" y="532" width="18" height="18"/>
+              <text x="535" y="538">SQLite do Raven</text>
+              <text class="map-node-detail" x="535" y="555">Sync e notificações</text>
+            </g>
+            <g class="map-node storage-node" data-node="gendry-db">
+              <rect x="732" y="510" width="153" height="62" rx="9"/>
+              <use href="#i-db" x="743" y="532" width="18" height="18"/>
+              <text x="769" y="538">SQLite do Gendry</text>
+              <text class="map-node-detail" x="769" y="555">Tentativas por issue</text>
+            </g>
+            <g class="map-node storage-node" data-node="samwell-db">
+              <rect x="918" y="510" width="153" height="62" rx="9"/>
+              <use href="#i-db" x="929" y="532" width="18" height="18"/>
+              <text x="955" y="538">SQLite Samwell</text>
+              <text class="map-node-detail" x="955" y="555">Histórico do ciclo</text>
+            </g>
+              <g class="map-node map-skill node-raven" data-node="raven-issue">
+                <rect x="501" y="338" width="183" height="24" rx="5"/>
+                <text x="510" y="354">RegisterIssue</text><text class="map-skill-source" x="676" y="354" text-anchor="end">Drogon</text>
+              </g>
+              <g class="map-node map-skill node-raven" data-node="raven-pr">
+                <rect x="501" y="369" width="183" height="24" rx="5"/>
+                <text x="510" y="385">OpenPullRequest</text><text class="map-skill-source" x="676" y="385" text-anchor="end">Gendry</text>
+              </g>
+              <g class="map-node map-skill node-raven" data-node="raven-release">
+                <rect x="501" y="400" width="183" height="24" rx="5"/>
+                <text x="510" y="416">RegisterRelease</text><text class="map-skill-source" x="676" y="416" text-anchor="end">Samwell</text>
+              </g>
+            </svg>
+          </div>
+          <figcaption class="system-legend">
+            <span><i class="legend-line" aria-hidden="true"></i> Chamadas e processos</span>
+            <span><i class="legend-line legend-a2a" aria-hidden="true"></i> Notificações A2A</span>
+            <span><i class="legend-line legend-store" aria-hidden="true"></i> Dados persistentes</span>
+            <a href="../../specs/fase-10-empacotamento-linux/spec.md">Spec da implantação Linux</a>
+          </figcaption>
+        </figure>
       </div>
 
       <div class="agents">
@@ -103,48 +340,6 @@
           <h3>Samwell Tarly</h3><p class="agent-role">Migração</p>
           <p>Avalia até uma automação por dia por monorepo e publica uma release quando a candidata passa pela validação.</p>
         </article>
-      </div>
-
-      <div class="diagram" data-tabs>
-        <div class="diagram-toolbar">
-          <h3><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg> Fluxos entre componentes</h3>
-          <button class="button button-small button-quiet" type="button" data-play hidden><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span>Animar fluxo</span></button>
-        </div>
-        <div class="tab-buttons" data-tab-list hidden aria-label="Fluxos entre componentes">
-          <button type="button" data-tab="fluxo-execucao">Execução</button>
-          <button type="button" data-tab="fluxo-correcao">Correção</button>
-          <button type="button" data-tab="fluxo-migracao">Migração</button>
-        </div>
-        <section class="diagram-panel" id="fluxo-execucao" data-panel aria-labelledby="fluxo-execucao-titulo">
-          <h4 id="fluxo-execucao-titulo" data-tab-heading>Execução sob demanda</h4>
-          <ol class="flow">
-            <li><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg><strong>Cliente</strong><small>Envia pelo gateway</small></li>
-            <li><svg class="icon" aria-hidden="true"><use href="#i-doc"/></svg><strong>API .NET 11</strong><small>Registra a solicitação</small></li>
-            <li><svg class="icon" aria-hidden="true"><use href="#i-db"/></svg><strong>SQLite do Drogon</strong><small>Persiste o comando</small></li>
-            <li><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><strong>Drogon</strong><small>Executa a automação</small></li>
-          </ol>
-          <p class="diagram-note">Após gravar o comando, a API responde <code>202</code> com a URL de consulta em <code>Location</code>. O Drogon grava o resultado no mesmo banco.</p>
-        </section>
-        <section class="diagram-panel" id="fluxo-correcao" data-panel aria-labelledby="fluxo-correcao-titulo">
-          <h4 id="fluxo-correcao-titulo" data-tab-heading>Da falha à revisão</h4>
-          <ol class="flow">
-            <li><svg class="icon" aria-hidden="true"><use href="#i-issue"/></svg><strong>Issue no GitHub</strong><small>Aberta pelo Drogon</small></li>
-            <li><svg class="icon" aria-hidden="true"><use href="#i-tools"/></svg><strong>Gendry</strong><small>Publica a candidata validada</small></li>
-            <li><svg class="icon" aria-hidden="true"><use href="#i-branch"/></svg><strong>Three-Eyed Raven</strong><small>Confere o commit e abre o PR</small></li>
-            <li><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg><strong>Equipe</strong><small>Revisa e decide o merge</small></li>
-          </ol>
-          <p class="diagram-note">O Gendry solicita a abertura ao monitor pela skill A2A <code>OpenPullRequest</code>. Se o commit da branch mudou, a candidata volta para validação.</p>
-        </section>
-        <section class="diagram-panel" id="fluxo-migracao" data-panel aria-labelledby="fluxo-migracao-titulo">
-          <h4 id="fluxo-migracao-titulo" data-tab-heading>Da avaliação ao catálogo</h4>
-          <ol class="flow">
-            <li><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg><strong>Samwell Tarly</strong><small>Avalia e valida a candidata</small></li>
-            <li><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg><strong>GitHub Release</strong><small>Disponibiliza a versão validada</small></li>
-            <li><svg class="icon" aria-hidden="true"><use href="#i-branch"/></svg><strong>Three-Eyed Raven</strong><small>Sincroniza a release</small></li>
-            <li><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><strong>Drogon</strong><small>Pode executar a nova versão</small></li>
-          </ol>
-          <p class="diagram-note">O Samwell Tarly notifica o monitor pela skill A2A <code>RegisterRelease</code>. A versão migrada e o perfil precisam estar habilitados na instância.</p>
-        </section>
       </div>
     </section>
 

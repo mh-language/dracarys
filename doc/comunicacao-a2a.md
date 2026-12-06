@@ -63,6 +63,8 @@ O identificador da tarefa A2A serve para acompanhar a tentativa de transporte. P
 
 ## Solicitação aos mantenedores do MHL
 
+**Situação.** Resolvida no MHL 3.1.0 (2026-12-06): `--principal-header` passa o cabeçalho para `context.principal`. O Dracarys continua com um servidor A2A por remetente, porque o token é compartilhado entre quem chama o mesmo servidor. Veja a [solicitação resolvida](solicitacoes-mhl/resolvidas/principal-no-a2a.md) e o [controle das solicitações](solicitacoes-mhl/README.md).
+
 **Contexto.** O Dracarys usa a identidade do agente chamador para limitar quais operações o monitor pode executar. A verificação local usou o MHL 2.3.0.
 
 **Comportamento observado.** Em um servidor A2A de loopback com token e cabeçalho de principal configurados, uma chamada legítima com entradas tipadas executou a skill, mas o resultado exibiu `context.principal` vazio. A confirmação da identidade fica a cargo da entrada interna até esse comportamento ser esclarecido.

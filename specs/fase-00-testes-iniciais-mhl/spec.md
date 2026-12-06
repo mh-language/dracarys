@@ -103,7 +103,7 @@ Cada premissa do desenho fica marcada como **confirmada** ou **refutada**, com e
   - então há uma decisão registrada, aprovada pelo usuário, e os specs afetados estão atualizados.
 - **F00-CA07**
   - Dada a limitação de fuso horário,
-  - quando se lê `doc/solicitacoes-mhl/fuso-horario.md`,
+  - quando se lê `doc/solicitacoes-mhl/resolvidas/fuso-horario.md`,
   - então ela segue o formato da seção "Limitações do MHL" da `solucao.md`.
 
 ## Verificação
