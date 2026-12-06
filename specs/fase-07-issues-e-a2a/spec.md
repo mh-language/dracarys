@@ -41,7 +41,7 @@ EX-09. A notificação do Drogon segue a tabela "Notificações entre agentes" d
 
   Um reinício entre a criação e o registro não duplica a issue. (F07-E02)
 - [ ] **F07-T04** Escrever `a2a.mh`:
-  - `send(target, skill, input, notification_id)` monta o envelope `message/send` confirmado na Fase 00 (F00-T10). O `destino` traz a URL e o **nome** da variável do token, nunca o valor;
+  - `send(target, skill, input, notification_id)` monta o envelope `message/send` confirmado na Fase 00 (F00-T10). O `target` traz a URL e o **nome** da variável do token, nunca o valor;
   - `get_task(target, task)` chama `tasks/get`;
   - `interpret(response)` lê o JSON em `artifacts[0].parts[0].text` e classifica o desfecho:
     - tarefa `completed`: resposta da skill;

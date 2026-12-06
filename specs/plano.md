@@ -46,7 +46,7 @@ Fontes: skills em `~/dev/mhl-lang/skills/` e `CHANGELOG.md`, conferidas na Fase 
 - **Testes.** `Name.run` não aceita workflows `loop`, e os hooks não rodam sob `mhl test`.
 - **Argumentos de tool.** Vinculam por posição, e o lint não acusa troca de ordem.
 - **`git.rev_parse`.** Devolve o hash curto.
-- **`env()`.** Devolve `""` quando a variável está ausente. Com `sensitive: true` (3.1.0), o valor é mascarado em toda saída seguinte e o checkpoint guarda só a referência `env("NOME")`, qualquer que seja o nome. Sem isso, vale a regra automática por nome e tamanho (achado lateral da Fase 00).
+- **`env()`.** Devolve `""` quando a variável está ausente. Com `sensitive: true` (3.1.0), o valor é mascarado em toda saída seguinte e o checkpoint guarda só a referência `env("NAME")`, qualquer que seja o nome. Sem isso, vale a regra automática por nome e tamanho (achado lateral da Fase 00).
 - **`time.*`.** `time.format` e `time.parse` aceitam `zone:` com um nome IANA (3.1.0), com horário de verão e a base de fusos embutida no `mhl`. Fuso desconhecido, `""` e `"Local"` lançam. Sem `zone:`, tudo é UTC.
 - **Estado no checkpoint.** `var`, `mem` e entradas vão para o checkpoint. Credenciais nunca ficam em `var` nem em entradas de workflow servido.
 

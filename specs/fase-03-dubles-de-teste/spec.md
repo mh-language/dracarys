@@ -30,15 +30,15 @@ Nenhum diretamente. As entregas são pré-condição dos cenários EX, MO, CO, M
 
 ## Tarefas
 - [ ] **F03-T01** Escrever o contrato da automação em `src/tests/test-monorepo/AUTOMATION-CONTRACT.md`, que vale também para as automações reais:
-  - `dracarys.json` declara `id`, `tipo` (`console` ou `winforms`), `profile`, `project`, `argumentos` e `result`;
+  - `dracarys.json` declara `id`, `kind` (`console` ou `winforms`), `profile`, `project`, `arguments` e `result`;
   - a execução recebe `--dracarys-parameters <file.json> --dracarys-result <file.json>`;
   - o resultado tem `summary`, `data` e `failure {code, message}`;
   - o código de saída é `0` em caso de sucesso.
 
-  Os perfis em `profiles/<id>.json` declaram `os`, `os_version`, `architecture`, `runtime`, `sdk`, `build_tool`, `requires_desktop` e `dependencias`. (F03-E04)
+  Os perfis em `profiles/<id>.json` declaram `os`, `os_version`, `architecture`, `runtime`, `sdk`, `build_tool`, `requires_desktop` e `dependencies`. (F03-E04)
 - [ ] **F03-T02** Escrever a automação `extract-orders` (Console, `net8.0`) com `Selectors.cs` idêntico ao da fixture na versão A:
   - lê `reference_date`;
-  - lê a URL da aplicação em `DRACARYS_ALVO_URL`;
+  - lê a URL da aplicação em `DRACARYS_TARGET_URL`;
   - procura a tabela pelo seletor;
   - ordena por `order_id` e soma `amount_cents`.
 
@@ -63,7 +63,7 @@ Nenhum diretamente. As entregas são pré-condição dos cenários EX, MO, CO, M
     - `GET barrier` (`{received_first: bool}`);
     - `POST reset`.
   - `persistent-timeout` segura a resposta por mais tempo que um valor configurável. (F03-E02)
-- [ ] **F03-T06** Escrever o FakeGitHub com a API REST mínima usada pelos agentes, todos os endpoints sob `/repos/{dono}/{repo}`:
+- [ ] **F03-T06** Escrever o FakeGitHub com a API REST mínima usada pelos agentes, todos os endpoints sob `/repos/{owner}/{repo}`:
   - issues: criar, listar por label e estado, obter e editar labels e comentários;
   - labels;
   - pulls: criar, devolvendo 422 "A pull request already exists" para o mesmo head e base abertos, e listar por `head`;

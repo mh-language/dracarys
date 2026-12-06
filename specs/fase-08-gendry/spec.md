@@ -37,7 +37,7 @@ CO-01 a CO-10, MO-07, MO-08 e IN-01.
 ## Tarefas
 - [ ] **F08-T01** Escrever o leitor da issue:
   - extrai o bloco entre ```` ```yaml ```` e ```` ``` ```` da seção `## Failure data`;
-  - interpreta as linhas `chave: valor` (o MHL não tem parser YAML);
+  - interpreta as linhas `key: value` (o MHL não tem parser YAML);
   - os campos obrigatórios são `automation_id`, `execution_id`, `executed_version` e `failure_code`;
   - devolve `{ok, data, problem}` com o problema `AUTOMATION_ID_MISSING`, `AUTOMATION_UNKNOWN` (fora do catálogo) ou `FIELD_MISSING:<name>`. (F08-E01)
 - [ ] **F08-T02** Escrever as reservas, conforme o plano:

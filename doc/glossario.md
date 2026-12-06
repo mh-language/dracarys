@@ -218,6 +218,9 @@ As colunas, os índices e os demais valores dessas tabelas seguem a seção "Nom
 | arquivo de resultado: `resumo`, `dados`, `falha.codigo`, `falha.mensagem` | `summary`, `data`, `failure.code`, `failure.message` |
 | `automacoes/<id>/dracarys.json` | `automations/<id>/dracarys.json` |
 | `perfis/<id>.json` | `profiles/<id>.json` |
+| campos do `dracarys.json`: `id`, `tipo` (`console`, `winforms`), `perfil`, `projeto`, `argumentos`, `resultado` | `id`, `kind` (`console`, `winforms`), `profile`, `project`, `arguments`, `result` |
+| campos de `profiles/<id>.json`: `so`, `versao_so`, `arquitetura`, `runtime`, `sdk`, `ferramenta_compilacao`, `requer_desktop`, `dependencias` | `os`, `os_version`, `architecture`, `runtime`, `sdk`, `build_tool`, `requires_desktop`, `dependencies` |
+| `DRACARYS_ALVO_URL` (URL da aplicação-alvo lida pelas automações de referência) | `DRACARYS_TARGET_URL` |
 | `extrair-pedidos`, `extrair-pedidos-winforms`, `extrair-pedidos-auditoria` | `extract-orders`, `extract-orders-winforms`, `extract-orders-audit` |
 | parâmetro `data_referencia` | `reference_date` |
 | tabela `pedidos` (`id="pedidos"`, `pedidos-v2`) | `orders` (`id="orders"`, `orders-v2`) |
@@ -305,6 +308,7 @@ Os specs das fases ainda não implementadas citam estes nomes de contrato. Quem 
 | `src/implantacao/INSTALACAO.md`; `dracarys-<versão>.zip` | `src/deployment/INSTALL.md`; `dracarys-<version>.zip` |
 | entradas: `instalar-windows.mh` `simular`; `desinstalar-windows.mh` `remover_dados`; `construir.mh` `destino` | `install-windows.mh` `simulate`; `uninstall-windows.mh` `remove_data`; `build.mh` `target` |
 | mensagem `PERFIL_INCOMPATIVEL: sessão de desktop indisponível` | `PROFILE_INCOMPATIBLE: desktop session unavailable` |
+| `DRACARYS_VERIFICAR_ALVOS` (Fase 10, aplicações-alvo conferidas por `verify.mh`) | `DRACARYS_VERIFY_TARGETS` |
 
 ## Nomes completados na tradução do código
 

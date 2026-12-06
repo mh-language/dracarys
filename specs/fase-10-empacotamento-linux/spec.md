@@ -56,7 +56,7 @@ IN-07, IN-08 e IN-03 na variante Linux on-premises, simulada localmente. EC2 Lin
   - a conectividade com o GitHub (API e git);
   - o acesso à API pelo gateway (URL informada);
   - a leitura e a escrita de cada agente habilitado no próprio banco;
-  - o acesso às aplicações-alvo listadas em `DRACARYS_VERIFICAR_ALVOS`;
+  - o acesso às aplicações-alvo listadas em `DRACARYS_VERIFY_TARGETS`;
   - a sessão gráfica, quando exigida, o que é não aplicável no Linux;
   - `mhl version` igual a 3.1.0.
 

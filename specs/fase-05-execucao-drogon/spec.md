@@ -35,7 +35,7 @@ EX-01, EX-05, EX-06, EX-07, EX-08, EX-10 e MO-03. O IN-02 é coberto pela parte 
 
 ## Tarefas
 - [ ] **F05-T01** Escrever o catálogo:
-  - lê `automations/*/dracarys.json` e `perfis/*.json` do commit em `refs/dracarys/available`;
+  - lê `automations/*/dracarys.json` e `profiles/*.json` do commit em `refs/dracarys/available`;
   - marca `enabled` conforme `DROGON_ENABLED_AUTOMATIONS` e `DROGON_ENABLED_PROFILES`;
   - grava tudo e atualiza a linha `catalog` com o commit e a data;
   - recarrega quando o commit disponível muda. (F05-E01)
