@@ -1,0 +1,29 @@
+# E2E stack of the Dracarys tests. First version (F04-T06): only the FakeGitHub,
+# for the Three-Eyed Raven's sync scenarios (sync.test.mh). F05-T10 completes it
+# with the gateway, the API, the Drogon, the Raven's sync and the FakeTargetApp.
+#
+#   docker compose -f src/tests/e2e/compose.test.yml up -d --build fake-github
+#   mhl test src/tests/e2e/sync.test.mh
+#   docker compose -f src/tests/e2e/compose.test.yml down
+#
+# - The bare repositories come from a host directory mounted at /srv/git, laid out
+#   as <owner>/<repo>.git: FAKE_GITHUB_REPOS_DIR (an absolute path), by default
+#   src/tests/e2e/repos, outside git. The tests build them there with
+#   test-monorepo/build.mh. On Linux, create the directory before `up`, so that it
+#   belongs to the user who runs the tests and not to root.
+# - The port is published only on 127.0.0.1: FAKE_GITHUB_PORT, 18080 by default.
+# - The tokens are the fake's defaults (token-raven has contents:read).
+name: dracarys-e2e
+
+services:
+  fake-github:
+    build:
+      context: ..
+      dockerfile: FakeGitHub/Dockerfile
+    image: dracarys/fake-github:test
+    environment:
+      FAKE_GITHUB_REPOS_DIR: /srv/git
+    volumes:
+      - ${FAKE_GITHUB_REPOS_DIR:-./repos}:/srv/git
+    ports:
+      - "127.0.0.1:${FAKE_GITHUB_PORT:-18080}:8080"

@@ -158,6 +158,38 @@ test config {
         are_not_equal(Config.problem(git, "file://relative"), "")
     }
 
+    describe url_with_embedded_credentials_is_refused_without_citing_the_value {
+        var git = Config.url("DRACARYS_MONOREPO_URL", ["https", "http", "file"])
+        var refused = [
+            "https://x-access-token:ghp_k9q2secret@github.com/owner/repo.git",
+            "http://user:secret-k9q2@127.0.0.1:18080/fixtures/repo.git",
+            "https://ghp_k9q2secret@github.com/owner/repo.git",
+            "https://user:pass@host?x=1"
+        ]
+
+        for (var value in refused) {
+            are_equal(Config.problem(git, value), "credentials embedded in the URL are not accepted")
+            is_true(Config.has_embedded_credentials(value))
+            is_false(Config.is_valid(git, value))
+        }
+
+        var problems = Config.problems([git], {DRACARYS_MONOREPO_URL: refused[0]})
+
+        are_equal(problems, ["DRACARYS_MONOREPO_URL: credentials embedded in the URL are not accepted"])
+        is_false(problems[0].contains("k9q2"))
+    }
+
+    describe at_sign_outside_the_authority_is_not_a_credential {
+        var git = Config.url("DRACARYS_MONOREPO_URL", ["https", "http", "file"])
+
+        for (var value in ["https://github.com/owner/repo@v1.git", "https://host/path?user=a@b", "https://host#a@b", "file:///srv/a@b/repo.git"]) {
+            is_false(Config.has_embedded_credentials(value))
+            are_equal(Config.problem(git, value), "")
+        }
+
+        is_false(Config.has_embedded_credentials("no-scheme@host"))
+    }
+
     describe pattern_matches_whole_expression_and_describes_format {
         var variable = Config.pattern("DRACARYS_MONOREPO", "[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+", "owner/repo")
 

@@ -9,7 +9,7 @@ namespace Dracarys.Fakes.GitHub;
 /// <item>GET /_control/state: issues, labels, pull requests, releases and refs of every repository;</item>
 /// <item>POST /_control/reset {"first_pull_number"?: n, "next_issue_number"?: n}: forgets the REST
 /// state, the faults and the tokens added by the tests; the repositories on disk stay;</item>
-/// <item>GET, POST {"target", "count"?, "status"?, "delay_ms"?} and DELETE /_control/faults;</item>
+/// <item>GET, POST {"target", "count"?, "status"?, "delay_ms"?, "skip"?} and DELETE /_control/faults;</item>
 /// <item>POST /_control/tokens {"token", "login", "scopes"}: adds or replaces a token.</item>
 /// </list>
 /// </summary>
@@ -126,9 +126,10 @@ public static class ControlApi
             return Invalid("target: expected git-upload-pack, git-receive-pack or \"<METHOD> <path>\".");
         }
 
-        if (!TryNumber(body, "count", out var count) || !TryNumber(body, "status", out var status) || !TryNumber(body, "delay_ms", out var delay, allowZero: true))
+        if (!TryNumber(body, "count", out var count) || !TryNumber(body, "status", out var status)
+            || !TryNumber(body, "delay_ms", out var delay, allowZero: true) || !TryNumber(body, "skip", out var skip, allowZero: true))
         {
-            return Invalid("count, status and delay_ms: expected whole numbers.");
+            return Invalid("count, status, delay_ms and skip: expected whole numbers.");
         }
 
         if (status is not null and (< 400 or > 599))
@@ -136,7 +137,7 @@ public static class ControlApi
             return Invalid("status: expected an HTTP error status, from 400 to 599.");
         }
 
-        var fault = faults.Add(target, count ?? 1, status, delay);
+        var fault = faults.Add(target, count ?? 1, status, delay, skip ?? 0);
         return Results.Json(FaultJson(fault), statusCode: StatusCodes.Status201Created);
     }
 
@@ -167,7 +168,7 @@ public static class ControlApi
     }
 
     static object FaultJson(FaultView fault) =>
-        new { target = fault.Target, remaining = fault.Remaining, status = fault.Status, delay_ms = fault.DelayMs };
+        new { target = fault.Target, remaining = fault.Remaining, status = fault.Status, delay_ms = fault.DelayMs, skip = fault.Skip };
 
     static IResult Invalid(string message) => Results.BadRequest(new { message });
 

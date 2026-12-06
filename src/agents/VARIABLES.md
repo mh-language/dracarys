@@ -32,7 +32,7 @@ The accepted formats:
 | list | Items separated by commas, with no empty item. The spaces around each item are ignored. |
 | time of day | `HH:MM`, from `00:00` to `23:59`. |
 | time zone | IANA name of a time zone, such as `America/Sao_Paulo` or `UTC`, checked by converting an instant with `time.format(zone:)`. MHL uses the host's time zone database when it has one and its embedded copy otherwise, so the same names work on Linux, macOS, Windows and in a container without time zone files. `Local` and unknown names are invalid. Write the name with its case: Linux rejects `america/sao_paulo`, although macOS accepts it. |
-| URL | Starts with one of the listed schemes and has a host. `file:///` requires an absolute path. |
+| URL | Starts with one of the listed schemes and has a host. `file:///` requires an absolute path. A user or a password before the host (`https://user:token@host/…`) is refused, with its own message, because the token would go into the argv and into the messages of `git`: credentials go in the agent's `_TOKEN` variable. |
 | absolute path | Starts with `/` or with a drive letter followed by `\` or `/` (`C:\Dracarys`, `D:/dracarys`). |
 
 ## Masking of credentials in the log
@@ -66,7 +66,7 @@ The section "Outside the `validate.mh` declarations" stays **out of the comparis
 |---|---|---|---|---|---|---|
 | `DRACARYS_INSTANCE_ID` | yes | Instance identifier: 1 to 63 letters, digits, `.`, `-` or `_`, starting with a letter or digit. It goes into the ref reservations. | — | — | `ec2-sa-east-1a` | no |
 | `DRACARYS_DATA_DIR` | yes | Absolute path of the instance's persistent directory: monorepo copies, work and candidates. | — | — | `/var/lib/dracarys` | no |
-| `DRACARYS_MONOREPO_URL` | yes | `https://`, `http://` or `file://` URL of the monorepo. | — | — | `https://github.com/owner/monorepo.git` | no |
+| `DRACARYS_MONOREPO_URL` | yes | `https://`, `http://` or `file://` URL of the monorepo, without user or password before the host. | — | — | `https://github.com/owner/monorepo.git` | no |
 | `DRACARYS_MONOREPO` | yes | GitHub repository in the `owner/repo` format. | — | — | `owner/monorepo` | no |
 | `GITHUB_API_URL` | no | `https://` or `http://` URL of the GitHub REST API. | — | `https://api.github.com` | `http://fake-github:8080` | no |
 
@@ -98,11 +98,11 @@ Scheduling belongs to the operating system: the `supercronic` crontab of the `dr
 |---|---|---|---|---|---|---|
 | `RAVEN_DB` | yes | Absolute path of the Raven's SQLite. | — | — | `/var/lib/dracarys/raven.db` | no |
 | `RAVEN_BRANCH` | yes | Text: the monitored branch of the monorepo. | — | — | `main` | no |
-| `RAVEN_INTERVAL` | yes | Duration between sync runs. | `ms`, `s`, `m` or `h` | — | `1m` | no |
+| `RAVEN_INTERVAL` | yes | Duration between the end of a sync run and the start of the next one: the trigger of the sync. | `ms`, `s`, `m` or `h` | — | `1m` | no |
 | `RAVEN_TIME_ZONE` | no | IANA time zone, validated only when defined. Reserved for a future schedule (F04-T07). | — | — | `America/Sao_Paulo` | no |
 | `RAVEN_MAX_ATTEMPTS` | yes | Integer ≥ 1, counting the initial attempt. | attempts per run | — | `2` | no |
-| `RAVEN_ATTEMPT_TIMEOUT` | yes | Duration of each sync attempt. | `ms`, `s`, `m` or `h` | — | `2m` | no |
-| `RAVEN_RETRY_FAILURES` | no | List with items among `GIT_TRANSIENT` and `GIT_PERMANENT`: the git failure classifications that are retried. | — | `GIT_TRANSIENT` | `GIT_TRANSIENT` | no |
+| `RAVEN_ATTEMPT_TIMEOUT` | yes | Duration of each sync attempt, applied to each `git` command of the attempt (`clone`, `fetch` or `pull`, and the local ones). | `ms`, `s`, `m` or `h` | — | `2m` | no |
+| `RAVEN_RETRY_FAILURES` | no | List with items among `GIT_TRANSIENT` and `GIT_PERMANENT`: the git failure classifications that are retried. A new attempt repeats only the operation that failed (`clone`, `fetch` or `pull`). | — | `GIT_TRANSIENT` | `GIT_TRANSIENT` | no |
 | `RAVEN_GITHUB_TOKEN` | yes | The Raven's GitHub credential: reads the repository and the releases and is the only one that creates pull requests. | — | — | `ghp_…` | yes |
 
 The Raven's three A2A servers each get their own token in `MHL_SERVE_TOKEN` (see "MHL runtime").
@@ -192,3 +192,4 @@ Only for tests. Never define them in production.
 | `DRACARYS_TEST_TIMEOUT` | `tests/fixtures/shell-timeout.mh` | duration | Timeout of the `Shell` process test (F01-CA06). |
 | `DRACARYS_TEST_SCENARIO` | `tests/fixtures/db-open.mh` | `no_open` or `switch` | Chooses the scenario of the `Db` process test: without `Db.open`, or switching from Drogon's database to the Raven's and back. |
 | `DRACARYS_TEST_AGENT` | `tests/fixtures/schema-apply.mh` | `Drogon`, `Raven`, `Gendry` or `Samwell` | Chooses the schema of the F01-CA05 process test. |
+| `DRACARYS_MAX_CYCLES` | `raven/sync.mh` (`SyncLoop`) | integer ≥ 1 | Ends the loop with `break`, and exit code 0, after that many iterations. Missing: the loop does not end. Invalid: the startup fails, like the other variables. |

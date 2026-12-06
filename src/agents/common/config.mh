@@ -15,6 +15,8 @@
 // - No message cites the received value.
 // - The values only live in tool local variables, which do not go to the
 //   checkpoint (F00-T04). Nothing here writes to a workflow var, const or mem.
+// - A URL with credentials embedded before the host is refused with its own
+//   problem, which does not cite the value (F04-T02).
 import {Clock} from "clock.mh"
 
 export enum VariableKind { Text, Integer, Duration, Boolean, Choice, List, TimeOfDay, TimeZone, Url, Pattern }
@@ -108,6 +110,10 @@ export tool Config {
             return ""
         }
 
+        if (variable.kind == VariableKind.Url && self.has_embedded_credentials(value)) {
+            return "credentials embedded in the URL are not accepted"
+        }
+
         return self.expected(variable)
     }
 
@@ -171,7 +177,25 @@ export tool Config {
     // Without a declared expression, nothing is accepted: the declaration is incomplete.
     matches_pattern(value: string, expressions: string[]): bool -> !expressions.is_empty() && value.matches(expressions[0])
 
-    is_valid_url(value: string, schemes: string[]): bool -> schemes.any((scheme) -> self.url_has_scheme(value, scheme))
+    // A URL with user or password before the host is refused: the token would go
+    // into the argv of git and into its messages (recommendation of the Phase 01 audit).
+    is_valid_url(value: string, schemes: string[]): bool -> !self.has_embedded_credentials(value) && schemes.any((scheme) -> self.url_has_scheme(value, scheme))
+
+    // True when the authority of the URL (between "://" and the first "/", "?" or
+    // "#") has an "@": https://user:token@host/… or https://user@host/…. An "@" in
+    // the path does not count, and file:/// has no authority.
+    has_embedded_credentials(value: string): bool {
+        var cut = value.split("://")
+
+        if (cut.size() < 2) {
+            return false
+        }
+
+        var rest = value.substring(cut[0].size() + 3, value.size())
+        var authority = rest.split("/")[0].split("?")[0].split("#")[0]
+
+        return authority.contains("@")
+    }
 
     // file:// takes an absolute path; the other schemes, a host.
     url_has_scheme(value: string, scheme: string): bool {

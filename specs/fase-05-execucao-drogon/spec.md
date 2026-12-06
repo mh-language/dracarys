@@ -71,7 +71,7 @@ EX-01, EX-05, EX-06, EX-07, EX-08, EX-10 e MO-03. O IN-02 é coberto pela parte 
 
   A classificação fica em `command.failure_class`. (F05-E04)
 - [ ] **F05-T08** Escrever o Drogon contínuo (decisão do usuário de 2026-12-06). (F05-E05)
-  - **`drogon.mh`.** É um `loop workflow … max <literal grande>`, sem `--resume`, como os demais agentes.
+  - **`drogon.mh`.** É um `loop workflow` sem `max` e sem `--resume`, como os demais agentes.
     - Valida a configuração (`require_valid`), aplica o esquema e ativa o WAL na partida.
     - Cada iteração:
       - recupera os comandos `running` com `reserved_until` vencido: a tentativa em aberto vira `interrupted`, e o comando volta para `pending` se ainda tiver tentativas, ou fica `failed` com `INTERRUPTED`;

@@ -15,7 +15,9 @@ MHL project of the four agents (Drogon, Three-Eyed Raven, Gendry and Samwell Tar
 | `common/*.test.mh` | `mhl test` tests of the common tools |
 | `<agent>/schema.sql` | SQLite schema of each agent (`drogon`, `raven`, `gendry`, `samwell`), idempotent; Drogon's is the single source of the API tables |
 | `<agent>/validate.mh` | Startup validation: the declaration of the agent's variables (`<Agent>Config`) and a workflow that only validates and exits |
-| `<agent>/*.test.mh` | Tests of the pure rule of `validate.mh` and of the schema constraints |
+| `raven/sync-tools.mh` | The Three-Eyed Raven's sync (F04): state of the copy, available version, the run with its attempts (`Sync`), the `sync_run` records (`SyncRuns`) and the support of the loop (`SyncLoop`) |
+| `raven/sync.mh` | The sync daemon (`loop workflow RavenSync`), the `raven-sync` service |
+| `<agent>/*.test.mh` | Tests of the pure rule of `validate.mh`, of the schema constraints and of the agent's tools; `raven/sync.test.mh` runs the loop as a process |
 | `VARIABLES.md` | Reference of the variables per agent and of the API: requiredness, format, unit, default, example and sensitivity |
 | `tests/support.mh` | Test support: project root, temporary files, process `mhl run` (also with `env -i`, or with the variables in the `env:` option of `cmd.exec`) and search for values in the output and in the `--state-dir` |
 | `tests/configs.mh` | Valid test configurations of the four agents and generic checks of the declarations |
@@ -23,6 +25,7 @@ MHL project of the four agents (Drogon, Three-Eyed Raven, Gendry and Samwell Tar
 | `tests/startup.test.mh` | Process test of IN-04: `mhl run <agent>/validate.mh` with `env -i` |
 | `tests/schemas.test.mh` | Schema of each agent applied twice to an empty database, one process per database (F01-CA05) |
 | `tests/variables.test.mh` | `VARIABLES.md` compared with the declarations of the four `validate.mh` (F01-CA09) |
+| `tests/sync-support.mh` | Support of the sync tests: local bare repositories, the environment of a `raven/sync.mh` process and the reading of `sync_run` |
 | `tests/fixtures/` | Workflows used by the process tests |
 
 ## SQLite extension

@@ -257,6 +257,8 @@ As colunas, os índices e os demais valores dessas tabelas seguem a seção "Nom
 | `configuração inválida na partida: …` | `invalid configuration at startup: …` |
 | `<NOME>: ausente` | `<NAME>: missing` |
 | `<NOME>: formato esperado: …` | `<NAME>: expected format: …` |
+| `<NOME>: credencial embutida na URL não é aceita` (Fase 04) | `<NAME>: credentials embedded in the URL are not accepted` |
+| `monorepo indisponível para execução` (Fase 04, `sync_run.error`) | `monorepo unavailable for execution` |
 
 ## Fixtures de teste (`doc/fixtures-de-teste.md`)
 
@@ -292,7 +294,7 @@ Os specs das fases ainda não implementadas citam estes nomes de contrato. Quem 
 | controle dos dublês: `/_controle`, `modo`, `estado`, `layout {original\|alterado}`, `chave-invalida` | `/_control`, `mode`, `state`, `layout {original\|changed}`, `invalid-key` |
 | controle dos dublês: `barreira/liberar`, `barreira` (`recebeu_primeira`), `reiniciar`, `falhas` | `barrier/release`, `barrier` (`received_first`), `reset`, `faults` |
 | serviços do compose: `raven-sinc`, `validar-<agente>`; `gateway-nginx.exemplo.conf` | `raven-sync`, `validate-<agent>`; `gateway-nginx.example.conf` |
-| Raven: `Sinc.sincronizar(cfg)`; Drogon: `trabalho/<comando>/fonte`; A2A: `interpretar(resposta)`, `processar` | `Sync.run(cfg)`; `work/<command>/source`; `interpret(response)`, `process` |
+| Raven: `Sinc.sincronizar(cfg)`; Drogon: `trabalho/<comando>/fonte`; A2A: `interpretar(resposta)`, `processar` | `Sync.synchronize(cfg)` (não `run`, que o MHL 3.1.0 não aceita como método de tool), em `raven/sync-tools.mh`; `work/<command>/source`; `interpret(response)`, `process` |
 | testes E2E: `execucao.test.mh`, `sincronizacao.test.mh`, `correcao.test.mh`, `migracao.test.mh`, `implantacao.test.mh`, `agendamento.test.mh` | `execution.test.mh`, `sync.test.mh`, `fix.test.mh`, `migration.test.mh`, `deployment.test.mh`, `scheduling.test.mh` |
 | Raven: `Sinc.estado_copia(dir)` → `ausente`, `valida`, `corrompida`; `Sinc.versao_disponivel(dir)` | `Sync.copy_state(dir)` → `missing`, `valid`, `corrupt`; `Sync.available_version(dir)` |
 | entrada do ciclo do Drogon `automacao` (`--input automacao=<id>`) | `automation` (`--input automation=<id>`), hoje entrada de `drogon/enqueue.mh` |
@@ -465,7 +467,7 @@ Nomes criados em 2026-12-06 pelos dublês de teste, pelo monorepo de teste e pel
 | Nome | Onde | O que é |
 |---|---|---|
 | `FAKE_GITHUB_REPOS_DIR`, `FAKE_GITHUB_HTML_URL` (padrão `https://github.example.test`), `FAKE_GITHUB_FIRST_PULL_NUMBER`, `FAKE_GITHUB_NEXT_ISSUE_NUMBER`, `FAKE_GITHUB_GIT` | variáveis | Repositórios bare servidos, URL das páginas, numeração e caminho do `git`. |
-| `/_control/faults`: `target` (`git-upload-pack`, `git-receive-pack` ou `"METHOD path"`), `count`, `status`, `delay_ms`, `remaining` | controle | Injeção de falhas. |
+| `/_control/faults`: `target` (`git-upload-pack`, `git-receive-pack` ou `"METHOD path"`), `count`, `status`, `delay_ms`, `skip`, `remaining` | controle | Injeção de falhas. `skip` deixa passar os próximos comandos git (só as requisições autenticadas contam) antes de falhar; serve ao `pull-failure` (MO-04). |
 | `/_control/tokens`: `token`, `login`, `scopes`; escopos `issues`, `pulls`, `contents:read`, `contents:write`, `releases` | controle | Tokens com escopo. |
 | tokens `token-drogon`, `token-raven`, `token-gendry`, `token-samwell`; logins `drogon`, `raven`, `gendry`, `samwell` | padrão do dublê | Um token por agente. |
 | `/_control/reset`: `first_pull_number`, `next_issue_number`; `/_control/state`: `repositories`, `full_name`, `comment_bodies`, `refs`, `tokens`, `faults` | controle | Reinício e inspeção. |
@@ -478,3 +480,28 @@ Nomes criados em 2026-12-06 pelos dublês de teste, pelo monorepo de teste e pel
 |---|---|---|
 | texto do modelo `{summary, patch}` | `/v1/messages`, `/v1/responses` | JSON devolvido como texto da resposta. |
 | `GET /_control/mode`; `calls` (`messages`, `responses`, `total`) | controle | Modo atual e contagem de chamadas. |
+
+## Nomes acrescentados na Fase 04
+
+Nomes criados em 2026-12-06 pela sincronização do monorepo no Three-Eyed Raven. Não têm forma em português, salvo os que a seção "Mensagens" já traduz.
+
+| Nome | Onde | O que é |
+|---|---|---|
+| `monorepo/` | `DRACARYS_DATA_DIR` | Cópia local do monorepo mantida pelo Raven: clone da branch `RAVEN_BRANCH`, com a versão disponível em `refs/dracarys/available`. O Drogon lê dela a partir da Fase 05. |
+| `tool Sync`: `copy_state(dir)` (`missing`, `valid`, `corrupt`), `available_version(dir)`, `synchronize(cfg)`, `attempt(cfg, operation)`, `is_retryable(error, retry)`, `describe(outcome)` | `raven/sync-tools.mh` | Estado da cópia, versão disponível, ciclo de sincronização com as tentativas, uma tentativa a partir de uma operação, regra de retentativa e linha de log do ciclo. |
+| tipos `SyncConfig` (`dir`, `url`, `branch`, `max_attempts`, `retry_failures`, `credential`, `timeout_variable`, `timeout`), `SyncAttempt` (`ok`, `operation`, `commit_sha`, `error`, `operations`), `SyncOutcome` (`run`, `status`, `commit_sha`, `failed_operation`, `error`, `attempts`, `available`, `operations`) | `raven/sync-tools.mh` | Entrada de `Sync.synchronize`, resultado de uma tentativa e resultado do ciclo. `credential` é o nome da variável do token, nunca o valor. |
+| `tool SyncRuns`: `start`, `attempt`, `attempt_failed`, `succeed`, `record_failure`, `recover`, `interrupted`, `all` | `raven/sync-tools.mh` | Gravação do ciclo em `sync_run`: início, cada tentativa, cada tentativa que falha, conclusão, falha, fechamento dos ciclos interrompidos na partida e o texto desse fechamento. |
+| `tool SyncLoop`: `start`, `config`, `config_from`, `copy_dir`, `cycle`, `max_cycles`, `is_last`, `wait`; `prompt RavenSchemaSql` | `raven/sync-tools.mh` | Apoio ao loop: validação e esquema na partida, configuração lida do ambiente, um ciclo, limite de ciclos e espera de `RAVEN_INTERVAL`. O `prompt` lê o `schema.sql` relativo ao arquivo. |
+| `loop workflow RavenSync` (step `Cycle`, `mem cycles`) | `raven/sync.mh` | Daemon de sincronização do Raven (serviço `raven-sync`). |
+| valores de `sync_run.failed_operation`: `clone`, `fetch`, `pull`, `unknown` | banco do Raven | Operação da falha. `unknown` quando a cópia não pôde ser inspecionada ou o processo terminou durante o ciclo. |
+| `interrupted: the process ended before the run finished` | `sync_run.error` | Ciclo deixado `in_progress` por um processo encerrado, fechado como `failed` na partida seguinte. |
+| `sync run <id>: …`, `sync iteration failed: …` | log do `raven-sync` | Linhas de log de cada ciclo, de cada tentativa que falha e da falha inesperada de uma iteração. |
+| `Config.has_embedded_credentials(value)` | `common/config.mh` | Verdadeiro quando a URL tem usuário ou senha antes do host (`https://user:token@host/…`). |
+| `tests/fixtures/sync-runs.mh` (`workflow SyncRunsDump`); linha `runs: <json>` | `src/agents/tests/` | Fixture que imprime as linhas de `sync_run` do banco em `RAVEN_DB`, para os testes de processo e o E2E. |
+| `tests/sync-support.mh` (`tool SyncSupport`: `git`, `origin`, `commit`, `diverge`, `push`, `url`, `rev`, `environment`, `loop_file`, `run_loop`, `start`, `wait_for`, `contains`, `runs`, `is_root`) | `src/agents/tests/` | Apoio dos testes da sincronização: repositórios bare locais, ambiente de um processo `raven/sync.mh`, execução em primeiro plano ou em segundo plano e leitura de `sync_run`. |
+| `tool SyncFixture` (`sync-tools.test.mh`), `tool SyncLoopCase` (`sync.test.mh`) | `src/agents/raven/` | Apoio local dos testes de unidade e de processo da sincronização. |
+| `tool SyncE2e` | `src/tests/e2e/sync.test.mh` | Apoio dos cenários E2E: FakeGitHub (`/_control/reset`, `/_control/faults`), construção do repositório de cada cenário e um ciclo do Raven contra ele. |
+| imagem `dracarys/fake-github:test` | `src/tests/e2e/compose.test.yml` | Imagem do FakeGitHub construída pelo Compose de teste. |
+| `FAKE_GITHUB_PORT` (padrão `18080`) | `src/tests/e2e/compose.test.yml` e `sync.test.mh` | Porta do FakeGitHub publicada em `127.0.0.1`. |
+| `src/tests/e2e/repos/` | host, fora do git | Diretório padrão de `FAKE_GITHUB_REPOS_DIR` no host, montado em `/srv/git` no contêiner. |
+| projeto `dracarys-e2e`; repositórios `fixtures/sync-mo-01`, `sync-mo-02`, `sync-mo-04-fetch`, `sync-mo-04-pull`, `sync-mo-05`, `sync-mo-06` | compose e E2E | Nome do projeto do Compose de teste e repositórios bare de cada cenário MO. |

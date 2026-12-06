@@ -15,6 +15,11 @@
 -- the start, the attempts, the available commit on success or the operation and the
 -- error on failure. On the first sync that fails, error records that the
 -- monorepo is unavailable for execution.
+-- Written by raven/sync-tools.mh (SyncRuns): attempts is updated as each attempt
+-- starts, and failed_operation and error as each attempt fails, so a run that
+-- succeeded after a retry keeps the failure of the earlier attempt.
+-- failed_operation is clone, fetch or pull, or unknown when the copy could not be
+-- inspected or the process ended during the run.
 CREATE TABLE IF NOT EXISTS sync_run (
     id               INTEGER PRIMARY KEY,
     started_at       TEXT NOT NULL,
@@ -22,7 +27,7 @@ CREATE TABLE IF NOT EXISTS sync_run (
     status           TEXT NOT NULL DEFAULT 'in_progress' CHECK (status IN ('in_progress', 'succeeded', 'failed')),
     branch           TEXT NOT NULL,
     commit_sha       TEXT,
-    failed_operation TEXT,                           -- clone, fetch or pull
+    failed_operation TEXT,                           -- clone, fetch, pull or unknown
     error            TEXT,
     attempts         INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     CHECK ((status = 'in_progress') = (ended_at IS NULL)),

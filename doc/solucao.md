@@ -110,7 +110,7 @@ Os parâmetros são definidos por instância. Cada agente deve validar suas vari
 | Agente | Parâmetros operacionais em variáveis de ambiente |
 | --- | --- |
 | Drogon | Habilitação do agendador, agenda e fuso horário das execuções programadas, máximo de tentativas por trabalho, limite de trabalhos simultâneos e timeout por tentativa. |
-| Three-Eyed Raven | Intervalo ou agenda e fuso horário da sincronização, máximo de tentativas e timeout por tentativa de sincronização. |
+| Three-Eyed Raven | Branch monitorada, intervalo da sincronização (o fuso horário fica reservado para uma agenda futura), máximo de tentativas, falhas elegíveis para retentativa e timeout por tentativa de sincronização. |
 | Gendry | Máximo de tentativas por issue, limite de correções simultâneas e timeout por tentativa de correção. |
 | Samwell Tarly | Habilitação, horário diário e fuso horário do monorepo, automações elegíveis, versão .NET de destino e perfis de validação disponíveis. |
 
@@ -211,7 +211,7 @@ Em *Game of Thrones*, o Three-Eyed Raven é um vidente que guia Bran Stark em vi
 5. **Sincronizar migrações publicadas.** Ao receber a notificação do Samwell Tarly, o Three-Eyed Raven consulta a release no GitHub, busca a tag, confere o commit e os metadados de versão e perfil e registra a versão no catálogo local. A consulta periódica às releases também identifica publicações pendentes, inclusive quando a branch está no mesmo commit. A versão fica disponível para seleção pelo Drogon nas instâncias em que ela e seu perfil estiverem habilitados. O monitor confirma o consumo pelo identificador da release após sincronizá-la com êxito.
 6. **Tratar falhas de sincronização.** Se a sincronização da branch falhar, o Three-Eyed Raven registra o erro em seu banco SQLite e preserva a última versão sincronizada com sucesso. Se a falha ocorrer na primeira sincronização, registra que a branch ainda está indisponível para execução. Releases com falha de sincronização seguem pendentes para o próximo ciclo.
 
-A branch de origem, o gatilho de sincronização e o mecanismo para manter estável a versão usada por execuções em andamento estão em aberto.
+A branch de origem é a de `RAVEN_BRANCH`. O gatilho da sincronização é um intervalo: o ciclo seguinte começa `RAVEN_INTERVAL` depois do fim do anterior. A versão sincronizada fica disponível na ref local `refs/dracarys/available`, e o Drogon fixa o SHA dessa ref ao reservar cada comando e materializa a versão no diretório do comando. Assim, a sincronização seguinte não altera as execuções em andamento. Os detalhes estão em "Decisões de implementação", no item "Sincronização do monorepo".
 
 ## Passo a passo do Gendry
 
@@ -482,6 +482,12 @@ Estas decisões fecham pontos que esta especificação deixa abertos. Os testes 
 - **Drogon contínuo.** O Drogon fica ativo o tempo todo, como os demais agentes, e atende os comandos da API em segundos. Cada comando reservado roda em um processo de execução próprio, sem credenciais, que materializa a versão, compila, executa as tentativas e grava o resultado. A vaga de simultaneidade se libera quando esse processo termina, sem esperar os demais comandos. O limite é global e contado no banco, e cada reserva tem prazo: um processo de execução que morre deixa o comando órfão até o prazo vencer, e o Drogon o devolve à fila. A triagem, a abertura de issue e as notificações ficam no processo principal do Drogon, que guarda as credenciais.
 - **Contrato da automação.** O Drogon passa os parâmetros e recebe o resultado por arquivos (`--dracarys-parameters <file>` e `--dracarys-result <file>`). O resultado traz `summary`, `data` e `failure.code` e vem junto do código de saída. A automação é compilada uma vez por comando, fora do timeout da tentativa.
 - **Timeout da tentativa.** No Linux, o Drogon aplica o timeout de cada tentativa com `timeout -k <carência> <limite>` do GNU coreutils, que dá à automação uma carência para encerrar. O estouro vira a falha `TIMEOUT`. O timeout do `cmd.exec` do MHL serve de rede de segurança. No Windows, esse timeout do `cmd.exec` é o próprio timeout da tentativa, porque não há como pedir o encerramento a um processo sem console.
+- **Sincronização do monorepo.**
+  - O gatilho é o intervalo `RAVEN_INTERVAL`, contado do fim de um ciclo ao início do seguinte, de modo que dois ciclos nunca se sobrepõem. `RAVEN_TIME_ZONE` fica reservado para uma agenda futura: é validado quando definido, mas não é usado.
+  - A cópia local fica em `DRACARYS_DATA_DIR/monorepo`. Cada ciclo faz o `git clone` na primeira vez e, depois, o `git fetch`, seguido do `git pull --ff-only` só quando a branch remota mudou. A versão disponível só avança no fim de um ciclo bem-sucedido, com `git update-ref refs/dracarys/available <sha>`, que é atômico.
+  - Uma retentativa repete só a operação que falhou (clone, fetch ou pull), quando a classificação da falha está em `RAVEN_RETRY_FAILURES`, até `RAVEN_MAX_ATTEMPTS` tentativas no ciclo. `RAVEN_ATTEMPT_TIMEOUT` limita cada comando `git`.
+  - Uma falha nunca apaga a cópia nem a versão disponível. Na primeira sincronização, o erro registra que o monorepo está indisponível para execução.
+  - A estabilidade das execuções em andamento vem do Drogon: ele fixa o SHA de `refs/dracarys/available` ao reservar o comando e materializa essa versão com `git archive` em `work/<command>/` (Fase 05).
 - **Extensão SQLite.** O pacote `mhl.data.sqlite` 1.0.1 é fixado por URL e sha256 em `src/deployment/extensions.pin.json` e distribuído em bundle ao lado do binário do MHL, na imagem e no instalador Windows. Cada processo de agente escolhe o próprio banco, com o caminho lido da configuração no ponto de uso.
 - **Credenciais.**
   - Cada credencial é lida no ponto de uso, marcada como segredo (`sensitive: true`), e fica fora de argv, logs e checkpoints.

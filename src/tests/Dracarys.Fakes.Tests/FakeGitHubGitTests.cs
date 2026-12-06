@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Dracarys.Fakes.Tests.Support;
@@ -141,6 +142,34 @@ public sealed partial class FakeGitHubGitTests
         Assert.NotEqual(0, late.ExitCode);
         Assert.Contains("stale info", late.Stdout + late.Stderr);
         Assert.Equal($"{firstCommit}\t{reference}", await GitCli.MustAsync(first, Gendry, "ls-remote", "origin", reference));
+    }
+
+    [Fact]
+    public async Task A_fault_with_skip_lets_the_first_fetch_through_and_fails_the_next_two()
+    {
+        // pull-failure (MO-04): the fetch finds B, and the pulls after it fail.
+        await using var github = await GitHubFake.StartAsync();
+        await github.CreateRepositoryAsync();
+        var work = github.Work("skip");
+        await GitCli.MustAsync(work, Raven, "clone", "--quiet", github.GitUrl(), "local");
+        var local = Path.Combine(work, "local");
+
+        using var fault = await github.Fake.PostJsonAsync("/_control/faults", new { target = "git-upload-pack", count = 2, skip = 1 });
+        Assert.Equal(HttpStatusCode.Created, fault.StatusCode);
+        Assert.Equal(1, (await fault.Content.ReadFromJsonAsync<JsonObject>(TestContext.Current.CancellationToken))!["skip"]!.GetValue<int>());
+
+        var outcomes = new List<int>();
+
+        for (var call = 0; call < 4; call++)
+        {
+            outcomes.Add((await GitCli.RunAsync(local, Raven, "fetch", "origin")).ExitCode);
+        }
+
+        Assert.Equal(0, outcomes[0]);
+        Assert.NotEqual(0, outcomes[1]);
+        Assert.NotEqual(0, outcomes[2]);
+        Assert.Equal(0, outcomes[3]);
+        Assert.Empty((await github.Fake.GetJsonAsync("/_control/faults"))["faults"]!.AsArray());
     }
 
     [Fact]

@@ -13,3 +13,5 @@ TestResults/
 .env
 # macOS
 .DS_Store
+# Bare repositories of the E2E tests, served by the FakeGitHub (FAKE_GITHUB_REPOS_DIR)
+src/tests/e2e/repos/

@@ -1,0 +1,485 @@
+// Sync: the Three-Eyed Raven's synchronization of the monorepo (F04-E01), steps 1
+// to 4 and 6 of "Passo a passo do Three-Eyed Raven" in doc/solucao.md.
+//
+// - The local copy is DRACARYS_DATA_DIR/monorepo, a clone of RAVEN_BRANCH. The
+//   version available to Drogon is refs/dracarys/available in that copy, moved by
+//   git update-ref (atomic) only after a successful attempt. A failure never moves
+//   or deletes it, so the last valid version stays available.
+// - A run makes up to max_attempts attempts, the initial one included. An attempt
+//   starts at an operation and goes to the end: clone; or fetch, comparison of HEAD
+//   with origin/<branch> and, only when they differ, pull --ff-only; then the
+//   publication of the version. A new attempt repeats only the operation that
+//   failed (clone, fetch or pull), never the whole run: in pull-failure, the fetch
+//   ends once and the pull fails in both attempts. It happens only when the
+//   classification of the failure (GIT_TRANSIENT or GIT_PERMANENT, from Git) is in
+//   retry_failures (RAVEN_RETRY_FAILURES).
+// - Each git command of an attempt is limited by the variable named in
+//   timeout_variable (RAVEN_ATTEMPT_TIMEOUT). time.now() has one-second
+//   resolution, so the limit applies per command: an attempt that resumes at the
+//   fetch and goes on to the pull runs two remote commands, each one limited.
+// - The token never passes through here: SyncConfig.credential is the NAME of the
+//   variable, which the Git credential helper reads in the environment of the git
+//   child (Shell keeps only that credential). synchronize reads it once, with
+//   sensitive: true (Config.env_value), to check it and mark it for masking.
+// - SyncRuns records each run in sync_run: the start, each attempt, the
+//   conclusion with the available commit, and the failure with the operation and
+//   the error. A failure while no version is available records "monorepo
+//   unavailable for execution".
+// - A clone that fails on a directory that was absent or empty leaves nothing
+//   behind: a timeout kills git with SIGKILL, before git removes what it wrote.
+//   A corrupt copy (a non-empty directory without .git) is never deleted: git
+//   refuses the clone (GIT_PERMANENT) until someone removes it.
+// - Only the Raven's loop writes to the copy. Drogon only reads objects and refs
+//   (git archive), so a pull does not disturb an execution in progress.
+import {Git, Repository} from "../common/git.mh"
+import {Shell} from "../common/shell.mh"
+import {Config, Variable} from "../common/config.mh"
+import {Db, Agent, Sqlite} from "../common/db.mh"
+import {RavenConfig} from "validate.mh"
+
+/// What a run needs. dir is the local copy; credential is the NAME of the variable
+/// with the token ("" without credential, as with a local file:// remote); the
+/// git commands' timeout comes from the variable named in timeout_variable and,
+/// when it is "", from timeout.
+export type SyncConfig = { dir: string, url: string, branch: string, max_attempts: number, retry_failures: string[], credential: string, timeout_variable: string, timeout?: string }
+
+/// One attempt. operation is where it ended: the one that failed, or the last one
+/// that ran. operations lists the git operations it ran, in order.
+export type SyncAttempt = { ok: bool, operation: string, commit_sha: string, error: string, operations: string[] }
+
+/// A run, as recorded in sync_run. available is the version available after the
+/// run (null when there is none); operations lists every git operation of every
+/// attempt. failed_operation and error keep the last failed attempt, also on a run
+/// that succeeded after a retry.
+export type SyncOutcome = { run: number, status: string, commit_sha: string, failed_operation: string, error: string, attempts: number, available?: string, operations: string[] }
+
+/// The text of the Raven's schema. A file-sourced prompt is resolved relative to
+/// this file, so the loop applies the schema from any working directory; the
+/// schema has no ${...}, and a test compares this text with the file.
+export prompt RavenSchemaSql() from "schema.sql"
+
+export tool Sync {
+    // missing: the path does not exist; valid: a directory with .git; corrupt: it
+    // exists without .git (an empty directory included), or a file is in its place.
+    copy_state(path: string): string {
+        if (!fs.exists(path)) {
+            return "missing"
+        }
+
+        if (!dir.exists(path)) {
+            return "corrupt"
+        }
+
+        if (fs.exists(fs.join(path, ".git"))) {
+            return "valid"
+        }
+
+        return "corrupt"
+    }
+
+    // The full SHA of refs/dracarys/available, or null when the copy is not valid
+    // or the ref does not exist. Without .git, git is not called: it would find a
+    // repository above the copy.
+    available_version(path: string): string {
+        if (self.copy_state(path) != "valid") {
+            return null
+        }
+
+        var argv = Git.local_argv(["rev-parse", "--verify", "--quiet", "${self.available_ref()}^{commit}"])
+        var result = Shell.try_run(argv, Git.shell_options({dir: path}, path))
+
+        if (result.exit_code == 0) {
+            var sha = result.stdout.trim()
+
+            Git.require_sha(sha)
+
+            return sha
+        }
+
+        if (result.exit_code == 1 && result.stderr.trim().is_empty()) {
+            return null
+        }
+
+        fail(Git.failure_message("rev-parse", result))
+    }
+
+    available_ref(): string -> "refs/dracarys/available"
+
+    // The first operation of a run: fetch on a valid copy, clone otherwise. A
+    // corrupt copy also goes to the clone, which git refuses on a non-empty
+    // directory, without the Raven deleting anything.
+    first_operation(state: string): string -> if (state == "valid") "fetch" else "clone"
+
+    repository(cfg: SyncConfig): Repository -> {dir: cfg.dir, credential: cfg.credential, timeout_variable: cfg.timeout_variable, timeout: cfg?.timeout ?? ""}
+
+    // A run: records the start, makes the attempts and records the conclusion or
+    // the failure. A git failure comes back as a failed outcome. An unexpected
+    // error (the copy cannot be inspected, the database fails) closes the run as
+    // failed and is thrown again, for the loop to log it.
+    synchronize(cfg: SyncConfig): SyncOutcome {
+        self.require_url(cfg.url)
+        self.require_credential(cfg.credential)
+
+        var outcome = self.new_outcome(SyncRuns.start(cfg.branch))
+        var operation = "unknown"
+
+        try {
+            operation = self.first_operation(self.copy_state(cfg.dir))
+
+            var again = true
+
+            while (again) {
+                outcome = outcome with { attempts: outcome.attempts + 1 }
+                SyncRuns.attempt(outcome.run, outcome.attempts)
+
+                var result = self.attempt(cfg, operation)
+
+                operation = result.operation
+                outcome = self.after_attempt(outcome, result)
+
+                if (!result.ok) {
+                    SyncRuns.attempt_failed(outcome.run, operation, outcome.error)
+                    log.warn("sync run ${outcome.run}: attempt ${outcome.attempts} failed at ${operation}: ${outcome.error}")
+                }
+
+                again = !result.ok && outcome.attempts < cfg.max_attempts && self.is_retryable(result.error, cfg.retry_failures)
+            }
+
+            return self.close(cfg, outcome)
+        } catch (e) {
+            var failed = outcome with { status: "failed", failed_operation: operation, error: self.failure_text("${e}", self.available_or_null(cfg.dir)) }
+
+            SyncRuns.record_failure(failed)
+            fail("sync run ${outcome.run} failed at ${operation}: ${e}")
+        }
+    }
+
+    new_outcome(run: number): SyncOutcome -> {run: run, status: "in_progress", commit_sha: "", failed_operation: "", error: "", attempts: 0, available: null, operations: []}
+
+    // The outcome after one attempt: the commit on success; the operation and the
+    // summarized error on failure.
+    after_attempt(outcome: SyncOutcome, result: SyncAttempt): SyncOutcome {
+        var operations = [...outcome.operations, ...result.operations]
+
+        if (result.ok) {
+            return outcome with { status: "succeeded", commit_sha: result.commit_sha, available: result.commit_sha, operations: operations }
+        }
+
+        return outcome with { status: "failed", failed_operation: result.operation, error: Shell.summary(result.error), operations: operations }
+    }
+
+    // Records the end of the run. On failure, the available version is read from
+    // the copy, and its absence goes into the error.
+    close(cfg: SyncConfig, outcome: SyncOutcome): SyncOutcome {
+        if (outcome.status == "succeeded") {
+            SyncRuns.succeed(outcome)
+
+            return outcome
+        }
+
+        var available = self.available_or_null(cfg.dir)
+        var closed = outcome with { available: available, error: self.failure_text(outcome.error, available) }
+
+        SyncRuns.record_failure(closed)
+
+        return closed
+    }
+
+    // One attempt, from operation to the end. It never throws: a failure comes
+    // back with the operation where it happened.
+    attempt(cfg: SyncConfig, operation: string): SyncAttempt {
+        var repo = self.repository(cfg)
+        var current = operation
+        var ran = []
+
+        try {
+            if (current == "clone") {
+                ran = ran.append("clone")
+
+                var cloned = self.clone(cfg, repo)
+
+                self.publish(repo, cloned)
+
+                return {ok: true, operation: current, commit_sha: cloned, error: "", operations: ran}
+            }
+
+            if (current == "fetch") {
+                ran = ran.append("fetch")
+
+                var remote = self.fetch(cfg, repo)
+                var local = Git.sha(repo, "HEAD")
+
+                if (local == remote) {
+                    self.publish(repo, local)
+
+                    return {ok: true, operation: current, commit_sha: local, error: "", operations: ran}
+                }
+
+                current = "pull"
+            }
+
+            if (current != "pull") {
+                fail("GIT_PERMANENT: unknown sync operation: ${current}")
+            }
+
+            ran = ran.append("pull")
+
+            var pulled = self.pull(cfg, repo)
+
+            self.publish(repo, pulled)
+
+            return {ok: true, operation: current, commit_sha: pulled, error: "", operations: ran}
+        } catch (e) {
+            return {ok: false, operation: current, commit_sha: "", error: "${e}", operations: ran}
+        }
+    }
+
+    // git clone --branch. A failure on a directory that was absent or empty
+    // removes what the clone left there.
+    clone(cfg: SyncConfig, repo: Repository): string {
+        var existed = fs.exists(cfg.dir)
+        var fresh = self.is_absent_or_empty(cfg.dir)
+
+        try {
+            return Git.clone(repo, cfg.url, cfg.branch)
+        } catch (e) {
+            if (fresh) {
+                self.discard_partial_clone(cfg.dir, existed)
+            }
+
+            fail("${e}")
+        }
+    }
+
+    is_absent_or_empty(path: string): bool {
+        if (!fs.exists(path)) {
+            return true
+        }
+
+        if (!dir.exists(path)) {
+            return false
+        }
+
+        return dir.list(path).is_empty()
+    }
+
+    // Only called when the path was absent or empty before the clone, so all that
+    // it holds came from that clone.
+    discard_partial_clone(path: string, existed: bool): bool {
+        if (!dir.exists(path)) {
+            return true
+        }
+
+        dir.clear(path)
+
+        if (!existed) {
+            dir.delete(path)
+        }
+
+        return true
+    }
+
+    // git fetch, then the SHA of origin/<branch>.
+    fetch(cfg: SyncConfig, repo: Repository): string {
+        Git.fetch(repo)
+
+        return self.remote_branch_sha(cfg, repo)
+    }
+
+    // git pull --ff-only, which must bring HEAD to origin/<branch>. A copy on another
+    // local branch does not get there and fails.
+    pull(cfg: SyncConfig, repo: Repository): string {
+        var pulled = Git.pull(repo)
+        var remote = self.remote_branch_sha(cfg, repo)
+
+        if (pulled != remote) {
+            fail("GIT_PERMANENT: git pull did not bring the copy to origin/${cfg.branch}")
+        }
+
+        return pulled
+    }
+
+    // The SHA of origin/<branch> in the copy. A missing branch (removed from the
+    // remote, or a wrong RAVEN_BRANCH) is permanent.
+    remote_branch_sha(cfg: SyncConfig, repo: Repository): string {
+        try {
+            return Git.sha(repo, "refs/remotes/origin/${cfg.branch}")
+        } catch (e) {
+            if ("${e}".contains("git rev-parse failed (exit 1)")) {
+                fail("GIT_PERMANENT: branch ${cfg.branch} not found on the remote after git fetch")
+            }
+
+            fail("${e}")
+        }
+    }
+
+    // Moves refs/dracarys/available to the commit (git update-ref, atomic).
+    publish(repo: Repository, sha: string): bool -> Git.update_ref(repo, self.available_ref(), sha)
+
+    // A new attempt only for a classification listed in retry_failures.
+    is_retryable(error: string, retry_failures: string[]): bool -> retry_failures.contains(Git.classification(error))
+
+    // The available version, or null also when it cannot be read.
+    available_or_null(path: string): string {
+        try {
+            return self.available_version(path)
+        } catch (e) {
+            return null
+        }
+    }
+
+    // The error recorded on failure, summarized. Without an available version, the
+    // monorepo is unavailable for execution, and the error says so first.
+    failure_text(error: string, available: string): string {
+        var text = Shell.summary(error)
+
+        if (available == null) {
+            return "${self.unavailable()}: ${text}"
+        }
+
+        return text
+    }
+
+    unavailable(): string -> "monorepo unavailable for execution"
+
+    // Refuses a URL with credentials before the host, without citing it.
+    require_url(url: string): bool {
+        if (Config.has_embedded_credentials(url)) {
+            fail("monorepo URL: credentials embedded in the URL are not accepted")
+        }
+
+        return true
+    }
+
+    // Reads the credential with sensitive: true (masked from here on) and checks that
+    // it is set. The value never leaves this method.
+    require_credential(name: string): bool {
+        if (name.is_empty()) {
+            return true
+        }
+
+        if (Config.env_value(Config.credential(name)).trim().is_empty()) {
+            fail("${name}: missing")
+        }
+
+        return true
+    }
+
+    // The log line of a run.
+    describe(outcome: SyncOutcome): string {
+        var ran = "(${outcome.operations.join(", ")})"
+        var available = outcome?.available ?? "none"
+
+        if (outcome.status == "succeeded") {
+            return "sync run ${outcome.run}: succeeded after ${outcome.attempts} attempt(s) ${ran}; available: ${available}"
+        }
+
+        return "sync run ${outcome.run}: failed at ${outcome.failed_operation} after ${outcome.attempts} attempt(s) ${ran}; available: ${available}: ${outcome.error}"
+    }
+}
+
+// The sync_run table (raven/schema.sql). Each update only touches a run still
+// in_progress, so a closed run is never rewritten.
+export tool SyncRuns {
+    // The start of a run. Returns its id.
+    start(branch: string): number -> Sqlite.query("INSERT INTO sync_run (started_at, branch) VALUES (?1, ?2) RETURNING id", Db.now(), branch)[0].id
+
+    // The number of the attempt that is starting.
+    attempt(run: number, n: number): number -> Sqlite.exec("UPDATE sync_run SET attempts = ?2 WHERE id = ?1 AND status = 'in_progress'", run, n)
+
+    // The operation and the error of an attempt that failed; the run goes on.
+    attempt_failed(run: number, operation: string, error: string): number -> Sqlite.exec("UPDATE sync_run SET failed_operation = ?2, error = ?3 WHERE id = ?1 AND status = 'in_progress'", run, operation, error)
+
+    // The conclusion, with the available commit.
+    succeed(outcome: SyncOutcome): number -> Sqlite.exec("UPDATE sync_run SET status = 'succeeded', ended_at = ?2, commit_sha = ?3, attempts = ?4 WHERE id = ?1 AND status = 'in_progress'", outcome.run, Db.now(), outcome.commit_sha, outcome.attempts)
+
+    // The failure, with the operation and the error.
+    record_failure(outcome: SyncOutcome): number -> Sqlite.exec("UPDATE sync_run SET status = 'failed', ended_at = ?2, failed_operation = ?3, error = ?4, attempts = ?5 WHERE id = ?1 AND status = 'in_progress'", outcome.run, Db.now(), outcome.failed_operation, outcome.error, outcome.attempts)
+
+    // At startup: a run left in_progress belongs to a process that ended in the
+    // middle of it. There is nothing to resume, because the next run starts over,
+    // so it is closed as failed. Returns how many.
+    recover(): number -> Sqlite.exec("UPDATE sync_run SET status = 'failed', ended_at = ?1, failed_operation = coalesce(failed_operation, 'unknown'), error = ?2 || coalesce(' (last failed attempt: ' || error || ')', '') WHERE status = 'in_progress'", Db.now(), self.interrupted())
+
+    interrupted(): string -> "interrupted: the process ended before the run finished"
+
+    all(): any[] -> Sqlite.query("SELECT id, started_at, ended_at, status, branch, commit_sha, failed_operation, error, attempts FROM sync_run ORDER BY id")
+}
+
+// Support of the loop (sync.mh): the configuration read from the environment at
+// the point of use, one run per iteration and the wait between runs.
+export tool SyncLoop {
+    // on session_start: validates the configuration, with DRACARYS_MAX_CYCLES, applies
+    // the schema and closes the runs left in_progress. Returns a log line.
+    start(): string {
+        Config.require_valid([...RavenConfig.declaration(), self.max_cycles_variable()])
+        Db.open(Agent.Raven)
+        Db.enable_wal()
+        Sqlite.execScript(RavenSchemaSql())
+
+        var closed = SyncRuns.recover()
+
+        return "raven sync started; interrupted runs closed: ${closed}"
+    }
+
+    // Only for tests: the number of iterations after which the loop ends.
+    max_cycles_variable(): Variable -> Config.optional(Config.integer("DRACARYS_MAX_CYCLES", 1), "")
+
+    // The run's configuration, read from the environment. Holds no credential.
+    config(): SyncConfig {
+        var declaration = RavenConfig.declaration()
+        var values = {}
+
+        for (var name in ["DRACARYS_DATA_DIR", "DRACARYS_MONOREPO_URL", "RAVEN_BRANCH", "RAVEN_MAX_ATTEMPTS", "RAVEN_RETRY_FAILURES"]) {
+            values[name] = Config.read(declaration, name)
+        }
+
+        return self.config_from(values)
+    }
+
+    // Pure rule of config(): values maps each variable to the text read (validated).
+    config_from(values: any): SyncConfig -> {
+        dir: self.copy_dir(values.get("DRACARYS_DATA_DIR", "")),
+        url: values.get("DRACARYS_MONOREPO_URL", ""),
+        branch: values.get("RAVEN_BRANCH", ""),
+        max_attempts: Config.to_integer(values.get("RAVEN_MAX_ATTEMPTS", "1")),
+        retry_failures: Config.to_list(values.get("RAVEN_RETRY_FAILURES", "")),
+        credential: "RAVEN_GITHUB_TOKEN",
+        timeout_variable: "RAVEN_ATTEMPT_TIMEOUT"
+    }
+
+    // The local copy of the monorepo, inside the instance's data directory.
+    copy_dir(data_dir: string): string -> fs.join(data_dir, "monorepo")
+
+    // One iteration: opens the database, runs one sync and logs its outcome.
+    cycle(): SyncOutcome {
+        Db.open(Agent.Raven)
+
+        var outcome = Sync.synchronize(self.config())
+        var line = Sync.describe(outcome)
+
+        if (outcome.status == "succeeded") {
+            log.info(line)
+        } else {
+            log.warn(line)
+        }
+
+        return outcome
+    }
+
+    // DRACARYS_MAX_CYCLES, or 0 (no limit) when it is missing. Validated by start().
+    max_cycles(): number {
+        var text = env("DRACARYS_MAX_CYCLES").trim()
+
+        return if (text.is_empty()) 0 else Config.to_integer(text)
+    }
+
+    is_last(cycles: number, max: number): bool -> max > 0 && cycles >= max
+
+    // Waits RAVEN_INTERVAL, read at the point of use.
+    wait(): bool {
+        time.sleep(Config.read(RavenConfig.declaration(), "RAVEN_INTERVAL"))
+
+        return true
+    }
+}

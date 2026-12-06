@@ -122,3 +122,8 @@ mhl test src/tests/e2e/deployment.test.mh
 ## Fora do escopo e pendências
 - A homologação em EC2 Linux depende de conta AWS e de uma AMI.
 - IN-06 depende de tokens reais do GitHub.
+- Riscos da sincronização do Raven, registrados na Fase 04 ("Bloqueios e decisões" do `progresso.md`), a avaliar nesta fase com a operação:
+  - um `SIGKILL` de timeout durante um fetch ou pull pode deixar um `.lock` do git na cópia; as tentativas seguintes falham como `GIT_PERMANENT` até a remoção manual;
+  - um processo morto no meio do primeiro clone deixa um `.git` parcial, que a partida seguinte vê como cópia `valid`; as atualizações falham até a remoção manual.
+
+  Ou o Raven passa a tratá-los na partida, ou o procedimento de operação e a verificação inicial (`verify.mh`) explicam como reconhecê-los e corrigi-los.

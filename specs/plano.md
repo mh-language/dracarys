@@ -54,7 +54,7 @@ Fontes: skills em `~/dev/mhl-lang/skills/` e `CHANGELOG.md`, conferidas na Fase 
 ## Desenho
 
 ### Princípios
-- **Daemons sem `--resume`.** Todo agente de longa duração (Drogon, Raven, Gendry e Samwell) é um `loop workflow … max <literal grande>`. Cada iteração envolve as chamadas em `try`, registra o erro e chama `complete()`. Um `fail` não capturado derruba o processo, e o supervisor reinicia. `DRACARYS_MAX_CYCLES` encerra com `break` nos testes.
+- **Daemons sem `--resume`.** Todo agente de longa duração (Drogon, Raven, Gendry e Samwell) é um `loop workflow` sem `max` no cabeçalho, que roda até o processo ser parado (decisão do usuário de 2026-12-06). O `break` de `DRACARYS_MAX_CYCLES` é obrigatório: sem `max` e sem `break`, o lint avisa que o loop não tem como parar. Cada iteração envolve as chamadas em `try`, registra o erro e chama `complete()`. Um `fail` não capturado derruba o processo, e o supervisor reinicia. `DRACARYS_MAX_CYCLES` encerra com `break` nos testes.
   - O estado durável vive em máquinas de estado por item no SQLite de cada agente: comando, tentativa, issue, entrega e ciclo.
   - Na partida, o agente recupera os itens presos em estados intermediários.
   - Cada agente usa um `--state-dir` próprio e parte com `--env-file` vazio.
