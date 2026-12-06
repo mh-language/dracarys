@@ -1,0 +1,46 @@
+// Gendry's startup validation (F01-T08). The workflow only validates and exits:
+// it exits with 0 when the configuration is valid and with 1, and a single message on stderr
+// with every variable with a problem, without the values, when it is invalid.
+//
+// The AI provider credentials (ANTHROPIC_API_KEY, CODEX_API_KEY,
+// COPILOT_GITHUB_TOKEN, OPENAI_API_KEY) depend on GENDRY_AI_PROVIDER and
+// GENDRY_AI_MODE and are validated in Phase 08, as is the combination of the
+// mode and the provider. The reference of the variables is src/agents/VARIABLES.md.
+import {Config, Variable} from "../common/config.mh"
+import {CommonVariables} from "../common/variables.mh"
+
+export tool GendryConfig {
+    declaration(): Variable[] -> [
+        ...CommonVariables.declaration(),
+
+        // Fix.
+        CommonVariables.absolute_path("GENDRY_DB"),
+        Config.list("GENDRY_ENABLED_AUTOMATIONS", []),
+        Config.text("GENDRY_BASE_BRANCH"),
+        Config.integer("GENDRY_MAX_ATTEMPTS", 1),
+        Config.integer("GENDRY_MAX_CONCURRENT", 1),
+        Config.duration("GENDRY_ATTEMPT_TIMEOUT"),
+
+        // AI: the default is the Claude Code CLI (user's decision).
+        Config.optional(Config.choice("GENDRY_AI_MODE", ["CLI", "API"]), "CLI"),
+        Config.optional(Config.choice("GENDRY_AI_PROVIDER", ["claude", "codex", "copilot", "anthropic", "openai"]), "claude"),
+        Config.optional(Config.text("GENDRY_AI_MODEL"), ""),
+
+        // Integrations: GitHub, the Dracarys API (validation of the candidate) and the Raven.
+        CommonVariables.credential("GENDRY_GITHUB_TOKEN"),
+        Config.url("GENDRY_API_URL", ["https", "http"]),
+        Config.url("GENDRY_RAVEN_URL", ["https", "http"]),
+        CommonVariables.credential("GENDRY_RAVEN_TOKEN")
+    ]
+
+    // Pure rule: the problems of the values read, without reading the environment.
+    problems(raw: any): string[] -> Config.problems(self.declaration(), raw)
+}
+
+/// Validates Gendry's configuration at startup and exits. It does not open the database,
+/// does not touch the monorepo or the AI and never writes the values read.
+workflow ValidateGendry {
+    step Validate {
+        Config.require_valid(GendryConfig.declaration())
+    }
+}

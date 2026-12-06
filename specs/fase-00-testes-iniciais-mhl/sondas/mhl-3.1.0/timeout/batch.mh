@@ -1,0 +1,22 @@
+/// exec_all on_timeout probe (request 03).
+workflow Batch {
+    step Show {
+        var rs = cmd.exec_all([["sh", "-c", "echo fast"], ["sh", "-c", "echo before; sleep 30 & sleep 30; echo slow"], ["sh", "-c", "exit 4"]], timeout: 2s, on_timeout: "result")
+        log(json.stringify(rs))
+
+        var one = cmd.exec(["sh", "-c", "sleep 30"], timeout: env("PROBE_TIMEOUT"), on_timeout: "result")
+        log("single=" + json.stringify(one))
+
+        try {
+            cmd.exec(["sh", "-c", "sleep 30"], timeout: 1s)
+        } catch (e) {
+            log("default raises: ${e}")
+        }
+
+        try {
+            cmd.exec(["sh", "-c", "true"], timeout: 1s, on_timeout: "ignore")
+        } catch (e) {
+            log("bad value: ${e}")
+        }
+    }
+}

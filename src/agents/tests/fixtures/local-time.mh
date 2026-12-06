@@ -1,0 +1,19 @@
+// Evidence fixture of F01-CA08: the local time of a UTC instant in an IANA
+// time zone, through the same Clock.local_time (time.format with zone:) as the
+// test common/clock.test.mh:sao_paulo_at_13h_utc_is_10h. The process test
+// common/clock.test.mh:local_time_fixture_prints_the_conversion runs it. Usage:
+//   mhl run tests/fixtures/local-time.mh --input instant=2026-12-03T13:00:00Z --input time_zone=America/Sao_Paulo
+import {Clock} from "../../common/clock.mh"
+
+/// Writes to stdout the local time of the instant in the time zone.
+workflow ShowLocalTime {
+    /// UTC instant in ISO 8601 with Z.
+    input instant: string
+
+    /// IANA time zone, for example America/Sao_Paulo.
+    input time_zone: string
+
+    step Convert {
+        log("local_time: ${json.stringify(Clock.local_time(instant, time_zone))}")
+    }
+}

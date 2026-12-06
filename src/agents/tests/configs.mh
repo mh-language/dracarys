@@ -1,0 +1,160 @@
+// Test configurations of the four agents and generic checks of the
+// declarations (F01-T10, F01-T11).
+//
+// The values are fake and carry the k9q2 marker, so that the process tests
+// look for each one in stdout, stderr and in the --state-dir. The integers
+// have nine digits for the same reason: a short number would show up by chance in
+// the session identifier.
+import {Config, Variable, VariableKind} from "../common/config.mh"
+import {CommonVariables} from "../common/variables.mh"
+
+export tool TestConfigs {
+    common(): any -> {
+        DRACARYS_INSTANCE_ID: "instance-k9q2",
+        DRACARYS_DATA_DIR: "/var/lib/dracarys-k9q2",
+        DRACARYS_MONOREPO_URL: "file:///srv/k9q2/monorepo.git",
+        DRACARYS_MONOREPO: "owner-k9q2/monorepo-k9q2",
+        GITHUB_API_URL: "https://api-k9q2.github.invalid"
+    }
+
+    drogon(): any -> self.common() with {
+        DROGON_DB: "/var/lib/dracarys-k9q2/drogon-k9q2.db",
+        DROGON_ENABLED_AUTOMATIONS: "extract-orders-k9q2, extract-orders-audit-k9q2",
+        DROGON_ENABLED_PROFILES: "linux-dotnet8-k9q2",
+        DROGON_SCHEDULER_ENABLED: "true",
+        DROGON_TIME_ZONE: "America/Sao_Paulo",
+        DROGON_MAX_ATTEMPTS: "918273645",
+        DROGON_MAX_CONCURRENT: "827364519",
+        DROGON_ATTEMPT_TIMEOUT: "7919s",
+        DROGON_TIMEOUT_GRACE: "7907s",
+        DROGON_BUILD_TIMEOUT: "7901m",
+        DROGON_RETRY_FAILURES: "TIMEOUT_K9Q2,APPLICATION_UNAVAILABLE_K9Q2",
+        DROGON_ISSUE_FAILURES: "ELEMENT_NOT_FOUND_K9Q2",
+        DROGON_GITHUB_TOKEN: "ghp_k9q2_drogon_github",
+        DROGON_RAVEN_URL: "https://raven-k9q2.invalid:8710",
+        DROGON_RAVEN_TOKEN: "secret_k9q2_drogon_raven"
+    }
+
+    raven(): any -> self.common() with {
+        RAVEN_DB: "/var/lib/dracarys-k9q2/raven-k9q2.db",
+        RAVEN_BRANCH: "main-k9q2",
+        RAVEN_INTERVAL: "7919s",
+        RAVEN_TIME_ZONE: "America/Sao_Paulo",
+        RAVEN_MAX_ATTEMPTS: "918273645",
+        RAVEN_ATTEMPT_TIMEOUT: "7907s",
+        RAVEN_RETRY_FAILURES: "GIT_TRANSIENT,GIT_PERMANENT",
+        RAVEN_GITHUB_TOKEN: "ghp_k9q2_raven_github"
+    }
+
+    gendry(): any -> self.common() with {
+        GENDRY_DB: "C:\\Dracarys-k9q2\\gendry-k9q2.db",
+        GENDRY_ENABLED_AUTOMATIONS: "extract-orders-k9q2",
+        GENDRY_BASE_BRANCH: "main-k9q2",
+        GENDRY_MAX_ATTEMPTS: "918273645",
+        GENDRY_MAX_CONCURRENT: "827364519",
+        GENDRY_ATTEMPT_TIMEOUT: "7919s",
+        GENDRY_AI_MODE: "CLI",
+        GENDRY_AI_PROVIDER: "claude",
+        GENDRY_AI_MODEL: "model-k9q2-gendry",
+        GENDRY_GITHUB_TOKEN: "ghp_k9q2_gendry_github",
+        GENDRY_API_URL: "http://api-k9q2.invalid:8080",
+        GENDRY_RAVEN_URL: "https://raven-k9q2.invalid:8711",
+        GENDRY_RAVEN_TOKEN: "secret_k9q2_gendry_raven"
+    }
+
+    samwell(): any -> self.common() with {
+        SAMWELL_DB: "/var/lib/dracarys-k9q2/samwell-k9q2.db",
+        SAMWELL_ENABLED: "true",
+        SAMWELL_DAILY_TIME: "10:00",
+        SAMWELL_TIME_ZONE: "America/Sao_Paulo",
+        SAMWELL_ELIGIBLE_AUTOMATIONS: "extract-orders-k9q2",
+        SAMWELL_TARGET_DOTNET: "net10.0",
+        SAMWELL_VALIDATION_PROFILES: "linux-dotnet10-k9q2",
+        SAMWELL_AI_MODE: "API",
+        SAMWELL_AI_PROVIDER: "anthropic",
+        SAMWELL_AI_MODEL: "model-k9q2-samwell",
+        SAMWELL_GITHUB_TOKEN: "ghp_k9q2_samwell_github",
+        SAMWELL_RAVEN_URL: "https://raven-k9q2.invalid:8712",
+        SAMWELL_RAVEN_TOKEN: "secret_k9q2_samwell_raven"
+    }
+
+    // ["NAME=value", ...] for TestSupport.run_mhl_isolated.
+    environment(raw: any): string[] -> raw.keys().map((name) -> "${name}=${raw.get(name, "")}")
+
+    // Copy without the name variable.
+    without(raw: any, name: string): any {
+        var rest = {}
+
+        for (var key in raw.keys()) {
+            if (key != name) {
+                rest[key] = raw.get(key, "")
+            }
+        }
+
+        return rest
+    }
+
+    // Copy with name = value.
+    with_value(raw: any, name: string, value: string): any {
+        var copy = self.without(raw, name)
+
+        copy[name] = value
+
+        return copy
+    }
+
+    // The values that a process test looks for in the output and in the state.
+    // Those of closed format (true, false, CLI, 10:00) are left out, since they
+    // show up in any text and do not identify the configuration.
+    searched_values(declaration: Variable[], raw: any): string[] {
+        var closed = [VariableKind.Boolean, VariableKind.Choice, VariableKind.TimeOfDay]
+
+        return declaration
+            .filter((variable) -> !closed.contains(variable.kind))
+            .map((variable) -> "${raw.get(variable.name, "")}")
+            .filter((value) -> !value.is_empty())
+    }
+
+    required(declaration: Variable[]): string[] -> declaration.filter((variable) -> variable.required).map((variable) -> variable.name)
+
+    optional(declaration: Variable[]): string[] -> declaration.filter((variable) -> !variable.required).map((variable) -> variable.name)
+
+    // Required ones that, removed alone from a valid configuration, do not
+    // produce exactly "<NAME>: missing". Expected: [].
+    divergent_missing(declaration: Variable[], valid: any): string[] {
+        return self.required(declaration).filter((name) -> Config.problems(declaration, self.without(valid, name)) != ["${name}: missing"])
+    }
+
+    // Optional ones that, removed from a valid configuration, produce some
+    // problem. Expected: [].
+    divergent_optional(declaration: Variable[], valid: any): string[] {
+        return self.optional(declaration).filter((name) -> !Config.problems(declaration, self.without(valid, name)).is_empty())
+    }
+
+    // Empty variables, or with only spaces, that do not count as missing. Expected: [].
+    divergent_empty(declaration: Variable[], valid: any): string[] {
+        return self.required(declaration).filter((name) -> Config.problems(declaration, self.with_value(valid, name, "  ")) != ["${name}: missing"])
+    }
+
+    // The problem of a single variable with the given value, on top of a
+    // valid configuration.
+    problems_with(declaration: Variable[], valid: any, name: string, value: string): string[] -> Config.problems(declaration, self.with_value(valid, name, value))
+
+    // Credentials without the _TOKEN suffix or outside CommonVariables.credential_names
+    // (a child process would inherit them), or _TOKEN variables that are not
+    // sensitive. Expected: [].
+    divergent_credentials(declaration: Variable[]): string[] {
+        var names = CommonVariables.credential_names()
+
+        return declaration
+            .filter((variable) -> variable.sensitive != variable.name.ends_with("_TOKEN") || (variable.sensitive && !names.contains(variable.name)))
+            .map((variable) -> variable.name)
+    }
+
+    // Repeated names in the declaration. Expected: [].
+    duplicates(declaration: Variable[]): string[] {
+        var names = Config.names(declaration)
+
+        return names.filter((name) -> names.filter((other) -> other == name).size() > 1).unique()
+    }
+}

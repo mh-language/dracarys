@@ -13,7 +13,7 @@ table is `src/mhl-runtime/internal/lsp/signatures.go` in the mhl repository.
 | `pause(reason?)` | never | Suspends the run at this step |
 | `pause(reason?, decision: T)` | `T` | A gate: suspends until a resume passes a decision of `T`, then returns it — once |
 | `complete()` | never | Ends the run as completed |
-| `env(name, default?)` | string | `""` when unset and no default; see `mhl-tools` for fail-closed positions |
+| `env(name, default?, sensitive?)` | string | `""` when unset and no default; `default:` by name too, `sensitive: true` masks the value; see `mhl-tools` for fail-closed positions and masking |
 | `nameof(Name)` | string | A declared top-level name, validated by lint |
 | `type_of(value)` | string | `string`, `number`, `bool`, `array`, `object`, `null`, `enum` |
 | `is_string`, `is_number`, `is_bool`, `is_array`, `is_object`, `is_null`, `is_enum` | bool | `is_null` is also a test assertion inside `describe` |
@@ -47,11 +47,17 @@ must inspect, **raises** means it fails the step unless caught.
 
 | Call | Returns | Error |
 |---|---|---|
-| `cmd.exec(command, timeout?, encoding?, cwd?)` | `{stdout, stderr, exit_code}` | value: non-zero exit is returned |
-| `cmd.exec_all(commands, timeout?, encoding?, cwd?)` | array of the above, input order | value; runs concurrently |
+| `cmd.exec(command, timeout?, encoding?, cwd?, on_timeout?, env?, env_remove?, env_clear?)` | `{stdout, stderr, exit_code}` | value: non-zero exit is returned |
+| `cmd.exec_all(commands, timeout?, encoding?, cwd?, on_timeout?, env?, env_remove?, env_clear?)` | array of the above, input order | value; runs concurrently |
 
 `command` is an argv array (preferred) or a shell string. `cwd:` starts it in that
 directory, like `cd cwd && command`; a missing directory raises before anything runs.
+Outliving `timeout:` raises (for the whole `exec_all` batch) unless `on_timeout: "result"`:
+that command is still killed, and comes back with `timed_out: true` and `exit_code: -1`.
+The child inherits mhl's whole environment, `--env-file` included. `env_remove: ["GITHUB_TOKEN"]`
+drops names, `env: {"A": "1"}` sets strings, and `env_clear: true` starts it empty (Windows
+adds `SYSTEMROOT`); they apply clear → remove → set. A `cli/*` agent takes the same three
+as properties.
 
 ### fs and dir
 
@@ -110,7 +116,7 @@ Returns `{status, body, headers, ok, json}`. A non-2xx status is a **value** (ch
 | `json.stringify(value)` | string | keys sorted |
 | `log.info`, `log.warn`, `log.error` `(...values)` | null | prefixed; `log.error` does not raise |
 | `time.now()` | string | RFC3339 UTC. Datetimes are plain strings |
-| `time.parse(text, layout?)`, `time.format(value, layout?)` | string | `yyyy-MM-dd HH:mm:ss` tokens or Go layouts |
+| `time.parse(text, layout?, zone?)`, `time.format(value, layout?, zone?)` | string | `yyyy-MM-dd HH:mm:ss` tokens or Go layouts; `zone: "America/Sao_Paulo"` = that IANA zone's wall clock (embedded tzdata, unknown zone raises) |
 | `time.add(value, duration)` | string | `time.add(time.now(), 7d)` |
 | `time.diff(a, b)` | number | seconds in `a - b` |
 | `time.compare(a, b)` | number | `-1`, `0`, `1` |

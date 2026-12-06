@@ -73,7 +73,7 @@ Os SDKs 8 e 9 chegaram ao fim do suporte da Microsoft em 10 de novembro de 2026 
 - **Perfis .NET.** Cada instância define os perfis de execução que atende e as versões de SDK, runtime e .NET Framework correspondentes.
 - **SDK alvo da imagem.** Quem prepara a imagem Docker deve informar a versão do SDK .NET para as automações no argumento de build obrigatório `DRACARYS_DOTNET_SDK_VERSION`. A versão escolhida deve ser compatível com os projetos habilitados e com a arquitetura da imagem. [Imagens oficiais do SDK .NET](https://github.com/dotnet/dotnet-docker/blob/main/README.sdk.md).
 - **Variáveis de ambiente.** Cada agente recebe parâmetros operacionais e credenciais por variáveis de ambiente na inicialização. [Configuração por agente](#configuração-por-agente).
-- **Credenciais mínimas.** Cada agente recebe somente as credenciais que usa. No GitHub, o Three-Eyed Raven lê o repositório e as releases e é o único agente com permissão para criar pull requests. O Drogon abre issues. O Gendry atualiza issues, publica branches e recebe a credencial do fornecedor de IA configurado. O Samwell Tarly publica commits, tags e releases de migração. [Permissões para criar pull requests](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request).
+- **Credenciais mínimas.** Cada agente recebe somente as credenciais que usa. No GitHub, o Three-Eyed Raven lê o repositório e as releases e é o único agente com permissão para criar pull requests. O Drogon abre issues. O Gendry atualiza issues, publica branches e recebe a credencial do fornecedor de IA configurado. O Samwell Tarly publica commits, tags e releases de migração e recebe a própria credencial do fornecedor de IA. Drogon, Gendry e Samwell Tarly têm cada um seu token para notificar o Three-Eyed Raven. [Permissões para criar pull requests](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request).
 - **Pacote.** A entrega é um pacote único e versionado, com o instalador Windows, a imagem e os arquivos de implantação Docker para Linux e as instruções das duas modalidades. [Publicação em EC2 e on-premises](#publicação-em-ec2-e-on-premises).
 
 ## Publicação em EC2 e on-premises
@@ -468,6 +468,28 @@ sequenceDiagram
         Migrador->>DB: Registra a causa e as evidências
     end
 ```
+
+## Decisões de implementação
+
+Estas decisões fecham pontos que esta especificação deixa abertos. Os testes do MHL 3.0.0 e a verificação do 3.1.0 que as sustentam estão em [`investigacao-mhl-3.md`](investigacao-mhl-3.md), e o plano completo está em [`specs/plano.md`](../specs/plano.md).
+
+- **Runtime.** Os componentes MHL usam o MHL 3.1.0 e o pacote `mhl.data.sqlite` 1.0.1. O 3.1.0 atendeu as seis [solicitações](solicitacoes-mhl/) abertas durante o 3.0.0.
+- **Idioma do código.** O código e os contratos são escritos em inglês: identificadores, arquivos, mensagens, bancos, variáveis de ambiente, API HTTP, códigos de falha, skills A2A, labels e refs. Esta especificação continua em português e cita os nomes em inglês. [Glossário de nomes](glossario.md).
+- **Controle compartilhado.** As reservas usam refs atômicas `refs/dracarys/...` no próprio monorepo do GitHub. Criar uma reserva é um `git push --force-with-lease=<ref>:`, que tem um único vencedor. Assumir uma reserva é uma troca condicional pelo SHA esperado. Há reservas por issue, pelo ciclo diário de migração e para os bloqueios de migração. O pull request único se apoia no 422 do GitHub, seguido da busca do PR existente.
+- **Notificações.** O Three-Eyed Raven roda um servidor A2A por remetente, cada um com seu token e só com a skill daquele remetente. O servidor em que a chamada chega identifica o remetente. O MHL 3.1.0 também pode identificar o chamador por um cabeçalho (`--principal-header`), mas o token é um só por servidor, e um remetente poderia se declarar outro; por isso o desenho por remetente continua.
+- **IA.** O Gendry usa por padrão o Claude Code CLI. Codex CLI, Copilot CLI, Anthropic Messages API e OpenAI Responses API são selecionáveis por configuração. O Samwell Tarly reutiliza o mesmo módulo, com credencial própria.
+- **Agendamento.** As execuções agendadas são disparadas pelo agendador do sistema operacional. No Linux, um cron de contêiner (`supercronic`) lê um crontab montado por configuração no serviço do Drogon. No Windows, o Agendador de Tarefas cumpre esse papel. Cada disparo acorda um ciclo do Drogon, que não fica ativo entre os disparos. Um disparo a cada minuto atende os comandos da API, e cada linha agendada grava no máximo um comando de origem `scheduled` por automação e minuto local.
+- **Contrato da automação.** O Drogon passa os parâmetros e recebe o resultado por arquivos (`--dracarys-parameters <file>` e `--dracarys-result <file>`). O resultado traz `summary`, `data` e `failure.code` e vem junto do código de saída. A automação é compilada uma vez por comando, fora do timeout da tentativa.
+- **Timeout da tentativa.** No Linux, o Drogon aplica o timeout de cada tentativa com `timeout -k <carência> <limite>` do GNU coreutils, que dá à automação uma carência para encerrar. O estouro vira a falha `TIMEOUT`. O timeout do `cmd.exec_all` do MHL serve de rede de segurança e devolve o resultado de cada item: só o item que estoura fica `TIMEOUT`. No Windows, esse timeout do `cmd.exec_all` é o próprio timeout da tentativa, porque não há como pedir o encerramento a um processo sem console.
+- **Extensão SQLite.** O pacote `mhl.data.sqlite` 1.0.1 é fixado por URL e sha256 em `src/deployment/extensions.pin.json` e distribuído em bundle ao lado do binário do MHL, na imagem e no instalador Windows. Cada processo de agente escolhe o próprio banco, com o caminho lido da configuração no ponto de uso.
+- **Credenciais.**
+  - Cada credencial é lida no ponto de uso, marcada como segredo (`sensitive: true`), e fica fora de argv, logs e checkpoints.
+  - Os comandos `git` com remoto recebem o token por um credential helper que lê a variável de ambiente. Antes dele vem um helper vazio, que impede o cofre de credenciais do sistema de gravar o token.
+  - As credenciais com nome definido pelo Dracarys terminam em `_TOKEN` e são lidas sem valor padrão. O sufixo também entra na regra automática de mascaramento do MHL, uma segunda proteção além da marcação explícita.
+  - Os processos que os agentes iniciam (builds, automações e CLIs de IA) não recebem as credenciais do agente: elas são removidas do ambiente do processo filho. Cada chamada mantém só a credencial de que precisa, como o token do `git` com remoto ou a chave do fornecedor de IA.
+- **Fuso horário.** A hora local vem da conversão de fuso do próprio MHL (`time.format` com `zone:`), com a base de fusos embutida no `mhl`, igual no Linux e no Windows. Um fuso desconhecido é recusado na validação da configuração.
+- **Testes.** Os dublês que servem HTTP (GitHub, aplicação-alvo e fornecedor de IA simulados) são escritos em C#, como ferramental de teste, fora da regra que reserva o código próprio ao MHL.
+- **Implantação Linux.** O Docker Compose tem um serviço por processo, todos da mesma imagem: API, Drogon, sincronização do Three-Eyed Raven, um servidor A2A por remetente, Gendry e Samwell Tarly. Cada agente tem um serviço de validação da configuração, que roda antes dele.
 
 ## Cenários de teste
 

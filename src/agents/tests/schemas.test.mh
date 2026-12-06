@@ -1,0 +1,125 @@
+// Tests of the schemas of the four agents (F01-T07, F01-T10, F01-CA05).
+//
+// F01-CA05 is one process test per agent: each case runs
+// tests/fixtures/schema-apply.mh in a fresh process, with <AGENT>_DB pointing
+// to a new file, so it checks the real path of the variable and an empty
+// database, and compares the tables and indexes of sqlite_master with the
+// expected ones. The in-process cases use the agents' test files.
+import {Agent, Db} from "../common/db.mh"
+import {TestSupport} from "support.mh"
+import {Schemas} from "schemas.mh"
+
+tool SchemaProcess {
+    // Runs the fixture for the agent and returns {exit_code, stderr, objects, db_created}.
+    apply(agent: Agent): any {
+        var name = "schema-${Schemas.folder(agent)}"
+        var state = TestSupport.temp_dir(name)
+        var db = fs.join(state, "data", "${Schemas.folder(agent)}.db")
+        var variable = "${"${agent}".to_upper()}_DB"
+        var fixture = fs.join(TestSupport.agents_root(), "tests", "fixtures", "schema-apply.mh")
+        var result = TestSupport.run_mhl(fixture, ["DRACARYS_TEST_AGENT=${agent}", "${variable}=${db}"], state)
+        var line = result.stdout.split("\n").find((text) -> text.starts_with("objects: "))
+        var objects = if (line == null) null else json.parse(line.substring(9, line.size()))
+        var db_created = fs.exists(db)
+
+        TestSupport.discard(name)
+
+        return {exit_code: result.exit_code, stderr: result.stderr, objects: objects, db_created: db_created}
+    }
+}
+
+test schemas {
+    describe ca05_drogon_applied_twice_on_an_empty_database {
+        var run = SchemaProcess.apply(Agent.Drogon)
+
+        are_equal(run.exit_code, 0)
+        are_equal(run.stderr, "")
+        is_true(run.db_created)
+        are_equal(run.objects, Schemas.expected(Agent.Drogon))
+    }
+
+    describe ca05_raven_applied_twice_on_an_empty_database {
+        var run = SchemaProcess.apply(Agent.Raven)
+
+        are_equal(run.exit_code, 0)
+        are_equal(run.stderr, "")
+        is_true(run.db_created)
+        are_equal(run.objects, Schemas.expected(Agent.Raven))
+    }
+
+    describe ca05_gendry_applied_twice_on_an_empty_database {
+        var run = SchemaProcess.apply(Agent.Gendry)
+
+        are_equal(run.exit_code, 0)
+        are_equal(run.stderr, "")
+        is_true(run.db_created)
+        are_equal(run.objects, Schemas.expected(Agent.Gendry))
+    }
+
+    describe ca05_samwell_applied_twice_on_an_empty_database {
+        var run = SchemaProcess.apply(Agent.Samwell)
+
+        are_equal(run.exit_code, 0)
+        are_equal(run.stderr, "")
+        is_true(run.db_created)
+        are_equal(run.objects, Schemas.expected(Agent.Samwell))
+    }
+
+    describe expected_ones_cover_the_f01_t07_tables {
+        are_equal(Schemas.tables(Agent.Drogon), ["attempt", "automation", "catalog", "command", "delivery", "profile"])
+        are_equal(Schemas.tables(Agent.Raven), ["issue_execution_link", "notification", "pull_request", "release", "sync_run"])
+        are_equal(Schemas.tables(Agent.Gendry), ["candidate", "delivery", "fix_attempt", "handoff", "issue", "validation"])
+        are_equal(Schemas.tables(Agent.Samwell), ["assessed_dependency", "cycle", "cycle_attempt", "delivery", "migration_validation", "publication"])
+    }
+
+    describe delivery_has_the_same_ddl_in_the_three_senders {
+        var drogon = Schemas.section(Agent.Drogon, "delivery")
+
+        is_true(drogon.contains("CREATE TABLE IF NOT EXISTS delivery"))
+        is_true(drogon.contains("CREATE INDEX IF NOT EXISTS delivery_status"))
+        are_equal(Schemas.section(Agent.Gendry, "delivery"), drogon)
+        are_equal(Schemas.section(Agent.Samwell, "delivery"), drogon)
+        are_equal(Schemas.section(Agent.Raven, "delivery"), "")
+    }
+
+    describe only_the_delivery_table_repeats_across_agents {
+        var all = [Agent.Drogon, Agent.Raven, Agent.Gendry, Agent.Samwell].flat_map((agent) -> [...Schemas.tables(agent), ...Schemas.indexes(agent)])
+        var repeated = all.filter((name) -> all.filter((other) -> other == name).size() > 1).unique()
+
+        are_equal(repeated, ["delivery", "delivery_status"])
+    }
+
+    describe each_schema_is_recreated_in_its_agent_test_file {
+        for (var agent in [Agent.Drogon, Agent.Raven, Agent.Gendry, Agent.Samwell]) {
+            is_true(Schemas.recreate(agent))
+            is_true(Schemas.recreate(agent))
+        }
+
+        for (var agent in [Agent.Drogon, Agent.Raven, Agent.Gendry, Agent.Samwell]) {
+            Db.open_test(agent)
+
+            are_equal(Db.objects().filter((object) -> !object.name.starts_with("db_test_")), Schemas.expected(agent))
+        }
+    }
+
+    describe delivery_accepts_the_pending_sent_terminal_cycle {
+        Schemas.recreate(Agent.Drogon)
+
+        var row = {notification_id: "01a24a77-430c-70d9-b1a7-6fd28fa72b12", operation: "RegisterIssue", payload: {issue_number: 42, execution_id: "cd1d4754-e57a-4162-8f4a-d9ab2df7f107"}, created_at: "2026-12-03T14:01:05Z", updated_at: "2026-12-03T14:01:05Z"}
+
+        are_equal(Schemas.insert("delivery", row), 1)
+        are_equal(Schemas.count("delivery"), 1)
+        is_true(Schemas.error("delivery", row).contains("UNIQUE"))
+
+        var cases = [
+            {name: "operation_outside_the_skills", table: "delivery", row: row with {notification_id: "e-2", operation: "OpenPR"}, constraint: "CHECK"},
+            {name: "unknown_status", table: "delivery", row: row with {notification_id: "e-3", status: "delivered"}, constraint: "CHECK"},
+            {name: "payload_list", table: "delivery", row: row with {notification_id: "e-4", payload: [1]}, constraint: "CHECK"},
+            {name: "negative_attempts", table: "delivery", row: row with {notification_id: "e-5", attempts: -1}, constraint: "CHECK"}
+        ]
+
+        are_equal(Schemas.divergent_rejections(cases), [])
+
+        Schemas.recreate(Agent.Drogon)
+    }
+}

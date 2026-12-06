@@ -1,0 +1,103 @@
+// Tests of the pure rule of gendry/validate.mh (F01-T08, F01-T10). The process
+// (mhl run with env -i) is in tests/startup.test.mh.
+import {GendryConfig} from "validate.mh"
+import {Config} from "../common/config.mh"
+import {TestConfigs} from "../tests/configs.mh"
+
+test validate_gendry {
+    describe declares_the_f01_t08_variables_in_order {
+        are_equal(Config.names(GendryConfig.declaration()), [
+            "DRACARYS_INSTANCE_ID",
+            "DRACARYS_DATA_DIR",
+            "DRACARYS_MONOREPO_URL",
+            "DRACARYS_MONOREPO",
+            "GITHUB_API_URL",
+            "GENDRY_DB",
+            "GENDRY_ENABLED_AUTOMATIONS",
+            "GENDRY_BASE_BRANCH",
+            "GENDRY_MAX_ATTEMPTS",
+            "GENDRY_MAX_CONCURRENT",
+            "GENDRY_ATTEMPT_TIMEOUT",
+            "GENDRY_AI_MODE",
+            "GENDRY_AI_PROVIDER",
+            "GENDRY_AI_MODEL",
+            "GENDRY_GITHUB_TOKEN",
+            "GENDRY_API_URL",
+            "GENDRY_RAVEN_URL",
+            "GENDRY_RAVEN_TOKEN"
+        ])
+        are_equal(TestConfigs.duplicates(GendryConfig.declaration()), [])
+    }
+
+    describe ai_credentials_are_left_to_phase_08 {
+        var names = Config.names(GendryConfig.declaration())
+
+        for (var name in ["ANTHROPIC_API_KEY", "CODEX_API_KEY", "COPILOT_GITHUB_TOKEN", "OPENAI_API_KEY"]) {
+            is_false(names.contains(name))
+        }
+    }
+
+    describe valid_config_has_no_problems {
+        are_equal(GendryConfig.problems(TestConfigs.gendry()), [])
+    }
+
+    describe empty_environment_reports_every_required_one_in_order {
+        var declaration = GendryConfig.declaration()
+        var expected = TestConfigs.required(declaration).map((name) -> "${name}: missing")
+
+        are_equal(GendryConfig.problems({}), expected)
+        are_equal(expected.size(), 14)
+    }
+
+    describe each_required_one_missing_or_empty_is_reported_alone {
+        var declaration = GendryConfig.declaration()
+        var valid = TestConfigs.gendry()
+
+        are_equal(TestConfigs.divergent_missing(declaration, valid), [])
+        are_equal(TestConfigs.divergent_empty(declaration, valid), [])
+    }
+
+    describe missing_optional_ones_use_the_default {
+        var declaration = GendryConfig.declaration()
+        var defaults = declaration.filter((variable) -> !variable.required).map((variable) -> "${variable.name}=${variable.default}")
+
+        are_equal(defaults, [
+            "GITHUB_API_URL=https://api.github.com",
+            "GENDRY_AI_MODE=CLI",
+            "GENDRY_AI_PROVIDER=claude",
+            "GENDRY_AI_MODEL="
+        ])
+        are_equal(TestConfigs.divergent_optional(declaration, TestConfigs.gendry()), [])
+    }
+
+    describe invalid_formats_cite_the_expected_format {
+        var declaration = GendryConfig.declaration()
+        var valid = TestConfigs.gendry()
+        var cases = [
+            {name: "GENDRY_DB", value: "gendry.db", problem: "expected format: absolute path (for example, /var/lib/dracarys or C:\\Dracarys)"},
+            {name: "GENDRY_MAX_ATTEMPTS", value: "0", problem: "expected format: integer greater than or equal to 1"},
+            {name: "GENDRY_ATTEMPT_TIMEOUT", value: "30", problem: "expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)"},
+            {name: "GENDRY_AI_MODE", value: "cli", problem: "expected format: one of CLI, API"},
+            {name: "GENDRY_AI_PROVIDER", value: "gemini", problem: "expected format: one of claude, codex, copilot, anthropic, openai"},
+            {name: "GENDRY_API_URL", value: "api:8080", problem: "expected format: URL https:// or http://"},
+            {name: "GENDRY_RAVEN_URL", value: "file:///raven", problem: "expected format: URL https:// or http://"}
+        ]
+        var divergent = cases.filter((item) -> TestConfigs.problems_with(declaration, valid, item.name, item.value) != ["${item.name}: ${item.problem}"])
+
+        are_equal(divergent, [])
+    }
+
+    describe db_accepts_a_windows_absolute_path {
+        var valid = TestConfigs.gendry()
+
+        is_true(valid.GENDRY_DB.starts_with("C:\\"))
+        are_equal(GendryConfig.problems(TestConfigs.with_value(valid, "GENDRY_DB", "D:/dracarys/gendry.db")), [])
+    }
+
+    describe credentials_are_sensitive_and_end_in_token {
+        var declaration = GendryConfig.declaration()
+
+        are_equal(TestConfigs.divergent_credentials(declaration), [])
+        are_equal(declaration.filter((variable) -> variable.sensitive).map((variable) -> variable.name), ["GENDRY_GITHUB_TOKEN", "GENDRY_RAVEN_TOKEN"])
+    }
+}

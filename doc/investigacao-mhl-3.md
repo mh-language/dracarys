@@ -2,6 +2,10 @@
 
 Testes da [Fase 00](../specs/fase-00-testes-iniciais-mhl/spec.md). Cada item registra a pergunta, o programa de teste, o comando, a saída observada e a consequência para o [plano](../specs/plano.md). Os programas ficam em [`specs/fase-00-testes-iniciais-mhl/sondas/`](../specs/fase-00-testes-iniciais-mhl/sondas/), um diretório por tarefa. Para reproduzir, rode o comando indicado a partir do diretório do teste, com o estado e as saídas num diretório temporário (veja "Reprodução" no resumo).
 
+As seis limitações que viraram [solicitações](solicitacoes-mhl/) foram resolvidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1; veja a [verificação do MHL 3.1.0](#verificação-do-mhl-310-e-do-mhldatasqlite-101).
+
+Os arquivos e as saídas das sondas mantêm os nomes da época, em português. As consequências citam os nomes atuais do código, em inglês, conforme o [glossário](glossario.md).
+
 ## Resumo
 
 | Teste | Premissa do plano | Resultado | Consequência |
@@ -23,7 +27,7 @@ Testes da [Fase 00](../specs/fase-00-testes-iniciais-mhl/spec.md). Cada item reg
 | [T12](#f00-t12--http) | `.json` em Problem Details; timeout de env; não-2xx como valor. | confirmada | cabeçalhos lidos pelo nome canônico do Go |
 | [T13](#f00-t13--agentes-de-ia) | `agent` com `command`, `cwd` e `timeout` configuráveis; `claude -p` como não-root. | confirmada | falhas do Claude Code saem em stdout; edição real pendente de credencial |
 | [T14](#f00-t14--fuso-horário) | O MHL não converte fusos; `date` e `pwsh` convertem. | confirmada a limitação | validar o fuso antes de usar; [solicitação](solicitacoes-mhl/fuso-horario.md) |
-| [Lateral](#achado-lateral--mascaramento-de-segredos-no-log) | Segredos lidos por `env()` são mascarados no log. | confirmada só para nomes com `TOKEN`, `SECRET` ou `PASSWORD` | credenciais próprias terminam em `_TOKEN` |
+| [Lateral](#achado-lateral--mascaramento-de-segredos-no-log) | Segredos lidos por `env()` são mascarados no log. | confirmada para nomes com aparência de credencial e valores de 6 ou mais caracteres (corrigido em 2026-12-06) | credenciais próprias terminam em `_TOKEN`; [solicitação](solicitacoes-mhl/mascaramento-de-segredos.md) |
 
 As premissas refutadas, três por inteiro e a do helper do T11 em parte, têm decisão aprovada pelo usuário em [`progresso.md`](../specs/progresso.md#bloqueios-e-decisões). O timeout por `timeout -k` (T06), a extensão por `pin.json` + bundle (T08) e o helper vazio antes do helper de env (T11) são contornos. A herança de ambiente (T05) ficou como risco aceito até o MHL oferecer controle de ambiente. A regra de nome `_TOKEN` do achado lateral também foi aprovada.
 
@@ -82,7 +86,7 @@ step: Segundo / SEGUNDO / resumed pipeline "Retomada"; skipped 1 completed step(
 - Em `loop workflow`, o hook dispara **uma vez por execução**, não a cada iteração. O `mem` acumula entre iterações. Ao atingir `max N`, a saída é 0 com `stopped: max_iterations`.
 - O hook **roda de novo no `--resume`**.
 
-**Consequência.** Confirma o plano: a validação de configuração fica no `on session_start` do loop de cada agente e em `validar.mh`. O código 1 não distingue o motivo, então o prefixo fixo `configuração inválida na partida:` é que identifica o erro de configuração.
+**Consequência.** Confirma o plano: a validação de configuração fica no `on session_start` do loop de cada agente e em `validate.mh`. O código 1 não distingue o motivo, então o prefixo fixo é que identifica o erro de configuração. No código, em inglês, ele é `invalid configuration at startup:`.
 
 ## F00-T03 — `env()` e o arquivo `.env`
 
@@ -314,7 +318,7 @@ mhl extension list → bundled ok;  mhl test teste.mh → PASSED;  mhl lint → 
 
 **Consequência.** Muda a Fase 01 e a Fase 10, registrado em "Bloqueios e decisões":
 1. Corrigir o sha256 em `plano.md` e nos specs para `6ed87fc2…`.
-2. A extensão **não** é vendorizada em `src/agentes/.mhl/extensions`. A fonte única é um `pin.json` versionado (`src/implantacao/extensoes.pin.json`). O desenvolvimento usa um bundle local por `MHL_BUNDLED_EXTENSIONS`, e a imagem Docker e o instalador Windows levam o bundle da plataforma ao lado do binário. O `.gitignore` e o `.dockerignore` excluem `.mhl/`.
+2. A extensão **não** é vendorizada em `src/agents/.mhl/extensions`. A fonte única é um `pin.json` versionado (`src/deployment/extensions.pin.json`). O desenvolvimento usa um bundle local por `MHL_BUNDLED_EXTENSIONS`, e a imagem Docker e o instalador Windows levam o bundle da plataforma ao lado do binário. O `.gitignore` e o `.dockerignore` excluem `.mhl/`.
 3. Os testes das tools com banco usam um arquivo SQLite real em diretório temporário, apontado por variável de ambiente; não há mock da extensão.
 
 ## F00-T09 — Concorrência no SQLite
@@ -515,9 +519,9 @@ $ security delete-internet-password -s 127.0.0.1 -P 18720            (limpeza)
 - Credential helper definido por `GIT_CONFIG_*` no ambiente autentica sem token no argv, na URL ou no `.git/config`.
 - O git consulta **todos** os helpers configurados, inclusive os de sistema e globais, e entrega a credencial aprovada a cada um. Com `osxkeychain` (macOS) ou `manager` (Git for Windows) no nível de sistema, o token vai parar no cofre de credenciais do sistema e passa a autenticar mesmo com outro token no ambiente; isso também mascararia a rotação de um token. Um `credential.helper` vazio antes do helper de env zera a lista e evita isso.
 
-**Consequência.** Confirma o plano para `reservas.mh`, `versoes.mh` e a materialização por `git archive` + `tar`. Duas precisões:
+**Consequência.** Confirma o plano para `reservations.mh`, `versions.mh` e a materialização por `git archive` + `tar`. Duas precisões:
 1. A credencial do git vai por um helper que lê a variável do token, precedido de um helper vazio que zera a lista herdada: `git -c credential.helper= -c credential.helper=<helper>` ou o equivalente em `GIT_CONFIG_COUNT/KEY/VALUE`. O argv leva só o nome da variável. Vale para todo comando `git` com remoto: clone, fetch, pull, push e ls-remote. Como o filho herda todo o ambiente (F00-T05, risco aceito), a variável do token também chega aos demais processos do agente.
-2. A ponte CGI de `t11-git/ponte-http/` é o núcleo do git smart-HTTP do `GitHubSimulado` (Fase 03).
+2. A ponte CGI de `t11-git/ponte-http/` é o núcleo do git smart-HTTP do `FakeGitHub` (Fase 03).
 
 **Pendência.** O comportamento em um repositório real do GitHub (refs `refs/dracarys/…` aceitas e a mesma atomicidade) só pode ser conferido com tokens reais (IN-06).
 
@@ -555,7 +559,7 @@ exit=0
 - Status não-2xx volta como **valor** (`ok=false`); conexão recusada e DNS **lançam**.
 - Redirecionamentos são seguidos por padrão.
 
-**Consequência.** Confirma o plano. Regra para `comum/github.mh` e `comum/a2a.mh` (Fases 04, 07, 08 e 09): ler cabeçalhos pelo nome canônico do Go, por uma função única que normaliza, e distinguir três desfechos: resposta 2xx, resposta de erro (valor, com o `codigo` do Problem Details quando houver) e falha de transporte (exceção, que conta como "tentar de novo").
+**Consequência.** Confirma o plano. Regra para `common/github.mh` e `common/a2a.mh` (Fases 04, 07, 08 e 09): ler cabeçalhos pelo nome canônico do Go, por uma função única que normaliza, e distinguir três desfechos: resposta 2xx, resposta de erro (valor, com o `code` do Problem Details quando houver) e falha de transporte (exceção, que conta como "tentar de novo").
 
 ## F00-T13 — Agentes de IA
 
@@ -593,7 +597,7 @@ exit=1 stdout=[Invalid API key · Fix external API key] stderr=[]
 | Codex | `codex exec --sandbox workspace-write --ephemeral -o <arquivo-resposta> "<prompt>"` (`-C <dir>` se não usar `cwd`; `--skip-git-repo-check` fora de um repositório git) | `CODEX_API_KEY` |
 | Copilot | `copilot -p "<prompt>" --allow-all-tools --no-ask-user -s` (o acesso a arquivos fica restrito ao `cwd`, sem `--allow-all-paths`) | `COPILOT_GITHUB_TOKEN` |
 
-**Consequência.** Confirma o plano para `comum/ia.mh` (Fase 08). Três precisões:
+**Consequência.** Confirma o plano para `common/ai.mh` (Fase 08). Três precisões:
 1. O módulo trata saída diferente de zero como falha da IA e lê a causa no **stdout** (`partial stdout:` do erro do agente), porque o Claude Code escreve ali as falhas de autenticação.
 2. O CLI de IA herda o ambiente do Gendry, inclusive o token do GitHub. É o risco aceito no F00-T05; se for preciso isolar, o agente pode rodar com `command: "env"` e `args: ["-u", <NOME>, …, "claude", "-p", "${prompt}", …]`.
 3. Deixar `"timeout"` fora de `retry_on` e usar `retry: { max_attempts: 1 }`: as tentativas por issue ficam no SQLite, como o plano já prevê.
@@ -649,8 +653,8 @@ injecao: ERRO fuso com caracteres inválidos
 - `pwsh` 7 converte IDs IANA e IDs do Windows e **lança** para fuso inválido, desde que o sistema tenha a base de fusos (`tzdata` no Linux; ICU no Windows 10 1903 ou posterior). O Windows PowerShell 5.1 (.NET Framework) aceita só IDs do Windows; não foi testado.
 - Os layouts do `time.format` misturam tokens próprios (`yyyy`, `HH`, `mm`) com os do Go, e `MST` sai corrompido.
 
-**Consequência.** Confirma o plano para `comum/relogio.mh` (Fase 06), com três regras:
-1. O fuso é validado por regex antes de entrar no `-Command` do `pwsh` (o texto do comando é interpretado). O stderr do `pwsh` vem com códigos de cor ANSI; o `relogio.mh` usa `$PSStyle.OutputRendering = 'PlainText'` ou remove os códigos antes de registrar a mensagem.
+**Consequência.** Confirma o plano para `common/clock.mh` (Fase 06), com três regras:
+1. O fuso é validado por regex antes de entrar no `-Command` do `pwsh` (o texto do comando é interpretado). O stderr do `pwsh` vem com códigos de cor ANSI; o `clock.mh` usa `$PSStyle.OutputRendering = 'PlainText'` ou remove os códigos antes de registrar a mensagem.
 2. A validação da configuração confere o fuso antes de usá-lo: no Linux, pela existência de `/usr/share/zoneinfo/<fuso>`, já que o `date` não falha; no Windows, pela exceção do `pwsh`. A imagem Docker garante o pacote `tzdata`, e o instalador Windows exige `pwsh` 7.
 3. O horário local é calculado por um processo externo a partir da época Unix (`time.diff(instante, "1970-01-01T00:00:00Z")`), e a lógica de agenda recebe só o texto `AAAA-MM-DD HH:MM`.
 
@@ -669,9 +673,81 @@ de_env: [REDACTED] v-key [REDACTED] [REDACTED] v-pass v-auth v-senha v-chave v-c
 depois: [REDACTED] v-key [REDACTED] [REDACTED] v-pass v-auth v-senha v-chave v-credencial v-pat
 ```
 
+**Correção (2026-12-06).** A conclusão original dizia que `API_KEY` não era mascarado. Era um artefato da sonda: o valor de teste `v-key` tem 5 caracteres, e o runtime ignora valores curtos. A regra está em `internal/features/auth/resolver.go` (`LooksSecretName` e `plausibleSecret`) e foi reconferida com valores longos:
+```text
+$ env -i … X_TOKEN=valor-token-1 X_API_KEY=valor-api-key-2 ANTHROPIC_API_KEY=valor-anthropic-3 CODEX_API_KEY=valor-codex-4 \
+      X_PASS=valor-pass-5 X_AUTH=valor-auth-6 X_PAT=valor-pat-7 X_SENHA=valor-senha-8 X_CREDENCIAL=valor-credencial-9 \
+      X_CREDENTIAL=valor-credential-10 CURTO_TOKEN=curto X_CHAVE=valor-chave-11 mhl run mascara.mh --env-file /dev/null
+depois: [REDACTED] [REDACTED] [REDACTED] [REDACTED] valor-pass-5 valor-auth-6 valor-pat-7 valor-senha-8 valor-credencial-9 [REDACTED] curto valor-chave-11
+```
+
 **Conclusões.**
-- Um valor lido por `env()` de uma variável com `TOKEN`, `SECRET` ou `PASSWORD` no nome passa a ser mascarado em toda saída seguinte, inclusive quando aparece como texto literal.
-- `API_KEY`, `PASS`, `AUTH`, `PAT` e nomes em português (`SENHA`, `CHAVE`, `CREDENCIAL`) **não** são mascarados. Assim, `ANTHROPIC_API_KEY` e `CODEX_API_KEY` sairiam em claro se fossem registrados.
+- Um valor lido por `env("NOME")` passa a ser mascarado em toda saída seguinte, inclusive quando aparece como texto literal, se o nome contiver `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PASSPHRASE` ou `CREDENTIAL`, ou `KEY` junto de `API`, `ACCESS`, `PRIVATE`, `SECRET`, `CLIENT`, `ENCRYPT` ou `SIGNING`. Assim, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` e `CODEX_API_KEY` são mascaradas.
+- Só entram valores com 6 ou mais caracteres que não sejam número nem `true`, `false`, `yes`, `no`, `null` ou `none`.
+- `env("NOME", "padrao")` não mascara, como a skill `mhl-tools` documenta.
+- `PASS`, `AUTH`, `PAT` e nomes em português (`SENHA`, `CHAVE`, `CREDENCIAL`) **não** são mascarados, e não há forma explícita de marcar um valor como segredo. A regra de nome não está documentada nas skills.
 
-**Consequência.** Não muda o desenho: credenciais continuam fora de logs (`AGENTS.md`), e o mascaramento é só uma rede de segurança. Regra para a Fase 01 (`VARIAVEIS.md`): as credenciais com nome definido pelo Dracarys terminam em `_TOKEN`. As de nome fixado pelo fornecedor (`ANTHROPIC_API_KEY`, `CODEX_API_KEY`) ficam registradas como não mascaradas.
+**Consequência.** Não muda o desenho: credenciais continuam fora de logs (`AGENTS.md`), e o mascaramento é só uma rede de segurança. As credenciais com nome definido pelo Dracarys terminam em `_TOKEN` e são lidas com `env(nome)`, sem padrão. As de nome fixado pelo fornecedor também são mascaradas. A falta de documentação e de marcação explícita virou a [solicitação de mascaramento de segredos](solicitacoes-mhl/mascaramento-de-segredos.md).
 
+
+## Verificação do MHL 3.1.0 e do `mhl.data.sqlite` 1.0.1
+
+**Pergunta.** O MHL 3.1.0 e a release `packages-v1.1.1`, publicados em 2026-12-06, atendem as seis [solicitações](solicitacoes-mhl/)? O projeto continua passando com eles?
+
+**Versões.**
+- `mhl version` → `mhl 3.1.0`. O binário instalado em `~/.mhl/bin/mhl` tem o mesmo sha256 (`f3a81e7a…`) do `mhl-3.1.0-darwin-arm64.tar.gz` publicado, cujo sha256 (`97b4cc6a…`) confere com o `checksums.txt` da release `v3.1.0`.
+- `mhl.data.sqlite` 1.0.1 na release `packages-v1.1.1`: `…/packages-v1.1.1/mhl-sql-sqlite.tar.gz#sha256=fd50dfc293de380b151d6f5a837fa0673baa44763d5b34efe3a31d45228dc03b`, conferido pelo `mhl extension bundle`. O `doctor` dá `ok    mhl.data.sqlite 1.0.1 (bundled with mhl)`. A cópia local em `~/dev/mhl-lang/src/mhl-packages/dist/release/` é um build `snapshot` (`a2932f92…`) e não serve de pin.
+- As skills da 3.1.0 em `~/dev/mhl-lang/skills` diferem das copiadas em `.claude/skills` só em `mhl-tools/SKILL.md` e `mhl-language/references/stdlib.md`, que documentam os recursos abaixo.
+
+**Programas.** Em [`specs/fase-00-testes-iniciais-mhl/sondas/mhl-3.1.0/`](../specs/fase-00-testes-iniciais-mhl/sondas/mhl-3.1.0/), um diretório por solicitação. Os de SQLite rodam com `MHL_BUNDLED_EXTENSIONS` apontando para um bundle gerado do `pin.json` da pasta. O fuso e o SQLite também rodaram no contêiner `alpine:3.20` arm64, sem `/usr/share/zoneinfo`, com o `mhl` 3.1.0 oficial para linux-arm64 (sha256 conferido com o `checksums.txt`).
+
+**Saída observada.**
+```text
+# sqlite/: mhl test sqlite.test.mh → 9 passed (macOS e Alpine); mhl test dir → 2 passed, cada arquivo no seu banco
+criterion_1: One conta 1 linha e Two conta 2, em one.db e two.db
+criterion_2: OneReader.exec: sql-sqlite: exec is disabled (read_only: true) — this extension is for DQL
+criterion_3: path calculado por Where.path() grava em a.db e depois em b.db; voltar para a lê 1 linha
+criterion_4: busy_timeout one={"timeout":1234} two={"timeout":4321}
+
+# tz/: mhl run tz.mh (macOS; Alpine sem zoneinfo e com TZ=Asia/Tokyo dão o mesmo)
+sp=10:00  ny_dec=08:00  ny_jul=09:00  rfc=2026-12-03T10:00:00-03:00  mst=08:00 EST  utc=13:00
+parse=2026-12-03T13:00:00Z   (time.parse("2026-12-03 10:00", "yyyy-MM-dd HH:mm", zone: "America/Sao_Paulo"))
+unknown: time.format: unknown time zone "America/Nao_Existe"
+local: time.format: time zone "Local": name an IANA zone such as "America/Sao_Paulo" or "UTC"
+
+# env/: env -i PATH HOME KEEP_X=kept mhl run child.mh --env-file agent.env (SECRET_X vem do --env-file)
+inherit=[from-env-file][kept]   remove=[][kept]   clear=A=1   exec_all=one[] two[][b]
+agent=[][kept][from-agent]      (agent cli com env_remove e env)
+o mesmo nome em env e em env_remove → cmd.exec: env: "KEEP_X" is both set in env and listed in env_remove
+
+# timeout/: mhl run batch.mh, timeout: 2s e on_timeout: "result"
+[{"exit_code":0,"stdout":"fast\n","timed_out":false},{"exit_code":-1,"stdout":"before\n","timed_out":true},{"exit_code":4,"timed_out":false}]
+nenhum "sleep 30" sobra depois, nem o iniciado em segundo plano pelo item lento
+sem a opção → cmd.exec [...]: tools: command "sh" cancelled: context deadline exceeded
+on_timeout: "ignore" → cmd.exec: on_timeout must be "error" or "result", got "ignore"
+grace.mh: o filho que trata TERM não recebe SIGTERM: o estouro mata o grupo com SIGKILL na hora
+
+# mask/: X_SENHA, X_PAT e SHORT_TOKEN lidos com sensitive: true
+after: [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED]
+held: [REDACTED]; OTHER_SENHA sem sensitive continua em claro
+checkpoint: nenhum valor em claro; a var guarda {"__mhl_secret_ref__": "env(\"X_SENHA\")"}
+typo.mh: mhl lint → No problems found.; mhl run → env(): unknown argument "sensitve"
+
+# a2a/: mhl serve a2a --principal-header X-Sender, com MHL_SERVE_TOKEN
+X-Sender: drogon → 200 {"principal": "drogon"};  X-Sender: gendry → 200 {"principal": "gendry"}
+sem o cabeçalho → "";  sem --principal-header → "";  sem token ou token errado → 401 unauthorized
+--principal-header sem token → recusa partir: "without the shared gateway↔mhl secret the header is client-spoofable"
+```
+
+**Projeto.** Em `src/agents`, com o 3.1.0: `mhl lint .` → `No problems found.`; `mhl test .` → `653 passed, 0 failed`, tanto com o bundle do sqlite 1.0.0 quanto com o do 1.0.1. Nenhum código usa argumento nomeado em `env()`, que a 3.1.0 passou a recusar.
+
+**Conclusões.**
+- As seis solicitações foram atendidas, conforme os critérios de aceite de cada uma. Ficam sem verificação os critérios de Windows: ambiente do filho, timeout no lote e fuso.
+- O estouro de `timeout:` no `cmd.exec` e no `cmd.exec_all` mata o grupo com SIGKILL, sem a carência que o `timeout -k` dá. No Windows a árvore também é encerrada direto. A carência do runtime (`DefaultKillGrace`, 10 s) só vale para agentes.
+- O `--principal-header` confia no cabeçalho de quem tem o token. Com um token só, qualquer remetente pode se declarar outro. A identidade forte continua sendo um token por remetente, ou um gateway que fixe o cabeçalho.
+- O lint não acusa argumento nomeado desconhecido em `env()`; a execução acusa.
+- `env(nome, sensitive: true)` mascara o valor qualquer que seja o tamanho, inclusive em branco. Com `X_TOKEN=" "`, todo espaço da saída seguinte vira `[REDACTED]` (`Validate[REDACTED]a[REDACTED]step:`); com `X_TOKEN="a"`, toda letra `a` (`v[REDACTED]lue`). Programa: `mask/blank.mh`. O código contorna com `Config.env_value`, que só relê com `sensitive: true` um valor que não está em branco; um valor de 1 a 5 caracteres ainda desfigura a saída. [Solicitação](solicitacoes-mhl/sensivel-em-valor-curto.md).
+- Uma `tool` com um método chamado `run` passa no lint, mas qualquer chamada a ela falha na execução com `undefined variable "<Tool>"`. Programa: `run-method/run-method.mh`. O projeto não tem método com esse nome; basta evitá-lo.
+- A base de fusos embutida só entra quando o sistema não tem a sua: o runtime chama o `time.LoadLocation` do Go, que procura antes em `/usr/share/zoneinfo`. Os resultados de conversão são os mesmos, mas no macOS, cujo disco não diferencia maiúsculas, `america/sao_paulo` é aceito; no `alpine:3.20` (sem `zoneinfo`) e no `debian:bookworm-slim` (com `tzdata`), é recusado. `Brazil/East`, `EST5EDT`, `UTC` e `Etc/UTC` são aceitos nos três; `Brazil/Sao_Paulo`, `GMT-3` e `America/Nowhere` são recusados nos três. Programa: `tz/names.mh`.
+
+**Consequência.** A adoção do 3.1.0 e os contornos que ela permite remover estão em "Bloqueios e decisões" do [`progresso.md`](../specs/progresso.md#bloqueios-e-decisões).

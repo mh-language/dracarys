@@ -1,5 +1,6 @@
-# Estado de execução do MHL (checkpoints); as extensões vendorizadas em .mhl/extensions são versionadas
-.mhl/state/
+# Diretório local do MHL: checkpoints, temporários de teste e extensões instaladas.
+# A extensão SQLite não é vendorizada: vem do bundle de src/deployment/extensions.pin.json (F00-T08).
+.mhl/
 # Saídas de build .NET
 bin/
 obj/

@@ -82,7 +82,12 @@ test shell {
 - Pass argv arrays: `cmd.exec(["git", "log", "-1"])`. Each element stays one argument, so
   caller input cannot inject shell syntax. Use a string only when you need a pipe or
   redirect, and never build it from caller input.
-- Set `timeout:` on every `cmd` and `http` call.
+- A `cmd` call and a `cli/*` agent pass their whole environment to the child, `--env-file`
+  included. Give each child only the credentials it needs: `env_remove: ["GITHUB_TOKEN"]`,
+  or `env_clear: true` with `env: {...}` for an allowlist.
+- Set `timeout:` on every `cmd` and `http` call. A `cmd` timeout raises; to keep the rest
+  of a `cmd.exec_all` batch when one command hangs, add `on_timeout: "result"` and check
+  each result's `timed_out`.
 - `fs.write` truncates, `fs.append` creates, and `dir.clear` empties recursively. Relative
   paths resolve against the process working directory, not the `.mh` file.
 - Strings are UTF-8 inside mhl. Read legacy files with `encoding:`, for example
@@ -244,9 +249,23 @@ one-shot calls.
 
 | Position | Unset value |
 |---|---|
-| Agent `command`/`args`, extension properties | fails closed, redacted from logs |
+| Agent `command`/`args`/`env`, extension properties | fails closed |
 | Anywhere in a step or tool | returns `""` silently |
-| `env("KEY", "default")`, anywhere | returns the default, no fail-closed, no redaction |
+| `env("KEY", "default")` or `env("KEY", default: "x")`, anywhere | returns the default, no fail-closed |
+
+Masking (`[REDACTED]` in every later output and error, a reference or mask in checkpoints)
+applies to a value read from the environment, never to a default:
+
+- **Automatic** when the name contains `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`,
+  `PASSPHRASE` or `CREDENTIAL`, or `KEY` with `API`, `ACCESS`, `PRIVATE`, `SECRET`,
+  `CLIENT`, `ENCRYPT` or `SIGNING`; and the value has 6+ characters and is not a number or
+  `true`/`false`/`yes`/`no`/`null`/`none`. `GITHUB_TOKEN`, `OPENAI_API_KEY` are masked;
+  `DB_SENHA`, `GITHUB_PAT`, `SORT_KEY` are not, nor a 5-character token.
+- **Explicit** with `env("DB_SENHA", sensitive: true)`: any name, any length.
+- **Always** for `env("KEY")` in agent `command`/`args`/`env` and extension properties,
+  with or without `sensitive: true`.
+
+Read every credential whose name falls outside the rule with `sensitive: true`.
 
 So in a step, guard the value yourself before using it:
 `if (env("API_TOKEN").is_empty()) fail("API_TOKEN is required")`. Keep secrets in the

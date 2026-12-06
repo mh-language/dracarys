@@ -1,0 +1,105 @@
+// F01-CA09: VARIABLES.md compared with the declarations of the four validate.mh.
+// Every declared variable is documented, in the same order, with the same
+// requiredness, the same default and the same sensitive mark, and vice versa.
+// The section "Outside the validate.mh declarations" stays out of the comparison.
+import {TestSupport} from "support.mh"
+import {Variable} from "../common/config.mh"
+import {DrogonConfig} from "../drogon/validate.mh"
+import {RavenConfig} from "../raven/validate.mh"
+import {GendryConfig} from "../gendry/validate.mh"
+import {SamwellConfig} from "../samwell/validate.mh"
+
+tool VariablesDoc {
+    text(): string -> fs.read(fs.join(TestSupport.agents_root(), "VARIABLES.md"))
+
+    // The table rows ("| `NAME` | ...") of the "## <title>" section, up to the
+    // next level-2 section.
+    rows(text: string, title: string): any[] {
+        var parts = text.split("\n## ${title}\n")
+
+        if (parts.size() != 2) {
+            fail("section missing or repeated in VARIABLES.md: ${title}")
+        }
+
+        return parts[1].split("\n## ")[0].split("\n")
+            .filter((line) -> line.starts_with("| `"))
+            .map((line) -> self.row(line))
+    }
+
+    // {name, required, default, sensitive} of a table row.
+    row(text: string): any {
+        var cells = text.split("|").map((cell) -> cell.trim())
+
+        return {
+            name: self.strip_backticks(cells[1]),
+            required: cells[2] == "yes",
+            default: if (cells[5] == "—") "" else self.strip_backticks(cells[5]),
+            sensitive: cells[7] == "yes"
+        }
+    }
+
+    strip_backticks(text: string): string -> text.replace("`", "")
+
+    // What the documentation says about an agent's variables: common and its own.
+    documented(title: string): any[] {
+        var text = self.text()
+
+        return [...self.rows(text, "Common to all agents"), ...self.rows(text, title)]
+    }
+
+    declared(declaration: Variable[]): any[] -> declaration.map((variable) -> {name: variable.name, required: variable.required, default: variable.default, sensitive: variable.sensitive})
+
+    // Names documented and not declared, and vice versa. Expected: [].
+    differences(title: string, declaration: Variable[]): string[] {
+        var documented = self.documented(title).map((variable) -> variable.name)
+        var declared = declaration.map((variable) -> variable.name)
+        var extra = documented.filter((name) -> !declared.contains(name)).map((name) -> "documented but not declared: ${name}")
+        var lacking = declared.filter((name) -> !documented.contains(name)).map((name) -> "declared but not documented: ${name}")
+
+        return [...extra, ...lacking]
+    }
+}
+
+test documented_variables {
+    describe ca09_drogon_documented_as_declared {
+        are_equal(VariablesDoc.differences("Drogon", DrogonConfig.declaration()), [])
+        are_equal(VariablesDoc.documented("Drogon"), VariablesDoc.declared(DrogonConfig.declaration()))
+    }
+
+    describe ca09_raven_documented_as_declared {
+        are_equal(VariablesDoc.differences("Three-Eyed Raven", RavenConfig.declaration()), [])
+        are_equal(VariablesDoc.documented("Three-Eyed Raven"), VariablesDoc.declared(RavenConfig.declaration()))
+    }
+
+    describe ca09_gendry_documented_as_declared {
+        are_equal(VariablesDoc.differences("Gendry", GendryConfig.declaration()), [])
+        are_equal(VariablesDoc.documented("Gendry"), VariablesDoc.declared(GendryConfig.declaration()))
+    }
+
+    describe ca09_samwell_documented_as_declared {
+        are_equal(VariablesDoc.differences("Samwell Tarly", SamwellConfig.declaration()), [])
+        are_equal(VariablesDoc.documented("Samwell Tarly"), VariablesDoc.declared(SamwellConfig.declaration()))
+    }
+
+    describe section_outside_the_comparison_does_not_repeat_a_declared_variable {
+        var text = VariablesDoc.text()
+        var outside = text.split("\n## Outside the `validate.mh` declarations\n")
+
+        are_equal(outside.size(), 2)
+
+        var declared = [DrogonConfig.declaration(), RavenConfig.declaration(), GendryConfig.declaration(), SamwellConfig.declaration()]
+            .flat_map((declaration) -> declaration.map((variable) -> variable.name))
+            .unique()
+        var cited = outside[1].split("\n").filter((line) -> line.starts_with("| `")).map((line) -> VariablesDoc.strip_backticks(line.split("|")[1].trim()))
+
+        are_equal(cited, ["ANTHROPIC_API_KEY", "CODEX_API_KEY", "COPILOT_GITHUB_TOKEN", "OPENAI_API_KEY", "MHL_SERVE_TOKEN", "MHL_BUNDLED_EXTENSIONS", "DRACARYS_CLOCK_OFFSET", "DRACARYS_TEST_TIMEOUT", "DRACARYS_TEST_SCENARIO", "DRACARYS_TEST_AGENT"])
+        are_equal(cited.filter((name) -> declared.contains(name)), [])
+    }
+
+    describe the_comparison_reports_an_undocumented_variable {
+        var declaration = [...DrogonConfig.declaration(), {name: "DROGON_NEW", kind: DrogonConfig.declaration()[0].kind, required: true, default: "", sensitive: false}]
+
+        are_equal(VariablesDoc.differences("Drogon", declaration), ["declared but not documented: DROGON_NEW"])
+        are_equal(VariablesDoc.differences("Drogon", DrogonConfig.declaration().filter((variable) -> variable.name != "DROGON_TIME_ZONE")), ["documented but not declared: DROGON_TIME_ZONE"])
+    }
+}

@@ -1,0 +1,7 @@
+/// Does a cmd timeout send SIGTERM before SIGKILL?
+workflow Grace {
+    step Show {
+        var r = cmd.exec(["sh", "-c", "trap 'echo got-term > term.txt; exit 143' TERM; while true; do sleep 0.1; done"], timeout: 1s, on_timeout: "result")
+        log(json.stringify(r))
+    }
+}

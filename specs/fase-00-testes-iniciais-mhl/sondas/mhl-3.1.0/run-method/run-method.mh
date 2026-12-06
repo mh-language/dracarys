@@ -1,0 +1,10 @@
+tool Runner {
+    run(x: string): string -> "ran ${x}"
+}
+
+/// Tool method named run.
+workflow RunMethod {
+    step S {
+        log(Runner.run("x"))
+    }
+}

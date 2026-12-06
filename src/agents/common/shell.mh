@@ -1,0 +1,189 @@
+// Shell: the only path to cmd.exec in the agents.
+//
+// Facts of MHL (F00-T05, checked again on 3.1.0):
+// - a non-zero exit comes back as a value, and the wrapper checks it;
+// - with on_timeout: "result", a timeout overrun kills the process group and
+//   comes back with timed_out: true; try_run maps it to TIMEOUT (-1);
+// - a missing executable and a missing cwd throw; try_run turns them into a
+//   result with its own negative code;
+// - the captured stdout has no limit: whatever goes to SQLite or to logs
+//   passes through tail, limited to 64 KiB;
+// - the child would get mhl's whole environment, --env-file included. try_run
+//   removes the Dracarys credentials (CommonVariables.credential_names) with
+//   env_remove:, except those that the call names in env_keep.
+//
+// The arguments can be left out of messages with sensitive: true. The argv
+// never carries credentials: they stay in the environment (see git.mh).
+import {CommonVariables} from "variables.mh"
+
+/// Options of a call. The timeout comes from env: timeout_variable names the
+/// variable with the duration, and timeout is the default when it is empty.
+/// env_keep names the credentials of CommonVariables.credential_names that the
+/// child needs; the others never reach it.
+export type ShellOptions = { cwd?: string, timeout?: string, timeout_variable?: string, sensitive?: bool, env_keep?: string[] }
+
+/// Result of a call. failure is empty when the process ended on its own; in
+/// the other cases, exit_code is negative and failure states the reason.
+export type ShellResult = { stdout: string, stderr: string, exit_code: number, failure: string }
+
+export tool Shell {
+    // Runs the command and fails with the command and the summarized stderr when
+    // the exit is not 0, when the timeout is exceeded, or when the executable or the cwd do not exist.
+    must_run(argv: string[], options: ShellOptions): ShellResult {
+        var result = self.try_run(argv, options)
+
+        if (result.exit_code != 0) {
+            fail(self.failure_message(argv, options, result))
+        }
+
+        return result
+    }
+
+    // Runs the command and returns {stdout, stderr, exit_code, failure} without throwing.
+    // Own codes: -1 TIMEOUT, -2 EXECUTABLE_NOT_FOUND, -3 CWD_NOT_FOUND
+    // and -4 START_FAILED. It throws only on a wrong call: a missing timeout
+    // variable or an env_keep name outside the credential list.
+    try_run(argv: string[], options: ShellOptions): ShellResult {
+        var timeout = self.timeout_from(options)
+        var cwd = options?.cwd ?? ""
+        var removed = self.removed_credentials(options?.env_keep ?? [])
+
+        try {
+            var r = if (cwd.is_empty()) cmd.exec(argv, timeout: timeout, on_timeout: "result", env_remove: removed) else cmd.exec(argv, timeout: timeout, cwd: cwd, on_timeout: "result", env_remove: removed)
+
+            return self.from_result(r, timeout)
+        } catch (e) {
+            return self.from_error("${e}", argv, options)
+        }
+    }
+
+    // The credentials removed from the child's environment: the whole list, minus
+    // env_keep. A name outside the list fails, so a typo does not go unnoticed.
+    removed_credentials(keep: string[]): string[] {
+        var names = CommonVariables.credential_names()
+        var unknown = keep.filter((name) -> !names.contains(name))
+
+        if (!unknown.is_empty()) {
+            fail("env_keep: not a credential of CommonVariables.credential_names: ${unknown.join(", ")}")
+        }
+
+        return names.filter((name) -> !keep.contains(name))
+    }
+
+    // Turns the value returned by cmd.exec into a result. A timed-out process
+    // becomes TIMEOUT, as before on_timeout: "result" existed.
+    from_result(r: any, timeout: string): ShellResult {
+        if (r?.timed_out ?? false) {
+            return {stdout: "", stderr: "timeout of ${timeout} exceeded", exit_code: -1, failure: "TIMEOUT"}
+        }
+
+        return {stdout: r.stdout, stderr: r.stderr, exit_code: r.exit_code, failure: ""}
+    }
+
+    // Timeout duration: the value of the variable named in timeout_variable; empty,
+    // the timeout default; with neither of the two, 60s.
+    timeout_from(options: ShellOptions): string {
+        var variable = options?.timeout_variable ?? ""
+        var read = if (variable.is_empty()) "" else env(variable)
+
+        return self.resolve_timeout(variable, read, options?.timeout ?? "")
+    }
+
+    // Pure rule of timeout_from, kept apart for testing.
+    resolve_timeout(variable: string, read: string, default: string): string {
+        if (!read.trim().is_empty()) {
+            return read.trim()
+        }
+
+        if (!default.is_empty()) {
+            return default
+        }
+
+        if (!variable.is_empty()) {
+            fail("${variable}: missing")
+        }
+
+        return "60s"
+    }
+
+    // Turns the error thrown by cmd.exec into a result with its own code.
+    // The error message is only passed on when it is not sensitive, because it carries the argv.
+    from_error(message: string, argv: string[], options: ShellOptions): ShellResult {
+        if (message.contains("cwd not found")) {
+            return {stdout: "", stderr: "working directory not found: ${options?.cwd ?? ""}", exit_code: -3, failure: "CWD_NOT_FOUND"}
+        }
+
+        if (message.contains("executable file not found") || (message.contains("start") && message.contains("no such file or directory"))) {
+            return {stdout: "", stderr: "executable not found: ${self.program(argv)}", exit_code: -2, failure: "EXECUTABLE_NOT_FOUND"}
+        }
+
+        if (message.contains("timeout must be a duration")) {
+            return {stdout: "", stderr: "invalid timeout duration${self.timeout_source(options)}", exit_code: -4, failure: "START_FAILED"}
+        }
+
+        var detail = if (options?.sensitive ?? false) "failed to start ${self.program(argv)}" else message
+
+        return {stdout: "", stderr: detail, exit_code: -4, failure: "START_FAILED"}
+    }
+
+    // Failure message of must_run: reason, command and the end of the stderr (or of
+    // the stdout, when the stderr is empty, as in Claude Code's failures).
+    failure_message(argv: string[], options: ShellOptions, result: ShellResult): string {
+        var reason = if (result.failure.is_empty()) "exit ${result.exit_code}" else result.stderr
+        var output = if (result.stderr.trim().is_empty()) result.stdout else result.stderr
+        var summary = if (result.failure.is_empty()) self.summary(output) else ""
+        var description = self.describe_command(argv, options?.sensitive ?? false)
+
+        if (summary.is_empty()) {
+            return "command failed (${reason}): ${description}"
+        }
+
+        return "command failed (${reason}): ${description}: ${summary}"
+    }
+
+    // The command for messages. Sensitive, only the program.
+    describe_command(argv: string[], sensitive: bool): string {
+        if (sensitive) {
+            return "${self.program(argv)} (arguments omitted)"
+        }
+
+        return argv.join(" ")
+    }
+
+    program(argv: string[]): string -> if (argv.is_empty()) "" else argv[0]
+
+    timeout_source(options: ShellOptions): string {
+        var variable = options?.timeout_variable ?? ""
+
+        return if (variable.is_empty()) "" else " in ${variable}"
+    }
+
+    // Final excerpt of an output for SQLite and for logs (64 KiB).
+    excerpt(text: string): string -> self.tail(text, 65536)
+
+    // Final excerpt of an output for error messages (2 KB).
+    summary(text: string): string -> self.tail(text.trim(), 2000)
+
+    // The last bytes of text, at most limit, starting at a whole character.
+    // When it cuts, it starts with "…".
+    tail(text: string, limit: number): string {
+        if (text.size() <= limit) {
+            return text
+        }
+
+        var start = text.size() - limit + 3
+        var excerpt = text.substring(start, text.size())
+        var shift = 0
+
+        while (shift < 3 && !self.is_valid_utf8(excerpt)) {
+            shift = shift + 1
+            excerpt = text.substring(start + shift, text.size())
+        }
+
+        return "…${excerpt}"
+    }
+
+    // substring cuts by bytes; a cut in the middle of a character does not come
+    // back the same from a round trip through JSON.
+    is_valid_utf8(text: string): bool -> json.parse(json.stringify(text)) == text
+}

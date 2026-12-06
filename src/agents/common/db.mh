@@ -1,0 +1,176 @@
+// Db: the agent's SQLite through the mhl.data.sqlite extension.
+//
+// Facts of mhl.data.sqlite 1.0.1: each `extension data` declaration has its own
+// connection, and a computed path is evaluated again on each call, so the
+// connection follows it. Therefore:
+// - there is a single declaration, Sqlite, and the path is resolved by Db.path();
+// - Db.open(Agent.X) chooses the database: the path is read from <AGENT>_DB at
+//   the point of use (the value does not stay in var, const or mem: only the NAME
+//   of the variable stays in the process memory). Opening another agent switches;
+// - in tests, Db.open_test(Agent.X) switches the process to test mode, with one
+//   file per agent in .mhl/test-tmp/db/<agent>.db. In test mode, Db.open(Agent.X)
+//   switches to that agent's test file, so a workflow run by Name.run inside a
+//   test keeps working. mhl test <dir> runs every file in a single process, so the
+//   tests use their own tables and drop them at the end.
+//
+// Facts of Phase 00 (F00-T08): the arguments are variadic (Sqlite.query(sql,
+// a, b); without parameters, Sqlite.query(sql)); an array becomes one argument in
+// JSON text; WAL and UPDATE … RETURNING go through query; a JSON column comes back as
+// an object; execScript runs several statements in one transaction, without parameters.
+import {Clock} from "clock.mh"
+
+// The name of the chosen variable and the test mode; lives in the process memory.
+memory ChosenDb {
+    type: "kv"
+    store: "memory"
+}
+
+export enum Agent { Drogon, Raven, Gendry, Samwell }
+
+/// The SQLite of the agent chosen by Db.open.
+export extension data Sqlite {
+    path: Db.path()
+    read_only: false
+}
+
+export tool Db {
+    // Chooses the agent's database: the path comes from <AGENT>_DB, which must
+    // be set. In test mode (open_test before), chooses the agent's test file.
+    open(agent: Agent): bool {
+        var variable = self.variable(agent)
+
+        if (!ChosenDb.get("test", false) && env(variable).trim().is_empty()) {
+            fail("${variable}: missing")
+        }
+
+        ChosenDb.set("variable", variable)
+
+        return true
+    }
+
+    // Only for tests: from here on, this process uses the test files, starting
+    // with the agent's (.mhl/test-tmp/db/<agent>.db).
+    open_test(agent: Agent): bool {
+        ChosenDb.set("test", true)
+        ChosenDb.set("variable", self.variable(agent))
+
+        return true
+    }
+
+    variable(agent: Agent): string -> match agent {
+        Agent.Drogon -> "DROGON_DB"
+        Agent.Raven -> "RAVEN_DB"
+        Agent.Gendry -> "GENDRY_DB"
+        Agent.Samwell -> "SAMWELL_DB"
+    }
+
+    // The agent of a variable chosen by open.
+    agent_of(variable: string): Agent {
+        var agent = Agent.values().find((item) -> self.variable(item) == variable)
+
+        if (agent == null) {
+            fail("not a database variable: ${variable}")
+        }
+
+        return agent
+    }
+
+    // The extension's path, read at the point of use on each call.
+    path(): string {
+        var variable = ChosenDb.get("variable", "")
+        var test = ChosenDb.get("test", false)
+        var read = if (variable.is_empty() || test) "" else env(variable)
+
+        return self.resolve(variable, test, read)
+    }
+
+    // Pure rule of path(): the chosen agent's test file in test mode, otherwise
+    // the value read from its variable.
+    resolve(variable: string, test: bool, read: string): string {
+        if (variable.is_empty()) {
+            fail("database not opened: call Db.open(Agent.<agent>) before using Sqlite")
+        }
+
+        if (test) {
+            return self.test_file(self.agent_of(variable))
+        }
+
+        var path = read.trim()
+
+        if (path.is_empty()) {
+            fail("${variable}: missing")
+        }
+
+        return path
+    }
+
+    test_file(agent: Agent): string -> fs.join(os.cwd(), ".mhl", "test-tmp", "db", "${agent}".to_lower() + ".db")
+
+    // Applies a schema (several statements) in one transaction. The schema is
+    // idempotent: CREATE TABLE IF NOT EXISTS and CREATE INDEX IF NOT EXISTS.
+    apply_schema(file: string): number -> Sqlite.execScript(fs.read(file))
+
+    // PRAGMA journal_mode=WAL; stays recorded in the file. Outside a transaction.
+    enable_wal(): string {
+        var mode = self.journal_mode()
+
+        if (mode != "wal") {
+            mode = Sqlite.query("PRAGMA journal_mode=WAL")[0].journal_mode
+        }
+
+        if (mode != "wal") {
+            fail("SQLite did not accept WAL mode")
+        }
+
+        return mode
+    }
+
+    journal_mode(): string -> Sqlite.query("PRAGMA journal_mode")[0].journal_mode
+
+    // Now in UTC, ISO 8601 with Z (honors DRACARYS_CLOCK_OFFSET).
+    now(): string -> Clock.now_utc()
+
+    // Tables and indexes of the database, in order, without SQLite's internal ones.
+    objects(): any[] -> Sqlite.query("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+
+    // JSON text of a list, for JSON columns and for json_each.
+    json_list(items: any[]): string -> json.stringify(items)
+
+    // List read from a column: null becomes [], JSON text is parsed, an array
+    // comes back as it is.
+    list(value: any): any[] {
+        if (value == null) {
+            return []
+        }
+
+        if (is_array(value)) {
+            return value
+        }
+
+        if (is_string(value) && value.trim().is_empty()) {
+            return []
+        }
+
+        var parsed = if (is_string(value)) json.parse(value) else value
+
+        if (!is_array(parsed)) {
+            fail("JSON list expected")
+        }
+
+        return parsed
+    }
+
+    // Filter "column IN (SELECT value FROM json_each(?n))": the list goes in as
+    // a single argument. column is code, never external input.
+    in_list(column: string, parameter: number): string {
+        if (!column.matches("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)?")) {
+            fail("invalid column")
+        }
+
+        if (!"${parameter}".matches("[1-9][0-9]*")) {
+            fail("invalid parameter")
+        }
+
+        return "${column} IN (SELECT value FROM json_each(?${parameter}))"
+    }
+}

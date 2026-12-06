@@ -1,0 +1,5 @@
+{
+  "extensions": {
+    "mhl.data.sqlite": "https://github.com/mh-language/mhl-core-runtime/releases/download/packages-v1.1.1/mhl-sql-sqlite.tar.gz#sha256=fd50dfc293de380b151d6f5a837fa0673baa44763d5b34efe3a31d45228dc03b"
+  }
+}

@@ -1,0 +1,244 @@
+// Config: typed declaration of an agent's environment variables and their
+// validation at startup.
+//
+// - problems(declaration, raw) is the rule: it takes the values read and returns
+//   "<NAME>: <problem>" for each variable with a problem, without reading the environment.
+// - require_valid(declaration) reads each variable with env() and calls fail once,
+//   with every problem. It runs in each agent's validate.mh and in the
+//   on session_start of the loops.
+// - A credential is read with env(name, sensitive: true), so the runtime masks its
+//   value in every later output and in checkpoints, whatever its name and length
+//   (MHL 3.1.0). A blank value is not marked: it counts as missing, and masking
+//   " " would hide every space of the later output, startup message included.
+// - An empty variable (or one with only spaces) counts as missing: env() cannot
+//   tell the two apart (F00-T03).
+// - No message cites the received value.
+// - The values only live in tool local variables, which do not go to the
+//   checkpoint (F00-T04). Nothing here writes to a workflow var, const or mem.
+import {Clock} from "clock.mh"
+
+export enum VariableKind { Text, Integer, Duration, Boolean, Choice, List, TimeOfDay, TimeZone, Url, Pattern }
+
+/// An environment variable declared by an agent. An empty default means no
+/// default. min applies to Integer; values, to Choice, List (accepted items;
+/// empty accepts any item), Url (accepted schemes) and Pattern (the regular
+/// expression, RE2, matched as a whole); description, to Pattern (the format in
+/// words, which goes into the message).
+export type Variable = { name: string, kind: VariableKind, required: bool, default: string, sensitive: bool, min?: number, values?: string[], description?: string }
+
+export tool Config {
+    // Constructors. Every variable starts as required; optional(v, default) relaxes it.
+    text(name: string): Variable -> {name: name, kind: VariableKind.Text, required: true, default: "", sensitive: false}
+
+    integer(name: string, min: number): Variable -> {name: name, kind: VariableKind.Integer, required: true, default: "", sensitive: false, min: min}
+
+    duration(name: string): Variable -> {name: name, kind: VariableKind.Duration, required: true, default: "", sensitive: false}
+
+    boolean(name: string): Variable -> {name: name, kind: VariableKind.Boolean, required: true, default: "", sensitive: false}
+
+    choice(name: string, values: string[]): Variable -> {name: name, kind: VariableKind.Choice, required: true, default: "", sensitive: false, values: values}
+
+    // Comma-separated list. values restricts the items; [] accepts any item.
+    list(name: string, values: string[]): Variable -> {name: name, kind: VariableKind.List, required: true, default: "", sensitive: false, values: values}
+
+    time_of_day(name: string): Variable -> {name: name, kind: VariableKind.TimeOfDay, required: true, default: "", sensitive: false}
+
+    time_zone(name: string): Variable -> {name: name, kind: VariableKind.TimeZone, required: true, default: "", sensitive: false}
+
+    // URL with one of the accepted schemes, for example ["http", "https"].
+    url(name: string, schemes: string[]): Variable -> {name: name, kind: VariableKind.Url, required: true, default: "", sensitive: false, values: schemes}
+
+    // Text that matches the regular expression (RE2) as a whole. description
+    // states the format in words and goes into the message; never the received value.
+    pattern(name: string, regex: string, description: string): Variable -> {name: name, kind: VariableKind.Pattern, required: true, default: "", sensitive: false, values: [regex], description: description}
+
+    // Credential: sensitive text. require_valid and read pass sensitive: true to
+    // env() (env_value), which masks the value explicitly.
+    credential(name: string): Variable -> {name: name, kind: VariableKind.Text, required: true, default: "", sensitive: true}
+
+    // The variable is no longer required; a default of "" means no default.
+    optional(variable: Variable, default: string): Variable -> variable with { required: false, default: default }
+
+    // Reads each variable with env() and fails only once with every problem.
+    require_valid(declaration: Variable[]): bool {
+        var raw = {}
+
+        for (var variable in declaration) {
+            raw[variable.name] = self.env_value(variable)
+        }
+
+        var found = self.problems(declaration, raw)
+
+        if (!found.is_empty()) {
+            fail("invalid configuration at startup: ${found.join("; ")}")
+        }
+
+        return true
+    }
+
+    // Pure rule: "<NAME>: <problem>" for each variable with a problem, in
+    // declaration order. raw maps a name to the text read.
+    problems(declaration: Variable[], raw: any): string[] {
+        var found = []
+
+        for (var variable in declaration) {
+            var problem = self.problem(variable, self.raw_value(raw, variable.name))
+
+            if (!problem.is_empty()) {
+                found = found.append("${variable.name}: ${problem}")
+            }
+        }
+
+        return found
+    }
+
+    // The problem of a variable, or "". Without a value, the default applies and is validated too.
+    problem(variable: Variable, raw: string): string {
+        var value = raw.trim()
+
+        if (value.is_empty() && variable.required) {
+            return "missing"
+        }
+
+        if (value.is_empty()) {
+            value = variable.default
+        }
+
+        if (value.is_empty() || self.is_valid(variable, value)) {
+            return ""
+        }
+
+        return self.expected(variable)
+    }
+
+    is_valid(variable: Variable, value: string): bool -> match variable.kind {
+        VariableKind.Text -> true
+        VariableKind.Integer -> self.is_valid_integer(value, variable?.min ?? 0)
+        VariableKind.Duration -> self.is_valid_duration(value)
+        VariableKind.Boolean -> value == "true" || value == "false"
+        VariableKind.Choice -> (variable?.values ?? []).contains(value)
+        VariableKind.List -> self.is_valid_list(value, variable?.values ?? [])
+        VariableKind.TimeOfDay -> value.matches("([01][0-9]|2[0-3]):[0-5][0-9]")
+        VariableKind.TimeZone -> Clock.is_valid_time_zone(value)
+        VariableKind.Url -> self.is_valid_url(value, variable?.values ?? [])
+        VariableKind.Pattern -> self.matches_pattern(value, variable?.values ?? [])
+    }
+
+    // The expected format, built only from the declaration's data.
+    expected(variable: Variable): string -> match variable.kind {
+        VariableKind.Text -> "expected format: text"
+        VariableKind.Integer -> "expected format: integer greater than or equal to ${variable?.min ?? 0}"
+        VariableKind.Duration -> "expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)"
+        VariableKind.Boolean -> "expected format: true or false"
+        VariableKind.Choice -> "expected format: one of ${(variable?.values ?? []).join(", ")}"
+        VariableKind.List -> self.expected_list(variable?.values ?? [])
+        VariableKind.TimeOfDay -> "expected format: HH:MM, from 00:00 to 23:59"
+        VariableKind.TimeZone -> "expected format: existing IANA time zone (for example, America/Sao_Paulo)"
+        VariableKind.Url -> "expected format: URL ${(variable?.values ?? []).map((scheme) -> "${scheme}://").join(" or ")}"
+        VariableKind.Pattern -> "expected format: ${variable?.description ?? "text"}"
+    }
+
+    expected_list(values: string[]): string {
+        if (values.is_empty()) {
+            return "expected format: comma-separated list with no empty items"
+        }
+
+        return "expected format: comma-separated list with items among ${values.join(", ")}"
+    }
+
+    // Integer without leading zeros (json.parse rejects them), at least min.
+    is_valid_integer(value: string, min: number): bool {
+        if (!value.matches("-?(0|[1-9][0-9]{0,14})")) {
+            return false
+        }
+
+        return json.parse(value) >= min
+    }
+
+    // The form accepted by the timeout: of cmd.*, http.* and time.sleep.
+    is_valid_duration(value: string): bool -> value.matches("[1-9][0-9]{0,8}(ms|s|m|h)")
+
+    is_valid_list(value: string, values: string[]): bool {
+        var items = value.split(",").map((item) -> item.trim())
+
+        if (items.any((item) -> item.is_empty())) {
+            return false
+        }
+
+        return values.is_empty() || items.all((item) -> values.contains(item))
+    }
+
+    // Without a declared expression, nothing is accepted: the declaration is incomplete.
+    matches_pattern(value: string, expressions: string[]): bool -> !expressions.is_empty() && value.matches(expressions[0])
+
+    is_valid_url(value: string, schemes: string[]): bool -> schemes.any((scheme) -> self.url_has_scheme(value, scheme))
+
+    // file:// takes an absolute path; the other schemes, a host.
+    url_has_scheme(value: string, scheme: string): bool {
+        if (scheme == "file") {
+            return value.matches("file:///[^ ]+")
+        }
+
+        return value.starts_with("${scheme}://") && value.substring(scheme.size() + 3, value.size()).matches("[^ /?#]+([/?#][^ ]*)?")
+    }
+
+    raw_value(raw: any, name: string): string {
+        var value = raw.get(name, "") ?? ""
+
+        return "${value}"
+    }
+
+    // Read at the point of use: the variable's value, trimmed, or the default.
+    // The name must be declared.
+    read(declaration: Variable[], name: string): string {
+        var variable = declaration.find((item) -> item.name == name)
+
+        if (variable == null) {
+            fail("undeclared variable: ${name}")
+        }
+
+        var value = self.env_value(variable).trim()
+
+        return if (value.is_empty()) variable.default else value
+    }
+
+    // The variable's text in the environment. A sensitive one with a non-blank
+    // value is read again with sensitive: true, which marks the value for masking.
+    env_value(variable: Variable): string {
+        var value = env(variable.name)
+
+        if (!variable.sensitive || value.trim().is_empty()) {
+            return value
+        }
+
+        return env(variable.name, sensitive: true)
+    }
+
+    names(declaration: Variable[]): string[] -> declaration.map((variable) -> variable.name)
+
+    // Conversions of already validated texts.
+    to_integer(text: string): number -> json.parse(text.trim())
+
+    to_boolean(text: string): bool -> text.trim() == "true"
+
+    to_list(text: string): string[] -> text.split(",").map((item) -> item.trim()).filter((item) -> !item.is_empty())
+
+    // Seconds of a validated duration: 500ms becomes 0.5 (GNU timeout does not accept ms).
+    to_seconds(duration: string): number {
+        var text = duration.trim()
+
+        if (text.ends_with("ms")) {
+            return json.parse(text.substring(0, text.size() - 2)) / 1000
+        }
+
+        var amount = json.parse(text.substring(0, text.size() - 1))
+        var unit = text.substring(text.size() - 1, text.size())
+
+        return match unit {
+            "s" -> amount
+            "m" -> amount * 60
+            "h" -> amount * 3600
+            _ -> fail("invalid duration")
+        }
+    }
+}

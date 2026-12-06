@@ -1,0 +1,60 @@
+// Variables common to the four agents, the domain formats that the agents'
+// declarations repeat (absolute path, instance identifier, GitHub
+// repository) and the list of credential names that child processes do not
+// inherit. Each <agent>/validate.mh joins these to its own. The reference
+// is src/agents/VARIABLES.md (F01-T09).
+import {Config, Variable} from "config.mh"
+
+export tool CommonVariables {
+    declaration(): Variable[] -> [
+        self.identifier("DRACARYS_INSTANCE_ID"),
+        self.absolute_path("DRACARYS_DATA_DIR"),
+        Config.url("DRACARYS_MONOREPO_URL", ["https", "http", "file"]),
+        self.repository("DRACARYS_MONOREPO"),
+        Config.optional(Config.url("GITHUB_API_URL", ["https", "http"]), "https://api.github.com")
+    ]
+
+    // Absolute path on Linux, on macOS (/…) or on Windows (C:\… or C:/…).
+    // A relative one would depend on each service's working directory.
+    absolute_path(name: string): Variable -> Config.pattern(name, "(/|[A-Za-z]:[\\\\/]).*", "absolute path (for example, /var/lib/dracarys or C:\\Dracarys)")
+
+    // Instance identifier: it goes into the content of the ref reservations and into the logs.
+    identifier(name: string): Variable -> Config.pattern(name, "[A-Za-z0-9][A-Za-z0-9._-]{0,62}", "1 to 63 letters, digits, dots, hyphens or underscores, starting with a letter or digit")
+
+    // GitHub repository in the owner/repo format.
+    repository(name: string): Variable -> Config.pattern(name, "[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+", "owner/repo")
+
+    // Credential variable whose name Dracarys defines. Config reads it with
+    // env(name, sensitive: true), which masks the value explicitly. The _TOKEN
+    // suffix stays as the naming rule and as a second net: the runtime also masks,
+    // on its own, a name with TOKEN and a value of 6 or more characters.
+    credential(name: string): Variable {
+        if (!name.ends_with("_TOKEN")) {
+            fail("credential without the _TOKEN suffix: ${name}")
+        }
+
+        return Config.credential(name)
+    }
+
+    // The only list of the credentials that a child process does not inherit:
+    // the agents' own, the token of mhl serve, the AI providers' and the generic
+    // GitHub ones that a host may carry. Shell.try_run removes them from the
+    // child's environment, except those named in ShellOptions.env_keep. A new
+    // credential enters here.
+    credential_names(): string[] -> [
+        "DROGON_GITHUB_TOKEN",
+        "DROGON_RAVEN_TOKEN",
+        "RAVEN_GITHUB_TOKEN",
+        "GENDRY_GITHUB_TOKEN",
+        "GENDRY_RAVEN_TOKEN",
+        "SAMWELL_GITHUB_TOKEN",
+        "SAMWELL_RAVEN_TOKEN",
+        "MHL_SERVE_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "COPILOT_GITHUB_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN"
+    ]
+}

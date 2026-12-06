@@ -9,6 +9,6 @@
   - `mhl-testing`: `test` e `describe`;
   - `mhl-agents`: `agent` e `prompt`, CLIs de IA.
 - **Subagentes**, em `.claude/agents/`:
-  - `implementador-mhl` para tarefas de `src/agentes/`;
-  - `implementador-dotnet` para tarefas de `src/api/` e `src/testes/` em C#;
+  - `implementador-mhl` para tarefas de `src/agents/`;
+  - `implementador-dotnet` para tarefas de `src/api/` e `src/tests/` em C#;
   - `revisor-de-fase` antes de marcar uma fase como `concluída`. Ele faz uma leitura independente dos critérios de aceite.

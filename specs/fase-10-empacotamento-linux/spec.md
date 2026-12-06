@@ -6,7 +6,7 @@ Completar a modalidade Linux com Docker da "Publicação em EC2 e on-premises" d
 - o compose de produção, com um serviço por processo;
 - os modelos de variáveis por agente;
 - a verificação inicial da instância;
-- a geração do pacote único `dracarys-<versão>.zip`.
+- a geração do pacote único `dracarys-<version>.zip`.
 
 ## Dependências
 Fases 01 a 09, com todos os agentes funcionando no E2E.
@@ -17,14 +17,14 @@ IN-07, IN-08 e IN-03 na variante Linux on-premises, simulada localmente. EC2 Lin
 ## Entregas
 | ID | Entrega | Caminho |
 |---|---|---|
-| F10-E01 | Dockerfile final | `src/implantacao/docker/Dockerfile` |
-| F10-E02 | Compose de produção (sem os dublês) e exemplo de configuração do gateway externo | `src/implantacao/docker/compose.yml`, `src/implantacao/docker/gateway-nginx.exemplo.conf` |
-| F10-E03 | Modelos de variáveis por agente e pela API, com formatos e unidades | `src/implantacao/docker/modelos/*.env.modelo` |
-| F10-E04 | Manifesto da versão do Dracarys | `src/implantacao/manifesto.json` |
-| F10-E05 | Verificação inicial da instância | `src/agentes/operacao/verificar.mh` |
-| F10-E06 | Geração do pacote | `src/agentes/operacao/empacotar.mh` |
-| F10-E07 | Instruções de instalação das duas modalidades | `src/implantacao/INSTALACAO.md` |
-| F10-E08 | Cenários IN-07, IN-08 e IN-03 (Linux local) | `src/testes/e2e/implantacao.test.mh` |
+| F10-E01 | Dockerfile final | `src/deployment/docker/Dockerfile` |
+| F10-E02 | Compose de produção (sem os dublês) e exemplo de configuração do gateway externo | `src/deployment/docker/compose.yml`, `src/deployment/docker/gateway-nginx.example.conf` |
+| F10-E03 | Modelos de variáveis por agente e pela API, com formatos e unidades | `src/deployment/docker/templates/*.env.template` |
+| F10-E04 | Manifesto da versão do Dracarys | `src/deployment/manifest.json` |
+| F10-E05 | Verificação inicial da instância | `src/agents/operations/verify.mh` |
+| F10-E06 | Geração do pacote | `src/agents/operations/package.mh` |
+| F10-E07 | Instruções de instalação das duas modalidades | `src/deployment/INSTALL.md` |
+| F10-E08 | Cenários IN-07, IN-08 e IN-03 (Linux local) | `src/tests/e2e/deployment.test.mh` |
 
 ## Tarefas
 - [ ] **F10-T01** Escrever o Dockerfile final, com estes estágios e conteúdo:
@@ -33,39 +33,41 @@ IN-07, IN-08 e IN-03 na variante Linux on-premises, simulada localmente. EC2 Lin
   - o estágio final com:
     - o runtime ASP.NET Core 11;
     - o SDK de `DRACARYS_DOTNET_SDK_VERSION` e os runtimes de `DRACARYS_DOTNET_RUNTIMES`, por `dotnet-install.sh`;
-    - git, tar, `coreutils` (o `timeout` do Drogon) e `tzdata` (o `relogio.mh` confere `/usr/share/zoneinfo/<fuso>`);
-    - `mhl` 3.0.0 conferido por checksum, com `mhl version` igual a `mhl 3.0.0`;
-    - o bundle de `src/implantacao/extensoes.pin.json` para a arquitetura da imagem, em `extensions/` ao lado do binário do `mhl` (F00-T08: `mhl extension list` mostra `bundled ok`);
+    - git, tar, `coreutils` (o `timeout` do Drogon) e `tzdata` (o `CRON_TZ` do `supercronic`; o `mhl` tem a própria base de fusos);
+    - o `supercronic`, na versão da sonda F06-T01, conferido por sha256;
+    - `mhl` 3.1.0 conferido por checksum, com `mhl version` igual a `mhl 3.1.0`;
+    - o bundle de `src/deployment/extensions.pin.json` para a arquitetura da imagem, em `extensions/` ao lado do binário do `mhl` (F00-T08: `mhl extension list` mostra `bundled ok`);
     - um `.dockerignore` que exclui `.mhl/`, porque um lock de projeto sombrearia o bundle;
     - os CLIs Claude Code, Codex e Copilot;
     - o usuário não-root.
-  - `/opt/dracarys/manifesto-imagem.json`, gerado no build com as versões **efetivamente instaladas** (SDK, runtimes, mhl, extensões, CLIs, git).
+  - `/opt/dracarys/image-manifest.json`, gerado no build com as versões **efetivamente instaladas** (SDK, runtimes, mhl, extensões, CLIs, git).
   - O NGINX fica fora da imagem. (F10-E01)
 - [ ] **F10-T02** Escrever o compose de produção:
-  - serviços `api`, `drogon`, `raven-sinc`, `raven-a2a-drogon`, `raven-a2a-gendry`, `raven-a2a-samwell`, `gendry` e `samwell`, mais os `validar-*` com `service_completed_successfully`;
+  - serviços `api`, `drogon`, `raven-sync`, `raven-a2a-drogon`, `raven-a2a-gendry`, `raven-a2a-samwell`, `gendry` e `samwell`, mais os `validate-*` com `service_completed_successfully`;
   - tudo da mesma imagem versionada, com o volume persistente para os bancos, o monorepo, o trabalho, as candidatas e os registros;
-  - `env_file` por agente e `restart: unless-stopped` nos daemons;
+  - `env_file` por agente e `restart: unless-stopped` nos daemons e no `supercronic` do Drogon;
+  - o serviço `drogon` roda `supercronic` (com as opções da F06-T01) sobre o crontab montado por configuração, a partir de `templates/drogon.crontab.template`, e o `validate-drogon` também roda `supercronic -test` nesse crontab;
   - healthcheck da API;
   - cada agente recebe só as próprias credenciais;
   - os servidores `raven-a2a-*` recebem o token em `MHL_SERVE_TOKEN`, nunca em `--token`;
   - cada daemon parte com `--env-file` apontando para um arquivo vazio, para não carregar um `./.env` do diretório de trabalho (F00-T03). (F10-E02)
-- [ ] **F10-T03** Escrever um `.env.modelo` por agente e pela API, gerado a partir de `VARIAVEIS.md`, com descrição, formato, unidade, padrão e obrigatoriedade, e com os campos de credencial vazios. (F10-E03)
-- [ ] **F10-T04** Escrever `verificar.mh`, a verificação inicial da `solucao.md`. Ela confere:
+- [ ] **F10-T03** Escrever um `.env.template` por agente e pela API, gerado a partir de `VARIABLES.md`, com descrição, formato, unidade, padrão e obrigatoriedade, e com os campos de credencial vazios. O modelo do Drogon traz `DROGON_RETRY_FAILURES` e `DROGON_ISSUE_FAILURES` preenchidas, porque, ausentes, nenhuma falha se repete nem abre issue. (F10-E03)
+- [ ] **F10-T04** Escrever `verify.mh`, a verificação inicial da `solucao.md`. Ela confere:
   - a conectividade com o GitHub (API e git);
   - o acesso à API pelo gateway (URL informada);
   - a leitura e a escrita de cada agente habilitado no próprio banco;
   - o acesso às aplicações-alvo listadas em `DRACARYS_VERIFICAR_ALVOS`;
   - a sessão gráfica, quando exigida, o que é não aplicável no Linux;
-  - `mhl version` igual a 3.0.0.
+  - `mhl version` igual a 3.1.0.
 
   A saída é um relatório por item (ok ou falha, com o motivo) e o código de saída 1 quando há falha. (F10-E05)
-- [ ] **F10-T05** Escrever `empacotar.mh`. Ele recebe a versão de `src/implantacao/manifesto.json` e:
+- [ ] **F10-T05** Escrever `package.mh`. Ele recebe a versão de `src/deployment/manifest.json` e:
   - constrói a imagem;
   - faz `docker save | gzip`;
-  - copia o compose, os modelos, o exemplo do gateway, o instalador Windows (da Fase 11, se existir), `INSTALACAO.md` e o manifesto;
-  - gera `dist/dracarys-<versão>.zip` com `SHA256SUMS`;
+  - copia o compose, os modelos, o exemplo do gateway, o instalador Windows (da Fase 11, se existir), `INSTALL.md` e o manifesto;
+  - gera `dist/dracarys-<version>.zip` com `SHA256SUMS`;
   - falha se faltar um item obrigatório. (F10-E06)
-- [ ] **F10-T06** Escrever `INSTALACAO.md`, cobrindo:
+- [ ] **F10-T06** Escrever `INSTALL.md`, cobrindo:
   - os pré-requisitos e o `docker load`;
   - a configuração das variáveis e a escolha do SDK alvo e dos runtimes;
   - o gateway externo e a habilitação dos perfis;
@@ -76,7 +78,7 @@ IN-07, IN-08 e IN-03 na variante Linux on-premises, simulada localmente. EC2 Lin
 - [ ] **F10-T08** Registrar na `solucao.md` a decisão sobre os SDKs 8 e 9 fora do suporte: o pacote não fixa SDK e aceita o que o build informar, e a escolha é do responsável pela imagem. Registrar também o ponto ainda em aberto.
 
 ## Resultado esperado
-Um único `dracarys-<versão>.zip` instala a modalidade Linux em uma máquina com Docker. O build da imagem exige o SDK alvo e registra o que foi instalado. A verificação inicial aponta problemas de configuração e conectividade antes do uso.
+Um único `dracarys-<version>.zip` instala a modalidade Linux em uma máquina com Docker. O build da imagem exige o SDK alvo e registra o que foi instalado. A verificação inicial aponta problemas de configuração e conectividade antes do uso.
 
 ## Critérios de aceite
 - **F10-CA01 (IN-08)**
@@ -89,7 +91,7 @@ Um único `dracarys-<versão>.zip` instala a modalidade Linux em uma máquina co
   - então o manifesto da imagem registra o SDK 10 instalado, a API inicia com o runtime ASP.NET Core 11, e a automação `net10.0` compila com o SDK do perfil e executa no runtime correspondente.
 - **F10-CA03 (IN-03, Linux local)**
   - Dado o zip em um diretório limpo,
-  - quando a equipe segue o `INSTALACAO.md` e solicita uma execução sob demanda,
+  - quando a equipe segue o `INSTALL.md` e solicita uma execução sob demanda,
   - então:
     - a API responde pelo gateway externo;
     - o runtime ASP.NET Core 11 e os componentes dos perfis estão presentes;
@@ -97,10 +99,10 @@ Um único `dracarys-<versão>.zip` instala a modalidade Linux em uma máquina co
     - o resultado da automação de teste fica disponível na API.
 - **F10-CA04**
   - Dada uma instância sem acesso ao GitHub,
-  - quando se roda `verificar.mh`,
+  - quando se roda `verify.mh`,
   - então o relatório aponta a conectividade com o GitHub como falha, e o código de saída é 1.
 - **F10-CA05**
-  - Dado `empacotar.mh` executado duas vezes na mesma versão,
+  - Dado `package.mh` executado duas vezes na mesma versão,
   - quando se comparam os zips,
   - então a lista de arquivos é a mesma, e `SHA256SUMS` confere com o conteúdo.
 - **F10-CA06**
@@ -110,10 +112,10 @@ Um único `dracarys-<versão>.zip` instala a modalidade Linux em uma máquina co
 
 ## Verificação
 ```sh
-docker build -f src/implantacao/docker/Dockerfile .            # deve falhar e citar a variável
-docker build -f src/implantacao/docker/Dockerfile --build-arg DRACARYS_DOTNET_SDK_VERSION=10.0 --build-arg DRACARYS_DOTNET_RUNTIMES=10.0 -t dracarys:teste .
-mhl run src/agentes/operacao/empacotar.mh
-mhl test src/testes/e2e/implantacao.test.mh
+docker build -f src/deployment/docker/Dockerfile .            # deve falhar e citar a variável
+docker build -f src/deployment/docker/Dockerfile --build-arg DRACARYS_DOTNET_SDK_VERSION=10.0 --build-arg DRACARYS_DOTNET_RUNTIMES=10.0 -t dracarys:test .
+mhl run src/agents/operations/package.mh
+mhl test src/tests/e2e/deployment.test.mh
 ```
 
 ## Fora do escopo e pendências

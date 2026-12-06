@@ -1,0 +1,21 @@
+// Fixture of the Shell process test of the child environment. The test starts
+// this run with DROGON_GITHUB_TOKEN and GH_TOKEN set; each child prints the two
+// variables and HOME, without env_keep and then keeping DROGON_GITHUB_TOKEN.
+// Lines on stdout: "dropped: [<drogon>][<gh>][<home>]" and "kept: [...]".
+import {Shell} from "../../common/shell.mh"
+
+tool ShellEnvFixture {
+    print(label: string, keep: string[]): string {
+        var script = "echo \"${label}: [$DROGON_GITHUB_TOKEN][$GH_TOKEN][$HOME]\""
+
+        return Shell.must_run(["sh", "-c", script], {timeout: "10s", env_keep: keep}).stdout.trim()
+    }
+}
+
+/// Prints what a child of Shell receives from the credentials and from HOME.
+workflow ShellEnv {
+    step Print {
+        log(ShellEnvFixture.print("dropped", []))
+        log(ShellEnvFixture.print("kept", ["DROGON_GITHUB_TOKEN"]))
+    }
+}

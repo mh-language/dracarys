@@ -1,0 +1,17 @@
+/// Secret masking probe (request 06).
+workflow Mask {
+    var held = ""
+
+    step Read {
+        const read = [env("X_TOKEN"), env("X_API_KEY"), env("X_SENHA", sensitive: true), env("X_PAT", sensitive: true), env("SHORT_TOKEN", sensitive: true)]
+        log("read: ${read.size()}")
+        held = env("X_SENHA", sensitive: true)
+    }
+
+    step After {
+        log("after: valor-token-1 valor-api-key-2 valor-senha-3 valor-pat-4 curto")
+        log("held: ${held}")
+        log("plain name not marked: " + env("OTHER_SENHA"))
+        pause("check the checkpoint")
+    }
+}

@@ -1,0 +1,108 @@
+// Support for the tests of the SQLite schemas (F01-T07, F01-CA05).
+//
+// - expected(agent): the tables and indexes that the agent's schema creates,
+//   in the order of Db.objects() (type and name). The automatic PRIMARY KEY
+//   indexes (sqlite_autoindex_*) are left out, as in Db.objects().
+// - recreate(agent): in the agent's test file (Db.open_test(agent)), drops the
+//   agent's tables and applies the current schema, so that a changed DDL does
+//   not stay hidden behind a CREATE ... IF NOT EXISTS of an earlier round.
+// - insert(table, row) and error(table, row): write a row from an object, with
+//   a single JSON argument; the columns missing from the object get the DEFAULT.
+import {Db, Agent, Sqlite} from "../common/db.mh"
+import {TestSupport} from "support.mh"
+
+export tool Schemas {
+    folder(agent: Agent): string -> "${agent}".to_lower()
+
+    file(agent: Agent): string -> fs.join(TestSupport.agents_root(), self.folder(agent), "schema.sql")
+
+    tables(agent: Agent): string[] -> match agent {
+        Agent.Drogon -> ["attempt", "automation", "catalog", "command", "delivery", "profile"]
+        Agent.Raven -> ["issue_execution_link", "notification", "pull_request", "release", "sync_run"]
+        Agent.Gendry -> ["candidate", "delivery", "fix_attempt", "handoff", "issue", "validation"]
+        Agent.Samwell -> ["assessed_dependency", "cycle", "cycle_attempt", "delivery", "migration_validation", "publication"]
+    }
+
+    indexes(agent: Agent): string[] -> match agent {
+        Agent.Drogon -> ["command_deadline", "command_idempotency", "command_queue", "command_schedule_key", "delivery_status"]
+        Agent.Raven -> ["issue_execution_link_execution", "notification_operation", "pull_request_candidate", "pull_request_issue", "release_status", "release_tag", "sync_run_status"]
+        Agent.Gendry -> ["candidate_attempt", "delivery_status", "fix_attempt_open", "handoff_issue", "issue_state", "validation_candidate", "validation_execution"]
+        Agent.Samwell -> ["cycle_automation", "cycle_date", "delivery_status", "migration_validation_cycle", "publication_automation", "publication_tag"]
+    }
+
+    expected(agent: Agent): any[] -> [
+        ...self.indexes(agent).map((name) -> {type: "index", name: name}),
+        ...self.tables(agent).map((name) -> {type: "table", name: name})
+    ]
+
+    recreate(agent: Agent): bool {
+        Db.open_test(agent)
+
+        var drop = self.tables(agent).map((table) -> "DROP TABLE IF EXISTS ${table};").join("\n")
+
+        Sqlite.execScript(drop)
+        Db.apply_schema(self.file(agent))
+
+        return true
+    }
+
+    // The section between "-- begin: <name>" and "-- end: <name>" of a schema.
+    section(agent: Agent, name: string): string {
+        var text = fs.read(self.file(agent))
+        var begin = "-- begin: ${name}"
+        var end = "-- end: ${name}"
+
+        if (!text.contains(begin) || !text.contains(end)) {
+            return ""
+        }
+
+        return text.split(begin)[1].split(end)[0]
+    }
+
+    insert(table: string, row: any): number {
+        var columns = row.keys()
+
+        if (!table.matches("[a-z_]+") || !columns.all((column) -> column.matches("[a-z_]+"))) {
+            fail("invalid table or column")
+        }
+
+        var values = columns.map((column) -> "json_extract(?1, '$.${column}')").join(", ")
+
+        return Sqlite.exec("INSERT INTO ${table} (${columns.join(", ")}) SELECT ${values}", row)
+    }
+
+    // The error message on insert, or "" when the row is accepted.
+    error(table: string, row: any): string {
+        try {
+            self.insert(table, row)
+        } catch (e) {
+            return "${e}"
+        }
+
+        return ""
+    }
+
+    // Cases {name, table, row, constraint} whose insert did not fail with the
+    // expected constraint, with the error obtained or "accepted". Expected: []. Each
+    // case is inserted once; give each row its own key, so that a case accepted
+    // by mistake does not hide the following ones behind a UNIQUE.
+    divergent_rejections(cases: any[]): string[] {
+        return cases
+            .map((item) -> {name: item.name, constraint: item.constraint, error: self.error(item.table, item.row)})
+            .filter((obtained) -> !obtained.error.contains(obtained.constraint))
+            .map((obtained) -> "${obtained.name}: ${if (obtained.error.is_empty()) "accepted" else obtained.error}")
+    }
+
+    // Text with n repetitions of part.
+    repeat(part: string, n: number): string {
+        var text = ""
+
+        while (text.size() < n * part.size()) {
+            text = "${text}${part}"
+        }
+
+        return text
+    }
+
+    count(table: string): number -> Sqlite.query("SELECT count(*) AS n FROM ${table}")[0].n
+}

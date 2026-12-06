@@ -1,0 +1,76 @@
+memory Choice {
+    type: "kv"
+    store: "memory"
+}
+
+extension data One {
+    path: ".mhl/test-tmp/one.db"
+    read_only: false
+    busy_timeout_ms: 1234
+}
+
+extension data Two {
+    path: ".mhl/test-tmp/two.db"
+    read_only: false
+    busy_timeout_ms: 4321
+}
+
+extension data OneReader {
+    path: ".mhl/test-tmp/one.db"
+    read_only: true
+}
+
+extension data Moving {
+    path: Where.path()
+    read_only: false
+}
+
+tool Where {
+    path(): string -> ".mhl/test-tmp/${Choice.get("file", "a")}.db"
+}
+
+test one_connection_per_declaration {
+    describe criterion_1_each_in_its_own_file {
+        One.execScript("DROP TABLE IF EXISTS t; CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+        Two.execScript("DROP TABLE IF EXISTS t; CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1); INSERT INTO t VALUES (2);")
+
+        are_equal(One.queryValue("SELECT count(*) FROM t"), 1)
+        are_equal(Two.queryValue("SELECT count(*) FROM t"), 2)
+    }
+
+    describe criterion_2_read_only_on_same_path_refuses_write {
+        are_equal(OneReader.queryValue("SELECT count(*) FROM t"), 1)
+
+        var refused = false
+
+        try {
+            OneReader.exec("INSERT INTO t VALUES (9)")
+        } catch (e) {
+            refused = true
+            log("read_only refused: ${e}")
+        }
+
+        is_true(refused)
+        are_equal(One.queryValue("SELECT count(*) FROM t"), 1)
+    }
+
+    describe criterion_3_computed_path_follows_each_call {
+        Choice.set("file", "a")
+        Moving.execScript("DROP TABLE IF EXISTS t; CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+        Choice.set("file", "b")
+        Moving.execScript("DROP TABLE IF EXISTS t; CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1); INSERT INTO t VALUES (2);")
+
+        are_equal(Moving.queryValue("SELECT count(*) FROM t"), 2)
+        Choice.set("file", "a")
+        are_equal(Moving.queryValue("SELECT count(*) FROM t"), 1)
+    }
+
+    describe criterion_4_busy_timeout_per_declaration {
+        var one = One.query("PRAGMA busy_timeout")[0]
+        var two = Two.query("PRAGMA busy_timeout")[0]
+
+        log("busy_timeout one=${one} two=${two}")
+        are_equal(one.timeout, 1234)
+        are_equal(two.timeout, 4321)
+    }
+}

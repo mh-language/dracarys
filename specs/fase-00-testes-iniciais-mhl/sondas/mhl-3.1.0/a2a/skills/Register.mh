@@ -1,0 +1,11 @@
+type Request = { notification_id: string }
+type Reply = { principal: string }
+
+/// Echoes the caller identity.
+workflow Register(req: Request): Reply {
+    step S {
+        log(context.principal)
+    }
+
+    output: { principal: context.principal }
+}

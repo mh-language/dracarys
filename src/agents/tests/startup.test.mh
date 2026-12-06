@@ -1,0 +1,175 @@
+// Process test of IN-04 (F01-T11; F01-CA02, F01-CA03 and F01-CA04).
+//
+// Each case runs `mhl run <agent>/validate.mh` with a cleared environment
+// (env -i, only PATH and HOME), --env-file /dev/null and a temporary --state-dir,
+// and checks the exit code, the stderr and the absence of each given value in
+// stdout, stderr and in the content (and the names) of the --state-dir files.
+import {TestSupport} from "support.mh"
+import {TestConfigs} from "configs.mh"
+import {Variable} from "../common/config.mh"
+import {DrogonConfig} from "../drogon/validate.mh"
+import {RavenConfig} from "../raven/validate.mh"
+import {GendryConfig} from "../gendry/validate.mh"
+import {SamwellConfig} from "../samwell/validate.mh"
+
+tool Startup {
+    // Runs the agent's validate.mh with the variables of raw and returns
+    // {exit_code, stdout, stderr, leaks, state_files}. leaks
+    // lists the searched values found in the output or in the state;
+    // state_files counts the files that mhl left in the --state-dir.
+    run_validate(agent: string, raw: any, searched: string[]): any {
+        var name = "startup-${agent}"
+        var state = TestSupport.temp_dir(name)
+        var file = fs.join(TestSupport.agents_root(), agent, "validate.mh")
+        var result = TestSupport.run_mhl_isolated(file, TestConfigs.environment(raw), state)
+        var leaks = TestSupport.occurrences(searched, {stdout: result.stdout, stderr: result.stderr}, state)
+        var state_files = TestSupport.files(state).size()
+
+        TestSupport.discard(name)
+
+        return {exit_code: result.exit_code, stdout: result.stdout, stderr: result.stderr, leaks: leaks, state_files: state_files}
+    }
+
+    // The startup message on stderr, after the agreed prefix.
+    message(stderr: string): string {
+        var prefix = "invalid configuration at startup: "
+        var parts = stderr.trim().split(prefix)
+
+        if (parts.size() != 2) {
+            return ""
+        }
+
+        return parts[1]
+    }
+
+    missing(declaration: Variable[]): string -> TestConfigs.required(declaration).map((name) -> "${name}: missing").join("; ")
+}
+
+test startup {
+    describe control_the_search_finds_the_value_in_the_output_in_the_content_and_in_the_name {
+        var root = TestSupport.temp_dir("startup-control")
+
+        dir.create(fs.join(root, ".mhl", "state"))
+        fs.write(fs.join(root, ".mhl", "state", "Validate.latest"), "secret_k9q2_a")
+        fs.write(fs.join(root, "ghp_k9q2_b.json"), "{}")
+
+        are_equal(TestSupport.occurrences(["secret_k9q2_a", "ghp_k9q2_b", "value_k9q2_c", "missing_k9q2"], {stdout: "x", stderr: "x value_k9q2_c"}, root), [
+            "value_k9q2_c in stderr",
+            "secret_k9q2_a in ${fs.join(root, ".mhl", "state", "Validate.latest")}",
+            "ghp_k9q2_b in ${fs.join(root, "ghp_k9q2_b.json")}"
+        ])
+        are_equal(TestSupport.occurrences(["x"], {}, fs.join(root, "does-not-exist")), [])
+
+        TestSupport.discard("startup-control")
+    }
+
+    describe ca02_drogon_without_monorepo_url_exits_with_1_and_does_not_expose_values {
+        var raw = TestConfigs.without(TestConfigs.drogon(), "DRACARYS_MONOREPO_URL")
+        var searched = TestConfigs.searched_values(DrogonConfig.declaration(), raw)
+        var run = Startup.run_validate("drogon", raw, searched)
+
+        are_equal(run.exit_code, 1)
+        is_true(run.stderr.contains("invalid configuration at startup"))
+        is_true(run.stderr.contains("DRACARYS_MONOREPO_URL: missing"))
+        are_equal(Startup.message(run.stderr), "DRACARYS_MONOREPO_URL: missing")
+        are_equal(searched.size(), 18)
+        are_equal(run.leaks, [])
+    }
+
+    describe ca03_drogon_with_timeout_abc_cites_the_variable_and_the_format_without_the_value {
+        var raw = TestConfigs.with_value(TestConfigs.drogon(), "DROGON_ATTEMPT_TIMEOUT", "abc")
+        var searched = TestConfigs.searched_values(DrogonConfig.declaration(), raw)
+        var run = Startup.run_validate("drogon", raw, searched)
+
+        are_equal(run.exit_code, 1)
+        is_true(run.stderr.contains("invalid configuration at startup"))
+        is_true(run.stderr.contains("DROGON_ATTEMPT_TIMEOUT"))
+        is_true(run.stderr.contains("expected format: <n>ms, <n>s, <n>m or <n>h"))
+        are_equal(Startup.message(run.stderr), "DROGON_ATTEMPT_TIMEOUT: expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)")
+        is_false(run.stderr.contains("abc"))
+        is_false(run.stdout.contains("abc"))
+        includes(searched, "abc")
+        are_equal(run.leaks, [])
+    }
+
+    describe ca04_drogon_with_valid_config_exits_with_0 {
+        var raw = TestConfigs.drogon()
+        var run = Startup.run_validate("drogon", raw, TestConfigs.searched_values(DrogonConfig.declaration(), raw))
+
+        are_equal(run.exit_code, 0)
+        are_equal(run.stderr, "")
+        greater_than(run.state_files, 0)
+        is_true(run.stdout.contains("step: Validate"))
+        are_equal(run.leaks, [])
+    }
+
+    describe ca04_raven_with_valid_config_exits_with_0 {
+        var raw = TestConfigs.raven()
+        var run = Startup.run_validate("raven", raw, TestConfigs.searched_values(RavenConfig.declaration(), raw))
+
+        are_equal(run.exit_code, 0)
+        are_equal(run.stderr, "")
+        greater_than(run.state_files, 0)
+        are_equal(run.leaks, [])
+    }
+
+    describe ca04_gendry_with_valid_config_exits_with_0 {
+        var raw = TestConfigs.gendry()
+        var run = Startup.run_validate("gendry", raw, TestConfigs.searched_values(GendryConfig.declaration(), raw))
+
+        are_equal(run.exit_code, 0)
+        are_equal(run.stderr, "")
+        greater_than(run.state_files, 0)
+        are_equal(run.leaks, [])
+    }
+
+    describe ca04_samwell_with_valid_config_exits_with_0 {
+        var raw = TestConfigs.samwell()
+        var run = Startup.run_validate("samwell", raw, TestConfigs.searched_values(SamwellConfig.declaration(), raw))
+
+        are_equal(run.exit_code, 0)
+        are_equal(run.stderr, "")
+        greater_than(run.state_files, 0)
+        are_equal(run.leaks, [])
+    }
+
+    describe empty_environment_cites_every_required_one_of_each_agent {
+        var agents = [
+            {name: "drogon", declaration: DrogonConfig.declaration()},
+            {name: "raven", declaration: RavenConfig.declaration()},
+            {name: "gendry", declaration: GendryConfig.declaration()},
+            {name: "samwell", declaration: SamwellConfig.declaration()}
+        ]
+
+        for (var agent in agents) {
+            var run = Startup.run_validate(agent.name, {}, [])
+
+            are_equal(run.exit_code, 1)
+            are_equal(Startup.message(run.stderr), Startup.missing(agent.declaration))
+        }
+    }
+
+    describe several_problems_come_out_in_a_single_message {
+        var without_url = TestConfigs.without(TestConfigs.gendry(), "DRACARYS_MONOREPO_URL")
+        var raw = TestConfigs.with_value(TestConfigs.with_value(without_url, "GENDRY_ATTEMPT_TIMEOUT", "abc"), "GENDRY_GITHUB_TOKEN", " ")
+        var searched = TestConfigs.searched_values(GendryConfig.declaration(), raw).filter((value) -> value.trim().size() > 0)
+        var run = Startup.run_validate("gendry", raw, searched)
+
+        are_equal(run.exit_code, 1)
+        are_equal(Startup.message(run.stderr), "DRACARYS_MONOREPO_URL: missing; GENDRY_ATTEMPT_TIMEOUT: expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s); GENDRY_GITHUB_TOKEN: missing")
+        are_equal(run.stderr.split("invalid configuration at startup").size(), 2)
+        are_equal(run.leaks, [])
+    }
+
+    describe invalid_credential_and_url_values_do_not_appear {
+        var raw = TestConfigs.with_value(TestConfigs.samwell(), "SAMWELL_RAVEN_URL", "raven-k9q2-no-scheme")
+        var searched = TestConfigs.searched_values(SamwellConfig.declaration(), raw)
+        var run = Startup.run_validate("samwell", raw, searched)
+
+        are_equal(run.exit_code, 1)
+        are_equal(Startup.message(run.stderr), "SAMWELL_RAVEN_URL: expected format: URL https:// or http://")
+        includes(searched, "raven-k9q2-no-scheme")
+        includes(searched, "secret_k9q2_samwell_raven")
+        are_equal(run.leaks, [])
+    }
+}

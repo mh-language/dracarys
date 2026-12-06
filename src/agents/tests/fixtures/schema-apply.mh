@@ -1,0 +1,47 @@
+// Fixture of the schemas process test (F01-CA05). Opens the database of the
+// agent of DRACARYS_TEST_AGENT (Drogon, Raven, Gendry or Samwell) through its
+// <AGENT>_DB variable, checks that it is empty, applies the schema twice
+// and writes to stdout a line "objects: <json>" with the tables and the
+// indexes of sqlite_master. One fresh process per agent, so that the database
+// starts empty and its path comes from the real <AGENT>_DB.
+import {Db, Agent} from "../../common/db.mh"
+import {TestSupport} from "../support.mh"
+
+tool SchemaFixture {
+    agent(): Agent -> Agent.parse(env("DRACARYS_TEST_AGENT"))
+
+    file(agent: Agent): string -> fs.join(TestSupport.agents_root(), "${agent}".to_lower(), "schema.sql")
+
+    apply_twice(agent: Agent): any[] {
+        var file = self.file(agent)
+
+        Db.open(agent)
+
+        if (!Db.objects().is_empty()) {
+            fail("the database was not empty")
+        }
+
+        Db.apply_schema(file)
+
+        var first = Db.objects()
+
+        Db.apply_schema(file)
+
+        var second = Db.objects()
+
+        if (first != second) {
+            fail("the second application changed the database objects")
+        }
+
+        return second
+    }
+}
+
+/// Applies the agent's schema twice to an empty database and lists the objects.
+workflow SchemaApply {
+    step Apply {
+        var objects = SchemaFixture.apply_twice(SchemaFixture.agent())
+
+        log("objects: ${json.stringify(objects)}")
+    }
+}

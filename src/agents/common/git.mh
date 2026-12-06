@@ -1,0 +1,284 @@
+// Git: clone, fetch, update, SHAs, refs, materialization of a version and
+// push, on top of Shell.
+//
+// - Every command with a remote resets the inherited credential helpers with an
+//   empty helper and only then sets the Dracarys helper, which reads the token from
+//   the variable named in Repository.credential. The argv carries only the variable
+//   name. Without the empty helper, macOS osxkeychain or the Git for Windows manager
+//   store the token in the system vault (F00-T11).
+// - Shell removes every Dracarys credential from the child's environment. A command
+//   with a remote keeps Repository.credential (env_keep), because the helper reads
+//   it from the environment of the git child; a local command keeps none.
+// - MHL's git.rev_parse returns the short hash; sha() uses git rev-parse through cmd.
+// - Failures carry the classification at the start of the message: GIT_TRANSIENT or
+//   GIT_PERMANENT. classification(message) recovers it from a caught error.
+// - On Linux and macOS, git runs with LC_ALL=C (messages in English, for
+//   classifying) and GIT_TERMINAL_PROMPT=0 (no password prompt on the terminal). On
+//   Windows, the equivalent form is left to Phase 11.
+import {Shell, ShellResult} from "shell.mh"
+
+/// A working copy. credential is the NAME of the variable with the token ("" without
+/// credential). The commands' timeout comes from the timeout_variable variable; empty,
+/// timeout applies; with neither of the two, 60s.
+export type Repository = { dir: string, credential?: string, timeout_variable?: string, timeout?: string }
+
+/// Push options. lease becomes --force-with-lease=<lease>: "<ref>:" requires the
+/// ref to be absent on the remote, "<ref>:<sha>" requires the expected sha. Default remote: origin.
+export type PushOptions = { lease?: string, remote?: string }
+
+/// Push result: accepted, or rejected by the remote (lease, not fast-forward),
+/// with the reason from --porcelain.
+export type PushResult = { accepted: bool, reason: string }
+
+export tool Git {
+    // git clone --branch <branch> <url> <dir>. Returns the SHA of HEAD.
+    clone(repo: Repository, url: string, branch: string): string {
+        self.must_run_remote(repo, ["clone", "--quiet", "--branch", branch, "--", url, self.absolute(repo.dir)], "clone", "")
+
+        return self.sha(repo, "HEAD")
+    }
+
+    // git fetch --prune origin.
+    fetch(repo: Repository): bool {
+        self.must_run_remote(repo, ["fetch", "--quiet", "--prune", "origin"], "fetch", repo.dir)
+
+        return true
+    }
+
+    // git pull --ff-only (no rebase, even if the global configuration asks for it).
+    // Returns the SHA of HEAD after the update.
+    pull(repo: Repository): string {
+        self.must_run_remote(repo, ["pull", "--quiet", "--ff-only", "--no-rebase"], "pull", repo.dir)
+
+        return self.sha(repo, "HEAD")
+    }
+
+    // Full SHA (40 characters) of the commit of a local ref.
+    sha(repo: Repository, ref: string): string {
+        self.require_ref(ref)
+
+        var result = self.must_run_local(repo, ["rev-parse", "--verify", "--quiet", "${ref}^{commit}"], "rev-parse")
+        var sha = result.stdout.trim()
+
+        self.require_sha(sha)
+
+        return sha
+    }
+
+    // SHA of the branch on the remote (git ls-remote). Fails if the branch does not exist.
+    remote_sha(repo: Repository, branch: string): string {
+        self.require_ref(branch)
+
+        var result = self.must_run_remote(repo, ["ls-remote", "origin", "refs/heads/${branch}"], "ls-remote", repo.dir)
+        var line = result.stdout.trim()
+
+        if (line.is_empty()) {
+            fail("GIT_PERMANENT: git ls-remote: branch ${branch} not found on the remote")
+        }
+
+        var sha = line.split("\t")[0]
+
+        self.require_sha(sha)
+
+        return sha
+    }
+
+    // git update-ref <ref> <sha>, atomic.
+    update_ref(repo: Repository, ref: string, sha: string): bool {
+        if (!ref.starts_with("refs/")) {
+            fail("GIT_PERMANENT: ref outside refs/: ${ref}")
+        }
+
+        self.require_sha(sha)
+        self.must_run_local(repo, ["update-ref", ref, sha], "update-ref")
+
+        return true
+    }
+
+    // Extracts the commit's tree into target, with git archive and tar -xf. The
+    // target is emptied first, so the step can run again.
+    materialize(repo: Repository, sha: string, target: string): bool {
+        self.require_sha(sha)
+
+        var destination = self.absolute(self.without_trailing_slash(target))
+
+        if (destination == "/" || destination.is_empty()) {
+            fail("invalid target for materialize")
+        }
+
+        dir.create(destination)
+        dir.clear(destination)
+
+        var archive = "${destination}.tar"
+
+        self.must_run_local(repo, ["archive", "--format=tar", "-o", archive, sha], "archive")
+        Shell.must_run(["tar", "-xf", archive, "-C", destination], {timeout: repo?.timeout ?? "", timeout_variable: repo?.timeout_variable ?? ""})
+        fs.delete(archive)
+
+        return true
+    }
+
+    // git push --porcelain [--force-with-lease=<lease>] <remote> <refspec>. A
+    // rejection by the remote comes back as a value; the other failures throw, classified.
+    push(repo: Repository, refspec: string, options: PushOptions): PushResult {
+        var lease = options?.lease ?? ""
+        var args = if (lease.is_empty()) ["push", "--porcelain"] else ["push", "--porcelain", "--force-with-lease=${lease}"]
+        var result = Shell.try_run(self.remote_argv(repo, [...args, options?.remote ?? "origin", refspec]), self.remote_options(repo, repo.dir))
+
+        if (result.exit_code == 0) {
+            return {accepted: true, reason: ""}
+        }
+
+        var rejection = self.rejection(result.stdout)
+
+        if (!rejection.is_empty()) {
+            return {accepted: false, reason: rejection}
+        }
+
+        fail(self.failure_message("push", result))
+    }
+
+    // GIT_TRANSIENT when trying again is worth it (network, timeout, 5xx, 429);
+    // GIT_PERMANENT in the other cases (authentication, permission, missing repository
+    // or ref, not fast-forward, missing executable).
+    classify(exit_code: number, stderr: string): string {
+        if (exit_code == -1) {
+            return "GIT_TRANSIENT"
+        }
+
+        var text = stderr.to_lower()
+        var permanent = ["authentication failed", "returned error: 401", "returned error: 403", "returned error: 404", "not found", "permission denied", "could not read username", "could not read password", "terminal prompts disabled", "invalid username or password", "not a git repository", "couldn't find remote ref", "not possible to fast-forward", "non-fast-forward"]
+        var transient = ["could not resolve host", "timed out", "connection refused", "connection reset", "failed to connect", "couldn't connect", "network is unreachable", "recv failure", "early eof", "the remote end hung up unexpectedly", "rpc failed", "returned error: 500", "returned error: 502", "returned error: 503", "returned error: 504", "returned error: 429", "temporarily unavailable", "ssl_error_syscall", "gnutls", "unexpected disconnect"]
+
+        if (permanent.any((pattern) -> text.contains(pattern))) {
+            return "GIT_PERMANENT"
+        }
+
+        if (transient.any((pattern) -> text.contains(pattern))) {
+            return "GIT_TRANSIENT"
+        }
+
+        return "GIT_PERMANENT"
+    }
+
+    // The classification of an error caught from a Git operation.
+    classification(message: string): string -> if (message.contains("GIT_TRANSIENT")) "GIT_TRANSIENT" else "GIT_PERMANENT"
+
+    // Helper that hands the variable's token to git, without the value in the argv. It only
+    // answers "get"; "store" and "erase" do nothing.
+    credential_helper(variable: string): string {
+        if (!variable.matches("[A-Z_][A-Z0-9_]*")) {
+            fail("invalid credential variable name")
+        }
+
+        return "!f() { test \"$1\" = get || exit 0; echo username=x-access-token; echo \"password=$${variable}\"; }; f"
+    }
+
+    // argv of a command with a remote: empty helper, then the Dracarys helper.
+    remote_argv(repo: Repository, args: string[]): string[] {
+        var credential = repo?.credential ?? ""
+        var helpers = if (credential.is_empty()) ["-c", "credential.helper="] else ["-c", "credential.helper=", "-c", "credential.helper=${self.credential_helper(credential)}"]
+
+        return [...self.prefix(), "git", ...helpers, ...args]
+    }
+
+    local_argv(args: string[]): string[] -> [...self.prefix(), "git", ...args]
+
+    prefix(): string[] -> if (os.platform() == "windows") [] else ["env", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0"]
+
+    // The reason of the first rejected line ("!") of the --porcelain output, or "".
+    rejection(stdout: string): string {
+        var line = stdout.split("\n").find((item) -> item.starts_with("!"))
+
+        if (line == null) {
+            return ""
+        }
+
+        var fields = line.split("\t")
+
+        return if (fields.size() >= 3) fields[2].trim() else line.trim()
+    }
+
+    // Failure message: classification, subcommand, reason and the end of the stderr.
+    failure_message(subcommand: string, result: ShellResult): string {
+        var classification = self.classify(result.exit_code, result.stderr)
+        var reason = if (result.failure.is_empty()) "exit ${result.exit_code}" else result.stderr
+        var summary = if (result.failure.is_empty()) Shell.summary(result.stderr) else ""
+
+        if (summary.is_empty()) {
+            return "${classification}: git ${subcommand} failed (${reason})"
+        }
+
+        return "${classification}: git ${subcommand} failed (${reason}): ${summary}"
+    }
+
+    must_run_remote(repo: Repository, args: string[], subcommand: string, cwd: string): ShellResult {
+        var result = Shell.try_run(self.remote_argv(repo, args), self.remote_options(repo, cwd))
+
+        if (result.exit_code != 0) {
+            fail(self.failure_message(subcommand, result))
+        }
+
+        return result
+    }
+
+    must_run_local(repo: Repository, args: string[], subcommand: string): ShellResult {
+        var result = Shell.try_run(self.local_argv(args), self.shell_options(repo, repo.dir))
+
+        if (result.exit_code != 0) {
+            fail(self.failure_message(subcommand, result))
+        }
+
+        return result
+    }
+
+    shell_options(repo: Repository, cwd: string): any {
+        var timeout = repo?.timeout ?? ""
+        var variable = repo?.timeout_variable ?? ""
+
+        return if (cwd.is_empty()) {timeout: timeout, timeout_variable: variable} else {cwd: cwd, timeout: timeout, timeout_variable: variable}
+    }
+
+    // Options of a command with a remote: the local ones, keeping the credential
+    // that the helper reads.
+    remote_options(repo: Repository, cwd: string): any {
+        var credential = repo?.credential ?? ""
+        var keep = if (credential.is_empty()) [] else [credential]
+
+        return self.shell_options(repo, cwd) with { env_keep: keep }
+    }
+
+    // Refs and branches do not start with "-", so they do not become options.
+    require_ref(ref: string): bool {
+        if (ref.is_empty() || ref.starts_with("-")) {
+            fail("GIT_PERMANENT: invalid ref")
+        }
+
+        return true
+    }
+
+    require_sha(sha: string): bool {
+        if (!sha.matches("[0-9a-f]{40}")) {
+            fail("GIT_PERMANENT: 40-character SHA expected")
+        }
+
+        return true
+    }
+
+    // Absolute path from the process's working directory.
+    absolute(path: string): string {
+        if (path.starts_with("/") || path.matches("[A-Za-z]:[/\\\\].*")) {
+            return path
+        }
+
+        return fs.join(os.cwd(), path)
+    }
+
+    without_trailing_slash(path: string): string {
+        if (path.size() > 1 && path.ends_with("/")) {
+            return path.substring(0, path.size() - 1)
+        }
+
+        return path
+    }
+}

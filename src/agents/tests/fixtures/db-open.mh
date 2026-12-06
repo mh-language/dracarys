@@ -1,0 +1,34 @@
+// Fixture of the Db process test: opens Drogon's database through
+// DROGON_DB. DRACARYS_TEST_SCENARIO changes the path:
+// - no_open: uses Sqlite without calling Db.open;
+// - switch: after Drogon, opens the Raven's database (RAVEN_DB) in the same
+//   process, creates a table there and goes back to Drogon. It writes to stdout
+//   the lines "raven: <json>" and "drogon: <json>" with the objects of each one.
+import {Db, Agent, Sqlite} from "../../common/db.mh"
+
+tool DbScenario {
+    current(): string -> env("DRACARYS_TEST_SCENARIO")
+}
+
+/// Opens Drogon's database, enables WAL and creates a table.
+workflow DbOpen {
+    step Open {
+        if (DbScenario.current() != "no_open") {
+            Db.open(Agent.Drogon)
+        }
+
+        Db.enable_wal()
+        Sqlite.execScript("CREATE TABLE IF NOT EXISTS fixture (id INTEGER PRIMARY KEY);")
+    }
+
+    step SwitchDb {
+        if (DbScenario.current() == "switch") {
+            Db.open(Agent.Raven)
+            Sqlite.execScript("CREATE TABLE IF NOT EXISTS raven_fixture (id INTEGER PRIMARY KEY);")
+            log("raven: ${json.stringify(Db.objects())}")
+
+            Db.open(Agent.Drogon)
+            log("drogon: ${json.stringify(Db.objects())}")
+        }
+    }
+}

@@ -1,0 +1,175 @@
+# Environment variables of the agents
+
+Reference of the variables that each agent reads at startup (F01-T09). Each `<agent>/validate.mh` declares its own from `common/variables.mh`, with the common ones and the domain formats, and from `common/config.mh`, with the types. The same `Config.require_valid` runs in Drogon's cycle and in the `on session_start` of the other agents' loops. The names are final since Phase 01.
+
+With a missing or invalid variable, the agent does not start. `mhl run <agent>/validate.mh` exits with 1 and writes to stderr a single message, which cites each variable with a problem, never the value:
+
+```text
+invalid configuration at startup: DRACARYS_MONOREPO_URL: missing; DROGON_ATTEMPT_TIMEOUT: expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)
+```
+
+With a valid configuration, it exits with 0. Run it with the service's environment and without `.env`:
+
+```sh
+mhl run src/agents/drogon/validate.mh --env-file /dev/null --state-dir <service-state>
+```
+
+## How to read the tables
+
+- **Required.** `yes` or `no`. An empty variable, or one with only spaces, counts as missing: MHL's `env()` cannot tell the two apart. Spaces at the ends of the value are ignored.
+- **Default.** The value used when the optional variable is missing. `—` means no default. The parameters whose default `doc/solucao.md` leaves open (attempts, limits, timeouts, intervals and times of day) are required. The deployment templates (Phase 10) propose the values.
+- **Sensitive.** `yes` for a credential. The value never goes to `var`, `const`, `mem`, workflow inputs, argv or logs, and it is read with `env(name, sensitive: true)` at the point of use, inside a `tool`. Every credential is also in `CommonVariables.credential_names()`, so child processes do not receive it (see "Credentials in child processes").
+
+The accepted formats:
+
+| Format | Rule |
+|---|---|
+| text | Any non-empty text. |
+| integer ≥ m | Digits, without a `+` sign, without leading zeros and without a fraction, with a value of at least `m`. |
+| duration | `<n>ms`, `<n>s`, `<n>m` or `<n>h`, with `n` an integer greater than zero and no space. No `d` and no combined units: `1h30m` is invalid, use `90m`. |
+| boolean | `true` or `false`, in lowercase. |
+| one of | Exactly one of the listed values, with the same case. |
+| list | Items separated by commas, with no empty item. The spaces around each item are ignored. |
+| time of day | `HH:MM`, from `00:00` to `23:59`. |
+| time zone | IANA name of a time zone, such as `America/Sao_Paulo` or `UTC`, checked by converting an instant with `time.format(zone:)`. MHL uses the host's time zone database when it has one and its embedded copy otherwise, so the same names work on Linux, macOS, Windows and in a container without time zone files. `Local` and unknown names are invalid. Write the name with its case: Linux rejects `america/sao_paulo`, although macOS accepts it. |
+| URL | Starts with one of the listed schemes and has a host. `file:///` requires an absolute path. |
+| absolute path | Starts with `/` or with a drive letter followed by `\` or `/` (`C:\Dracarys`, `D:/dracarys`). |
+
+## Masking of credentials in the log
+
+The MHL 3.1.0 runtime masks, as `[REDACTED]`, a value read from the environment in every later output and error, and keeps only a reference or a mask of it in checkpoints. A value is masked in two ways:
+
+- **Automatic rule.** For `env("NAME")` when both conditions hold:
+  - **Name.** Contains `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PASSPHRASE` or `CREDENTIAL`, or contains `KEY` together with `API`, `ACCESS`, `PRIVATE`, `SECRET`, `CLIENT`, `ENCRYPT` or `SIGNING`.
+  - **Value.** Has 6 or more characters and is not a number nor `true`, `false`, `yes`, `no`, `null` or `none`.
+- **Explicit mark.** `env("NAME", sensitive: true)` masks the value whatever the name and the length.
+
+`env("NAME", "default")`, with a default, does not mask the default. Dracarys reads every variable declared as sensitive with `sensitive: true` (`Config.env_value`), without a default, in `Config.require_valid` and in `Config.read`. A blank value is not marked: it counts as missing, and masking a space would hide every space of the startup message.
+
+The credentials whose name Dracarys defines still end in `_TOKEN`. The suffix stays as the naming rule and as a second net, since the automatic rule masks it by name too. `CommonVariables.credential` refuses any other suffix, and the tests of the `validate.mh` files check that every sensitive variable ends in `_TOKEN` and is in `CommonVariables.credential_names()`.
+
+## Credentials in child processes
+
+A command started by `cmd.exec` would receive the whole environment of `mhl`, `--env-file` included. `Shell.try_run`, the only path to `cmd.exec` in the agents, removes from the child's environment every name of `CommonVariables.credential_names()`: the agents' credentials, `MHL_SERVE_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `COPILOT_GITHUB_TOKEN` and the generic `GITHUB_TOKEN` and `GH_TOKEN` that a host may carry. A call that needs one names it in `ShellOptions.env_keep`, which only accepts names of that list. A `git` command with a remote keeps the variable named in `Repository.credential`, because the credential helper reads it from the environment of the `git` child. The other variables, such as `PATH` and `HOME`, still reach the child.
+
+## Comparison with the declarations (F01-CA09)
+
+The tables of the sections "Common to all agents", "Drogon", "Three-Eyed Raven", "Gendry" and "Samwell Tarly" are compared with the declarations of the four `validate.mh` by `src/agents/tests/variables.test.mh`. The test checks the name, the order, the requiredness, the default and the sensitive mark. The common ones are part of each agent's declaration.
+
+The section "Outside the `validate.mh` declarations" stays **out of the comparison**. Its variables are not declared in any `validate.mh`: the AI provider credentials, the MHL runtime and the test variables.
+
+## Common to all agents
+
+| Name | Required | Type and format | Unit | Default | Example | Sensitive |
+|---|---|---|---|---|---|---|
+| `DRACARYS_INSTANCE_ID` | yes | Instance identifier: 1 to 63 letters, digits, `.`, `-` or `_`, starting with a letter or digit. It goes into the ref reservations. | — | — | `ec2-sa-east-1a` | no |
+| `DRACARYS_DATA_DIR` | yes | Absolute path of the instance's persistent directory: monorepo copies, work and candidates. | — | — | `/var/lib/dracarys` | no |
+| `DRACARYS_MONOREPO_URL` | yes | `https://`, `http://` or `file://` URL of the monorepo. | — | — | `https://github.com/owner/monorepo.git` | no |
+| `DRACARYS_MONOREPO` | yes | GitHub repository in the `owner/repo` format. | — | — | `owner/monorepo` | no |
+| `GITHUB_API_URL` | no | `https://` or `http://` URL of the GitHub REST API. | — | `https://api.github.com` | `http://fake-github:8080` | no |
+
+## Drogon
+
+| Name | Required | Type and format | Unit | Default | Example | Sensitive |
+|---|---|---|---|---|---|---|
+| `DROGON_DB` | yes | Absolute path of Drogon's SQLite, the same database that the API reads and writes. | — | — | `/var/lib/dracarys/drogon.db` | no |
+| `DROGON_ENABLED_AUTOMATIONS` | yes | List of automation ids that the instance runs. | — | — | `extract-orders,extract-orders-audit` | no |
+| `DROGON_ENABLED_PROFILES` | yes | List of execution profile ids that the instance serves. | — | — | `linux-dotnet8-x64` | no |
+| `DROGON_SCHEDULER_ENABLED` | no | Boolean. With `false`, a trigger scheduled by the operating system does not write a command. | — | `false` | `true` | no |
+| `DROGON_TIME_ZONE` | yes | IANA time zone of the local date and time of the scheduled triggers (`schedule_key` and `{local_date}`). Use the same `CRON_TZ` as the crontab. | — | — | `America/Sao_Paulo` | no |
+| `DROGON_MAX_ATTEMPTS` | yes | Integer ≥ 1, counting the initial attempt. | attempts per command | — | `2` | no |
+| `DROGON_MAX_CONCURRENT` | yes | Integer ≥ 1. Global limit of the instance, added up across overlapping cycles. | running commands | — | `1` | no |
+| `DROGON_ATTEMPT_TIMEOUT` | yes | Duration of each attempt, applied by `timeout -k`. | `ms`, `s`, `m` or `h` | — | `2s` | no |
+| `DROGON_TIMEOUT_GRACE` | yes | Duration between the SIGTERM and the SIGKILL of `timeout -k`. | `ms`, `s`, `m` or `h` | — | `5s` | no |
+| `DROGON_BUILD_TIMEOUT` | yes | Duration of the automation's build, outside the attempt timeout. | `ms`, `s`, `m` or `h` | — | `10m` | no |
+| `DROGON_RETRY_FAILURES` | no | List of failure codes that go back for a new attempt. Missing: none is retried. | — | — | `TIMEOUT,APPLICATION_UNAVAILABLE` | no |
+| `DROGON_ISSUE_FAILURES` | no | List of failure codes that open a fix issue. Missing: none opens. | — | — | `ELEMENT_NOT_FOUND` | no |
+| `DROGON_GITHUB_TOKEN` | yes | Drogon's GitHub credential: opens issues. | — | — | `ghp_…` | yes |
+| `DROGON_RAVEN_URL` | yes | `https://` or `http://` URL of the Raven's A2A server for Drogon. | — | — | `http://raven-a2a-drogon:8710` | no |
+| `DROGON_RAVEN_TOKEN` | yes | Drogon's credential on the `raven-a2a-drogon` server: the same value as the `MHL_SERVE_TOKEN` of that service. | — | — | `…` | yes |
+
+Scheduling belongs to the operating system: the `supercronic` crontab or the Task Scheduler wake the cycle up. That is why there is no `DROGON_SCHEDULE` or `DROGON_INTERVAL`.
+
+## Three-Eyed Raven
+
+| Name | Required | Type and format | Unit | Default | Example | Sensitive |
+|---|---|---|---|---|---|---|
+| `RAVEN_DB` | yes | Absolute path of the Raven's SQLite. | — | — | `/var/lib/dracarys/raven.db` | no |
+| `RAVEN_BRANCH` | yes | Text: the monitored branch of the monorepo. | — | — | `main` | no |
+| `RAVEN_INTERVAL` | yes | Duration between sync runs. | `ms`, `s`, `m` or `h` | — | `1m` | no |
+| `RAVEN_TIME_ZONE` | no | IANA time zone, validated only when defined. Reserved for a future schedule (F04-T07). | — | — | `America/Sao_Paulo` | no |
+| `RAVEN_MAX_ATTEMPTS` | yes | Integer ≥ 1, counting the initial attempt. | attempts per run | — | `2` | no |
+| `RAVEN_ATTEMPT_TIMEOUT` | yes | Duration of each sync attempt. | `ms`, `s`, `m` or `h` | — | `2m` | no |
+| `RAVEN_RETRY_FAILURES` | no | List with items among `GIT_TRANSIENT` and `GIT_PERMANENT`: the git failure classifications that are retried. | — | `GIT_TRANSIENT` | `GIT_TRANSIENT` | no |
+| `RAVEN_GITHUB_TOKEN` | yes | The Raven's GitHub credential: reads the repository and the releases and is the only one that creates pull requests. | — | — | `ghp_…` | yes |
+
+The Raven's three A2A servers each get their own token in `MHL_SERVE_TOKEN` (see "MHL runtime").
+
+## Gendry
+
+| Name | Required | Type and format | Unit | Default | Example | Sensitive |
+|---|---|---|---|---|---|---|
+| `GENDRY_DB` | yes | Absolute path of Gendry's SQLite. | — | — | `/var/lib/dracarys/gendry.db` | no |
+| `GENDRY_ENABLED_AUTOMATIONS` | yes | List of automation ids that the instance fixes. | — | — | `extract-orders` | no |
+| `GENDRY_BASE_BRANCH` | yes | Text: the base branch of the fixes and the target of the pull requests. | — | — | `main` | no |
+| `GENDRY_MAX_ATTEMPTS` | yes | Integer ≥ 1, counting the initial attempt. | attempts per issue | — | `2` | no |
+| `GENDRY_MAX_CONCURRENT` | yes | Integer ≥ 1: how many worker processes the instance starts. | fixes in progress | — | `1` | no |
+| `GENDRY_ATTEMPT_TIMEOUT` | yes | Duration of each fix attempt. | `ms`, `s`, `m` or `h` | — | `30m` | no |
+| `GENDRY_AI_MODE` | no | One of `CLI` or `API`. | — | `CLI` | `CLI` | no |
+| `GENDRY_AI_PROVIDER` | no | One of `claude`, `codex` or `copilot` (CLI mode) and `anthropic` or `openai` (API mode). The combination with the mode is validated in Phase 08. | — | `claude` | `claude` | no |
+| `GENDRY_AI_MODEL` | no | Text: the provider's model. Without it, the CLI uses its default model. | — | — | `sonnet` | no |
+| `GENDRY_GITHUB_TOKEN` | yes | Gendry's GitHub credential: updates issues and publishes branches. | — | — | `ghp_…` | yes |
+| `GENDRY_API_URL` | yes | `https://` or `http://` URL of the Dracarys API, for the validation of the candidate. | — | — | `http://api:8080` | no |
+| `GENDRY_RAVEN_URL` | yes | `https://` or `http://` URL of the Raven's A2A server for Gendry. | — | — | `http://raven-a2a-gendry:8711` | no |
+| `GENDRY_RAVEN_TOKEN` | yes | Gendry's credential on the `raven-a2a-gendry` server. | — | — | `…` | yes |
+
+## Samwell Tarly
+
+| Name | Required | Type and format | Unit | Default | Example | Sensitive |
+|---|---|---|---|---|---|---|
+| `SAMWELL_DB` | yes | Absolute path of Samwell's SQLite. | — | — | `/var/lib/dracarys/samwell.db` | no |
+| `SAMWELL_ENABLED` | no | Boolean. With `false`, the daily cycle does not run. | — | `false` | `true` | no |
+| `SAMWELL_DAILY_TIME` | yes | `HH:MM` time of day of the daily cycle. | local time of `SAMWELL_TIME_ZONE` | — | `10:00` | no |
+| `SAMWELL_TIME_ZONE` | yes | IANA time zone of the monorepo, which defines the local date of the cycle. | — | — | `America/Sao_Paulo` | no |
+| `SAMWELL_ELIGIBLE_AUTOMATIONS` | yes | List of automation ids that Samwell may migrate and publish. | — | — | `extract-orders-legacy` | no |
+| `SAMWELL_TARGET_DOTNET` | yes | TargetFramework `netX.Y`. The operator chooses a supported LTS version of modern .NET; the validation checks only the format. | — | — | `net10.0` | no |
+| `SAMWELL_VALIDATION_PROFILES` | yes | List of profile ids on which the migration is validated. | — | — | `linux-dotnet10-x64` | no |
+| `SAMWELL_AI_MODE` | no | One of `CLI` or `API`. | — | `CLI` | `CLI` | no |
+| `SAMWELL_AI_PROVIDER` | no | One of `claude`, `codex` or `copilot` (CLI mode) and `anthropic` or `openai` (API mode), with Gendry's AI module. | — | `claude` | `claude` | no |
+| `SAMWELL_AI_MODEL` | no | Text: the provider's model. Without it, the CLI uses its default model. | — | — | `sonnet` | no |
+| `SAMWELL_GITHUB_TOKEN` | yes | Samwell's GitHub credential: publishes migration commits, tags and releases. | — | — | `ghp_…` | yes |
+| `SAMWELL_RAVEN_URL` | yes | `https://` or `http://` URL of the Raven's A2A server for Samwell. | — | — | `http://raven-a2a-samwell:8712` | no |
+| `SAMWELL_RAVEN_TOKEN` | yes | Samwell's credential on the `raven-a2a-samwell` server. | — | — | `…` | yes |
+
+## Outside the `validate.mh` declarations
+
+The variables of this section are not declared in any `validate.mh` and stay out of the F01-CA09 comparison.
+
+### AI provider credentials
+
+Not declared in `validate.mh` (Phase 08). They depend on `*_AI_PROVIDER` and `*_AI_MODE` and are validated in Phase 08, with the AI module. The names are fixed by the provider. Gendry and Samwell each get their own credential, in their own service's environment. They are in `CommonVariables.credential_names()`: a call that starts the provider's CLI keeps its key with `env_keep`.
+
+| Name | Used with | Sensitive | Masked in the log |
+|---|---|---|---|
+| `ANTHROPIC_API_KEY` | `claude` (Claude Code CLI) and `anthropic` (Messages API) | yes | yes: the name has `API` and `KEY` |
+| `CODEX_API_KEY` | `codex` (Codex CLI) | yes | yes: the name has `API` and `KEY` |
+| `COPILOT_GITHUB_TOKEN` | `copilot` (Copilot CLI) | yes | yes: the name has `TOKEN` |
+| `OPENAI_API_KEY` | `openai` (Responses API) | yes | yes: the name has `API` and `KEY` |
+
+### MHL runtime
+
+| Name | Where | Description | Sensitive |
+|---|---|---|---|
+| `MHL_SERVE_TOKEN` | services `raven-a2a-drogon`, `raven-a2a-gendry` and `raven-a2a-samwell` (Phase 07) | Token required by `mhl serve a2a`, in the service's environment and never in `--token`. Each server has its own, equal to the sender's `*_RAVEN_TOKEN`. | yes |
+| `MHL_BUNDLED_EXTENSIONS` | development and image | Directory of the extension bundle generated from `src/deployment/extensions.pin.json` (see `README.md`). | no |
+
+### Test variables
+
+Only for tests. Never define them in production.
+
+| Name | Read by | Format | Effect |
+|---|---|---|---|
+| `DRACARYS_CLOCK_OFFSET` | `common/clock.mh` | Integer with an optional sign followed by `s`, `m`, `h` or `d` (`-3h`, `90m`, `2d`) | Shifts the clock of `Clock.now_utc` and `Db.now`. Missing: the system clock. Invalid: reading the clock fails, without citing the value. |
+| `DRACARYS_TEST_TIMEOUT` | `tests/fixtures/shell-timeout.mh` | duration | Timeout of the `Shell` process test (F01-CA06). |
+| `DRACARYS_TEST_SCENARIO` | `tests/fixtures/db-open.mh` | `no_open` or `switch` | Chooses the scenario of the `Db` process test: without `Db.open`, or switching from Drogon's database to the Raven's and back. |
+| `DRACARYS_TEST_AGENT` | `tests/fixtures/schema-apply.mh` | `Drogon`, `Raven`, `Gendry` or `Samwell` | Chooses the schema of the F01-CA05 process test. |

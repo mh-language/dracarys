@@ -8,6 +8,7 @@ O Dracarys executa automações .NET legadas de um monorepo no GitHub. Ele abre 
   - `openapi.yaml` traz o contrato HTTP.
   - `cenarios-de-teste.md` e `fixtures-de-teste.md` são o critério de aceite.
   - `comunicacao-a2a.md` trata das notificações entre agentes.
+  - `glossario.md` traz os nomes em inglês do código e dos contratos.
 - `specs/plano.md`: o desenho e as decisões já tomadas. Consulte antes de escolher uma abordagem.
 - `specs/fase-XX-*/spec.md`: entregas (`Fxx-Eyy`), tarefas (`Fxx-Tyy`) e critérios de aceite (`Fxx-CAyy`) de cada fase.
 - `specs/progresso.md`: o estado atual de cada fase. É o primeiro arquivo a ler em qualquer sessão de trabalho.
@@ -34,13 +35,17 @@ Registre o caso em "Bloqueios e decisões" do `progresso.md`. A limitação do M
 ## Regras de implementação
 - **Linguagens.**
   - API HTTP: C# com ASP.NET Core Minimal APIs em .NET 11, em `src/api/`.
-  - Todo o resto do código próprio (agentes, workflows, instalação, operação e empacotamento): MHL, em `src/agentes/`.
-  - Dublês de teste que servem HTTP: C#, em `src/testes/`.
-- **MHL 3.0.0**, conferido por `mhl version`.
+  - Todo o resto do código próprio (agentes, workflows, instalação, operação e empacotamento): MHL, em `src/agents/`.
+  - Dublês de teste que servem HTTP: C#, em `src/tests/`.
+- **MHL 3.1.0**, conferido por `mhl version`, com o `mhl.data.sqlite` 1.0.1 fixado em `src/deployment/extensions.pin.json`.
   - Um `.mh` está pronto quando `mhl lint` imprime `No problems found.` e `mhl test` sai com 0.
   - Antes de um `mhl run` real, rode `--dry-run`.
-- **Credenciais.** São lidas com `env()` no ponto de uso, dentro de uma `tool`. Ficam fora de `var`, `const`, `mem` e entradas de workflow, porque o checkpoint grava esses valores em claro. Também ficam fora de argv e de logs.
+- **Credenciais.** São lidas com `env(nome, sensitive: true)` no ponto de uso, dentro de uma `tool`. Ficam fora de `var`, `const`, `mem` e entradas de workflow, porque o checkpoint grava esses valores em claro. Também ficam fora de argv e de logs. Os processos filhos passam pelo `Shell`, que remove as credenciais do ambiente, salvo a que a chamada declara precisar.
 - **Bancos.** Cada agente usa só o próprio SQLite, e a API usa só o do Drogon. Os agentes de longa duração são `loop workflow`, guardam o estado durável no SQLite e rodam sem `--resume`.
 - **Pull requests.** Só o Three-Eyed Raven abre PRs. Os demais agentes o notificam por A2A.
-- **Idioma.** Documentação, specs, mensagens ao usuário e nomes de domínio em português, como em `doc/`.
+- **Idioma.** O código é escrito em inglês, para dar visibilidade internacional ao projeto (decisão do usuário de 2026-12-06).
+  - **Em inglês:** tudo o que está em `src/`, ou seja, identificadores, nomes de arquivos e pastas, comentários, testes, mensagens de log e de erro, tabelas, colunas e valores do SQLite e variáveis de ambiente, e também `README.md` e `VARIABLES.md`. Também os contratos: a API HTTP, os códigos de falha, as skills A2A, as labels, as refs e o contrato da automação.
+  - **Em português:** a prosa de `doc/` e de `specs/`, o `progresso.md` e as mensagens ao usuário. Esses textos citam os nomes em inglês.
+  - **Glossário:** `doc/glossario.md` é a fonte única da correspondência entre os nomes. Um nome novo de contrato (variável, coluna, código, rota, skill, label ou ref) entra lá antes de ser usado.
+  - Os nomes dos agentes (Drogon, Three-Eyed Raven, Gendry, Samwell Tarly) não mudam.
 - **Git.** Commit e push só quando o usuário pedir.

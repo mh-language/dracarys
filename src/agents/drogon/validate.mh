@@ -1,0 +1,53 @@
+// Drogon's startup validation (F01-T08). The workflow only validates and exits:
+// it exits with 0 when the configuration is valid and with 1, and a single message on stderr
+// with every variable with a problem, without the values, when it is invalid.
+//
+// The declaration lives in DrogonConfig so that the drogon.mh cycle (Phase 05)
+// calls the same require_valid in the first step. The reference of the variables
+// is src/agents/VARIABLES.md.
+import {Config, Variable} from "../common/config.mh"
+import {CommonVariables} from "../common/variables.mh"
+
+export tool DrogonConfig {
+    declaration(): Variable[] -> [
+        ...CommonVariables.declaration(),
+
+        // Database and catalog.
+        CommonVariables.absolute_path("DROGON_DB"),
+        Config.list("DROGON_ENABLED_AUTOMATIONS", []),
+        Config.list("DROGON_ENABLED_PROFILES", []),
+
+        // Scheduling by the operating system: the supercronic crontab (or the
+        // Task Scheduler) wakes the cycle up; here only the enablement and the time zone
+        // of the local date of the triggers.
+        Config.optional(Config.boolean("DROGON_SCHEDULER_ENABLED"), "false"),
+        Config.time_zone("DROGON_TIME_ZONE"),
+
+        // Execution.
+        Config.integer("DROGON_MAX_ATTEMPTS", 1),
+        Config.integer("DROGON_MAX_CONCURRENT", 1),
+        Config.duration("DROGON_ATTEMPT_TIMEOUT"),
+        Config.duration("DROGON_TIMEOUT_GRACE"),
+        Config.duration("DROGON_BUILD_TIMEOUT"),
+
+        // Triage: the automation's failure codes. Missing means none.
+        Config.optional(Config.list("DROGON_RETRY_FAILURES", []), ""),
+        Config.optional(Config.list("DROGON_ISSUE_FAILURES", []), ""),
+
+        // GitHub credential and notification to the Three-Eyed Raven.
+        CommonVariables.credential("DROGON_GITHUB_TOKEN"),
+        Config.url("DROGON_RAVEN_URL", ["https", "http"]),
+        CommonVariables.credential("DROGON_RAVEN_TOKEN")
+    ]
+
+    // Pure rule: the problems of the values read, without reading the environment.
+    problems(raw: any): string[] -> Config.problems(self.declaration(), raw)
+}
+
+/// Validates Drogon's configuration at startup and exits. It does not open the database,
+/// does not touch the monorepo and never writes the values read.
+workflow ValidateDrogon {
+    step Validate {
+        Config.require_valid(DrogonConfig.declaration())
+    }
+}

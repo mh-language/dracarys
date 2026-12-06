@@ -1,0 +1,73 @@
+// Tests of samwell/schema.sql in the agent's test file (F01-T07,
+// F01-T10). The application in an empty database, per process, is in
+// tests/schemas.test.mh (F01-CA05).
+import {Agent, Sqlite} from "../common/db.mh"
+import {Schemas} from "../tests/schemas.mh"
+
+tool SamwellTest {
+    cycle(date: string): any -> {monorepo: "owner/monorepo", local_date: date, automation_id: "extract-orders-legacy", source_commit: "aaa", target_framework: "net10.0", instance: "samwell-a", started_at: "2026-12-03T13:00:00Z", updated_at: "2026-12-03T13:00:00Z"}
+}
+
+test samwell_schema {
+    describe one_cycle_per_monorepo_and_local_date {
+        Schemas.recreate(Agent.Samwell)
+
+        are_equal(Schemas.insert("cycle", SamwellTest.cycle("2026-12-03")), 1)
+        is_true(Schemas.error("cycle", SamwellTest.cycle("2026-12-03")).contains("UNIQUE constraint failed: cycle.monorepo, cycle.local_date"))
+        are_equal(Schemas.insert("cycle", SamwellTest.cycle("2026-12-04")), 1)
+        are_equal(Schemas.insert("cycle", SamwellTest.cycle("2026-12-03") with {monorepo: "other/monorepo"}), 1)
+    }
+
+    describe cycle_closes_with_outcome_and_justifies_the_block {
+        Schemas.recreate(Agent.Samwell)
+
+        var cycle = SamwellTest.cycle("2026-12-03")
+        var closed = cycle with {status: "closed", closed_at: "2026-12-03T14:00:00Z"}
+        var cases = [
+            {name: "closed_without_outcome", table: "cycle", row: closed with {local_date: "2026-12-05"}, constraint: "CHECK"},
+            {name: "outcome_in_progress", table: "cycle", row: cycle with {local_date: "2026-12-06", outcome: "published"}, constraint: "CHECK"},
+            {name: "blocked_without_justification", table: "cycle", row: closed with {local_date: "2026-12-07", outcome: "blocked"}, constraint: "CHECK"},
+            {name: "published_without_automation", table: "cycle", row: closed with {local_date: "2026-12-08", outcome: "published", automation_id: null}, constraint: "CHECK"},
+            {name: "local_date_with_time", table: "cycle", row: cycle with {local_date: "2026-12-09T10:00"}, constraint: "CHECK"},
+            {name: "unknown_decision", table: "cycle", row: cycle with {local_date: "2026-12-10", decision_kind: "wpf"}, constraint: "CHECK"}
+        ]
+
+        are_equal(Schemas.divergent_rejections(cases), [])
+        are_equal(Schemas.insert("cycle", closed with {local_date: "2026-12-11", outcome: "blocked", justification: "VALIDATION_ENVIRONMENT_UNAVAILABLE", evidence: {profile: "windows"}}), 1)
+        are_equal(Schemas.insert("cycle", closed with {local_date: "2026-12-12", outcome: "no_candidate", automation_id: null, source_commit: null}), 1)
+    }
+
+    describe dependencies_attempts_and_validations {
+        Schemas.recreate(Agent.Samwell)
+
+        var dependency = {cycle_id: 1, kind: "package", name: "Newtonsoft.Json", version: "6.0.8", compatibility: "compatible", assessed_at: "2026-12-03T13:05:00Z"}
+
+        are_equal(Schemas.insert("assessed_dependency", dependency), 1)
+        is_true(Schemas.error("assessed_dependency", dependency).contains("UNIQUE"))
+        is_true(Schemas.error("assessed_dependency", dependency with {name: "System.Web", compatibility: "replaceable"}).contains("CHECK"))
+        is_true(Schemas.error("assessed_dependency", dependency with {name: "COM", compatibility: "maybe"}).contains("CHECK"))
+
+        var attempt = {cycle_id: 1, number: 1, instance: "samwell-a", stage: "assessment", started_at: "2026-12-03T13:00:00Z"}
+
+        are_equal(Schemas.insert("cycle_attempt", attempt), 1)
+        is_true(Schemas.error("cycle_attempt", attempt with {number: 2, outcome: "failed"}).contains("CHECK"))
+
+        var validation = {cycle_id: 1, profile_id: "linux-dotnet10-x64", started_at: "2026-12-03T13:30:00Z"}
+
+        are_equal(Schemas.insert("migration_validation", validation), 1)
+        is_true(Schemas.error("migration_validation", validation with {result: "approved"}).contains("CHECK"))
+        are_equal(Schemas.insert("migration_validation", validation with {result: "divergent", code: "DIVERGENCE", ended_at: "2026-12-03T13:40:00Z", source_result: {data: {total: 2}}, candidate_result: {data: {total: 3}}}), 1)
+    }
+
+    describe publication_reuses_the_tag_and_waits_for_the_confirmation {
+        Schemas.recreate(Agent.Samwell)
+
+        var publication = {cycle_id: 1, automation_id: "extract-orders-legacy", version: "2.0.0", source_commit: "aaa", target_commit: "ccc", target_framework: "net10.0", branch: "migration/extract-orders-legacy/2.0.0", tag: "migration/extract-orders-legacy/2.0.0", manifest: {automation_id: "extract-orders-legacy", version: "2.0.0"}}
+
+        are_equal(Schemas.insert("publication", publication), 1)
+        are_equal(Sqlite.query("SELECT confirmation FROM publication")[0].confirmation, "pending")
+        is_true(Schemas.error("publication", publication with {cycle_id: 2}).contains("UNIQUE constraint failed: publication.tag"))
+        is_true(Schemas.error("publication", publication with {cycle_id: 3, tag: "t-3", confirmation: "consumed"}).contains("CHECK"))
+        are_equal(Sqlite.exec("UPDATE publication SET confirmation = 'consumed', confirmed_at = ?1", "2026-12-03T16:00:00Z"), 1)
+    }
+}

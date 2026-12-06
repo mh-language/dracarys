@@ -1,76 +1,76 @@
 openapi: 3.1.0
 info:
-  title: API do Dracarys
+  title: Dracarys API
   version: 0.1.0
   description: |
-    Proposta de contrato para a API do Dracarys em ASP.NET Core sobre .NET 11,
-    para Linux com Docker e Windows nativo.
-    Todas as operações aceitam requisições sem autenticação na API.
-    A API registra comandos no SQLite. O Drogon executa a automação e grava o resultado
-    para consulta pelo mesmo identificador.
+    Proposed contract for the Dracarys API, built with ASP.NET Core on .NET 11,
+    for Linux with Docker and native Windows.
+    Every operation accepts requests without authentication at the API.
+    The API records commands in SQLite. Drogon runs the automation and stores the result,
+    which can be read back with the same identifier.
 
-    A janela de retenção das chaves de idempotência e os formatos
-    específicos de parâmetros, resultados e evidências por automação serão definidos na implementação.
+    The retention window of idempotency keys and the specific formats of parameters,
+    results and evidence for each automation are defined by the implementation.
 externalDocs:
-  description: Arquitetura e fluxos da solução
+  description: Solution architecture and flows (Portuguese)
   url: ../../solucao.md
 servers:
   - url: /
-    description: URL base da instalação
+    description: Base URL of the installation
 security: []
 tags:
-  - name: Execuções
-    description: Solicitação sob demanda e consulta de execuções.
+  - name: Executions
+    description: On-demand requests and queries of executions.
   - name: Gendry
-    description: Operações internas de validação de correções.
+    description: Internal operations to validate fixes.
 
 paths:
-  /v1/execucoes:
+  /v1/executions:
     post:
-      tags: [Execuções]
-      operationId: solicitarExecucao
-      summary: Solicita uma execução sob demanda
+      tags: [Executions]
+      operationId: requestExecution
+      summary: Requests an on-demand execution
       description: |
-        Registra um comando para uma automação habilitada na instância. O Drogon seleciona
-        a versão disponível e o perfil cadastrado para a automação. A API responde com 202 após
-        persistir o comando e indica em Location onde consultar o estado e o resultado.
+        Records a command for an automation enabled on this instance. Drogon selects
+        the available version and the profile registered for the automation. The API answers 202
+        after persisting the command, and Location tells where to read the state and the result.
       parameters:
-        - $ref: '#/components/parameters/ChaveIdempotencia'
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/SolicitacaoExecucao'
+              $ref: '#/components/schemas/ExecutionRequest'
             example:
-              automacao_id: extrair-pedidos
-              parametros:
-                data_referencia: '2026-12-03'
+              automation_id: extract-orders
+              parameters:
+                reference_date: '2026-12-03'
       responses:
         '202':
-          $ref: '#/components/responses/ExecucaoAceita'
+          $ref: '#/components/responses/ExecutionAccepted'
         '400':
-          $ref: '#/components/responses/RequisicaoMalformada'
+          $ref: '#/components/responses/MalformedRequest'
         '404':
-          $ref: '#/components/responses/RecursoNaoEncontrado'
+          $ref: '#/components/responses/ResourceNotFound'
         '409':
-          $ref: '#/components/responses/ConflitoDeCriacao'
+          $ref: '#/components/responses/CreationConflict'
         '422':
-          $ref: '#/components/responses/DadosInvalidos'
+          $ref: '#/components/responses/InvalidData'
         '503':
-          $ref: '#/components/responses/ServicoIndisponivel'
+          $ref: '#/components/responses/ServiceUnavailable'
 
-  /v1/execucoes/{execucao_id}:
+  /v1/executions/{execution_id}:
     get:
-      tags: [Execuções]
-      operationId: consultarExecucao
-      summary: Consulta o estado e o resultado de uma execução
+      tags: [Executions]
+      operationId: getExecution
+      summary: Reads the state and the result of an execution
       description: |
-        O cliente e o Gendry consultam a execução pelo identificador.
-        Uma execução com falha retorna HTTP 200 com status falhou. O resultado da automação
-        e o código HTTP da consulta descrevem operações distintas.
+        The client and Gendry read the execution by its identifier.
+        A failed execution returns HTTP 200 with status failed. The automation result
+        and the HTTP status of the query describe different operations.
       parameters:
-        - name: execucao_id
+        - name: execution_id
           in: path
           required: true
           schema:
@@ -78,303 +78,303 @@ paths:
             format: uuid
       responses:
         '200':
-          description: Estado atual da execução.
+          description: Current state of the execution.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Execucao'
+                $ref: '#/components/schemas/Execution'
               examples:
-                pendente:
+                pending:
                   value:
                     id: 4ed42947-38a3-4bd1-9682-d87f82a1888d
-                    automacao_id: extrair-pedidos
-                    origem: manual
-                    status: pendente
-                    criada_em: '2026-12-03T13:00:00Z'
-                    tentativas: 0
-                concluida:
+                    automation_id: extract-orders
+                    origin: manual
+                    status: pending
+                    created_at: '2026-12-03T13:00:00Z'
+                    attempts: 0
+                succeeded:
                   value:
                     id: 4ed42947-38a3-4bd1-9682-d87f82a1888d
-                    automacao_id: extrair-pedidos
-                    origem: manual
-                    status: concluida
-                    criada_em: '2026-12-03T13:00:00Z'
-                    iniciada_em: '2026-12-03T13:00:02Z'
-                    finalizada_em: '2026-12-03T13:00:30Z'
-                    tentativas: 1
-                    versao_executada: d5f265b8cb2cb7dc9057def13c0887c135de883d
-                    resultado:
-                      resumo: Pedidos extraídos.
-                      codigo_saida: 0
-                      dados:
-                        total_pedidos: 12
-                falha:
+                    automation_id: extract-orders
+                    origin: manual
+                    status: succeeded
+                    created_at: '2026-12-03T13:00:00Z'
+                    started_at: '2026-12-03T13:00:02Z'
+                    finished_at: '2026-12-03T13:00:30Z'
+                    attempts: 1
+                    executed_version: d5f265b8cb2cb7dc9057def13c0887c135de883d
+                    result:
+                      summary: Orders extracted.
+                      exit_code: 0
+                      data:
+                        total_orders: 12
+                failed:
                   value:
                     id: cd1d4754-e57a-4162-8f4a-d9ab2df7f107
-                    automacao_id: extrair-pedidos
-                    origem: manual
-                    status: falhou
-                    criada_em: '2026-12-03T14:00:00Z'
-                    iniciada_em: '2026-12-03T14:00:02Z'
-                    finalizada_em: '2026-12-03T14:01:02Z'
-                    tentativas: 1
-                    resultado:
-                      resumo: A execução excedeu o tempo limite configurado.
-                      falha:
-                        codigo: TIMEOUT
-                        mensagem: A tentativa atingiu o timeout de execução.
+                    automation_id: extract-orders
+                    origin: manual
+                    status: failed
+                    created_at: '2026-12-03T14:00:00Z'
+                    started_at: '2026-12-03T14:00:02Z'
+                    finished_at: '2026-12-03T14:01:02Z'
+                    attempts: 1
+                    result:
+                      summary: The execution exceeded the configured time limit.
+                      failure:
+                        code: TIMEOUT
+                        message: The attempt reached the execution timeout.
         '404':
-          $ref: '#/components/responses/RecursoNaoEncontrado'
+          $ref: '#/components/responses/ResourceNotFound'
         '422':
-          $ref: '#/components/responses/DadosInvalidos'
+          $ref: '#/components/responses/InvalidData'
         '503':
-          $ref: '#/components/responses/ServicoIndisponivel'
+          $ref: '#/components/responses/ServiceUnavailable'
 
-  /v1/interno/validacoes:
+  /v1/internal/validations:
     post:
       tags: [Gendry]
-      operationId: solicitarValidacao
-      summary: Solicita a execução de uma versão candidata
+      operationId: requestValidation
+      summary: Requests the execution of a candidate version
       description: |
-        O Gendry usa esta operação interna para solicitar a execução da versão candidata
-        da automação com o perfil indicado. A API registra o comando no SQLite do Drogon.
-        O Gendry usa o identificador devolvido para consultar o resultado antes de solicitar
-        ao Three-Eyed Raven a abertura do pull request.
+        Gendry uses this internal operation to request the execution of the candidate version
+        of the automation with the given profile. The API records the command in Drogon's SQLite.
+        Gendry uses the returned identifier to read the result before asking
+        the Three-Eyed Raven to open the pull request.
       parameters:
-        - $ref: '#/components/parameters/ChaveIdempotencia'
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/SolicitacaoValidacao'
+              $ref: '#/components/schemas/ValidationRequest'
             example:
-              automacao_id: extrair-pedidos
-              issue_numero: 42
-              versao_candidata_id: candidata-42-01
-              perfil_id: windows-dotnet-framework-48-x86
+              automation_id: extract-orders
+              issue_number: 42
+              candidate_version_id: candidate-42-01
+              profile_id: windows-dotnet-framework-48-x86
       responses:
         '202':
-          $ref: '#/components/responses/ExecucaoAceita'
+          $ref: '#/components/responses/ExecutionAccepted'
         '400':
-          $ref: '#/components/responses/RequisicaoMalformada'
+          $ref: '#/components/responses/MalformedRequest'
         '404':
-          $ref: '#/components/responses/RecursoNaoEncontrado'
+          $ref: '#/components/responses/ResourceNotFound'
         '409':
-          $ref: '#/components/responses/ConflitoDeCriacao'
+          $ref: '#/components/responses/CreationConflict'
         '422':
-          $ref: '#/components/responses/DadosInvalidos'
+          $ref: '#/components/responses/InvalidData'
         '503':
-          $ref: '#/components/responses/ServicoIndisponivel'
+          $ref: '#/components/responses/ServiceUnavailable'
 
 components:
   parameters:
-    ChaveIdempotencia:
+    IdempotencyKey:
       name: Idempotency-Key
       in: header
       required: false
       description: |
-        Durante a janela de retenção, repetir a mesma chave e o mesmo conteúdo na mesma
-        operação devolve o identificador da execução original.
-        A mesma chave com outro conteúdo devolve 409.
+        Within the retention window, repeating the same key with the same content on the same
+        operation returns the identifier of the original execution.
+        The same key with different content returns 409.
       schema:
         type: string
         minLength: 1
         maxLength: 128
 
   responses:
-    ExecucaoAceita:
-      description: Comando persistido e aceito para execução assíncrona.
+    ExecutionAccepted:
+      description: Command persisted and accepted for asynchronous execution.
       headers:
         Location:
           required: true
-          description: URL de consulta da execução aceita.
+          description: URL to read the accepted execution.
           schema:
             type: string
             format: uri-reference
-          example: /v1/execucoes/4ed42947-38a3-4bd1-9682-d87f82a1888d
+          example: /v1/executions/4ed42947-38a3-4bd1-9682-d87f82a1888d
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/ExecucaoAceita'
+            $ref: '#/components/schemas/ExecutionAccepted'
           example:
             id: 4ed42947-38a3-4bd1-9682-d87f82a1888d
       links:
-        consultarExecucao:
-          operationId: consultarExecucao
+        getExecution:
+          operationId: getExecution
           parameters:
-            execucao_id: $response.body#/id
-    RequisicaoMalformada:
-      description: O corpo JSON está malformado.
+            execution_id: $response.body#/id
+    MalformedRequest:
+      description: The JSON body is malformed.
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problema'
-    RecursoNaoEncontrado:
-      description: A execução, a automação ou a versão candidata solicitada não foi encontrada.
+            $ref: '#/components/schemas/Problem'
+    ResourceNotFound:
+      description: The requested execution, automation or candidate version was not found.
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problema'
-    ConflitoDeCriacao:
-      description: A automação está desabilitada na instância ou a chave de idempotência já foi usada com outro conteúdo.
+            $ref: '#/components/schemas/Problem'
+    CreationConflict:
+      description: The automation is disabled on this instance, or the idempotency key was already used with different content.
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problema'
+            $ref: '#/components/schemas/Problem'
           examples:
-            automacaoDesabilitada:
+            automationDisabled:
               value:
-                type: urn:dracarys:problema:automacao-desabilitada
-                title: Automação desabilitada nesta instância.
+                type: urn:dracarys:problem:automation-disabled
+                title: Automation disabled on this instance.
                 status: 409
-                codigo: AUTOMACAO_DESABILITADA
-            chaveReutilizada:
+                code: AUTOMATION_DISABLED
+            keyReused:
               value:
-                type: urn:dracarys:problema:conflito-idempotencia
-                title: A chave de idempotência já foi usada com outro conteúdo.
+                type: urn:dracarys:problem:idempotency-conflict
+                title: The idempotency key was already used with different content.
                 status: 409
-                codigo: CONFLITO_IDEMPOTENCIA
-    DadosInvalidos:
-      description: Os dados da solicitação são inválidos para a operação, automação ou perfil indicado.
+                code: IDEMPOTENCY_CONFLICT
+    InvalidData:
+      description: The request data is invalid for the operation, automation or profile.
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problema'
-    ServicoIndisponivel:
-      description: A persistência de comandos ou a consulta está temporariamente indisponível.
+            $ref: '#/components/schemas/Problem'
+    ServiceUnavailable:
+      description: Command persistence or the query is temporarily unavailable.
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problema'
+            $ref: '#/components/schemas/Problem'
 
   schemas:
-    AutomacaoId:
+    AutomationId:
       type: string
       minLength: 1
-      description: Identificador da automação no cadastro da instalação.
-    ParametrosAutomacao:
+      description: Identifier of the automation in the installation catalog.
+    AutomationParameters:
       type: object
-      description: Parâmetros JSON aceitos pelo contrato da automação selecionada.
+      description: JSON parameters accepted by the contract of the selected automation.
       additionalProperties: true
       default: {}
-    SolicitacaoExecucao:
+    ExecutionRequest:
       type: object
       additionalProperties: false
-      required: [automacao_id]
+      required: [automation_id]
       properties:
-        automacao_id:
-          $ref: '#/components/schemas/AutomacaoId'
-        parametros:
-          $ref: '#/components/schemas/ParametrosAutomacao'
-    SolicitacaoValidacao:
+        automation_id:
+          $ref: '#/components/schemas/AutomationId'
+        parameters:
+          $ref: '#/components/schemas/AutomationParameters'
+    ValidationRequest:
       type: object
       additionalProperties: false
-      required: [automacao_id, issue_numero, versao_candidata_id, perfil_id]
+      required: [automation_id, issue_number, candidate_version_id, profile_id]
       properties:
-        automacao_id:
-          $ref: '#/components/schemas/AutomacaoId'
-        issue_numero:
+        automation_id:
+          $ref: '#/components/schemas/AutomationId'
+        issue_number:
           type: integer
           minimum: 1
-          description: Número da issue no monorepo configurado.
-        versao_candidata_id:
+          description: Issue number in the configured monorepo.
+        candidate_version_id:
           type: string
           minLength: 1
-          description: Identificador opaco e imutável da candidata preparada pelo Gendry e disponível ao Drogon na instância.
-        perfil_id:
+          description: Opaque, immutable identifier of the candidate prepared by Gendry and available to Drogon on this instance.
+        profile_id:
           type: string
           minLength: 1
-          description: Perfil de execução cadastrado e compatível com a automação.
-        parametros:
-          $ref: '#/components/schemas/ParametrosAutomacao'
-    ExecucaoAceita:
+          description: Execution profile registered and compatible with the automation.
+        parameters:
+          $ref: '#/components/schemas/AutomationParameters'
+    ExecutionAccepted:
       type: object
       required: [id]
       properties:
         id:
           type: string
           format: uuid
-    Execucao:
+    Execution:
       type: object
-      required: [id, automacao_id, origem, status, criada_em, tentativas]
+      required: [id, automation_id, origin, status, created_at, attempts]
       properties:
         id:
           type: string
           format: uuid
-        automacao_id:
-          $ref: '#/components/schemas/AutomacaoId'
-        origem:
+        automation_id:
+          $ref: '#/components/schemas/AutomationId'
+        origin:
           type: string
-          enum: [manual, agendada, validacao]
+          enum: [manual, scheduled, validation]
         status:
           type: string
-          enum: [pendente, em_execucao, concluida, falhou]
-          description: Uma execução com nova tentativa programada ainda tem estado não terminal.
-        criada_em:
+          enum: [pending, running, succeeded, failed]
+          description: An execution with a retry scheduled is still in a non-terminal state.
+        created_at:
           type: string
           format: date-time
-        iniciada_em:
+        started_at:
           type: string
           format: date-time
-          description: Início da primeira tentativa, quando houver.
-        finalizada_em:
+          description: Start of the first attempt, when there is one.
+        finished_at:
           type: string
           format: date-time
-        tentativas:
+        attempts:
           type: integer
           minimum: 0
-          description: Total de tentativas iniciadas, incluindo a primeira.
-        versao_executada:
+          description: Number of attempts started, including the first one.
+        executed_version:
           type: string
           minLength: 1
-          description: Commit selecionado pelo Drogon ou identificador imutável da versão candidata.
-        resultado:
-          $ref: '#/components/schemas/ResultadoExecucao'
+          description: Commit selected by Drogon, or the immutable identifier of the candidate version.
+        result:
+          $ref: '#/components/schemas/ExecutionResult'
       allOf:
         - if:
             properties:
               status:
-                enum: [concluida, falhou]
+                enum: [succeeded, failed]
           then:
-            required: [finalizada_em, resultado]
+            required: [finished_at, result]
         - if:
             properties:
               status:
-                const: falhou
+                const: failed
           then:
             properties:
-              resultado:
-                required: [falha]
-    ResultadoExecucao:
+              result:
+                required: [failure]
+    ExecutionResult:
       type: object
-      required: [resumo]
+      required: [summary]
       properties:
-        resumo:
+        summary:
           type: string
-        codigo_saida:
+        exit_code:
           type: integer
-          description: Código de saída, quando fornecido pelo processo da automação.
-        dados:
+          description: Exit code, when the automation process provides one.
+        data:
           type: object
-          description: Resultado estruturado específico da automação, quando disponível.
+          description: Structured result specific to the automation, when available.
           additionalProperties: true
-        falha:
+        failure:
           type: object
-          required: [codigo, mensagem]
+          required: [code, message]
           properties:
-            codigo:
+            code:
               type: string
-            mensagem:
+            message:
               type: string
         issue_url:
           type: string
           format: uri
-          description: URL da issue de correção, disponível após a confirmação da abertura pelo GitHub.
-    Problema:
+          description: URL of the fix issue, available after GitHub confirms it was opened.
+    Problem:
       type: object
-      description: Erro HTTP em formato Problem Details, conforme a RFC 9457.
-      required: [type, title, status, codigo]
+      description: HTTP error in Problem Details format, per RFC 9457.
+      required: [type, title, status, code]
       properties:
         type:
           type: string
@@ -390,6 +390,6 @@ components:
         instance:
           type: string
           format: uri-reference
-        codigo:
+        code:
           type: string
-          description: Código estável para tratamento pelo cliente.
+          description: Stable code for client handling.
