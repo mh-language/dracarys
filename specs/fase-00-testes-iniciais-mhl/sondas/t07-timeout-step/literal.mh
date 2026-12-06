@@ -1,0 +1,7 @@
+// F00-T07: timeout de step literal.
+workflow Literal {
+    step Lento timeout 1s {
+        cmd.exec(["sh", "-c", "sleep 31 & sleep 32"], timeout: 10s)
+        log("nao deveria chegar aqui")
+    }
+}

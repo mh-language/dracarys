@@ -1,0 +1,7 @@
+// F00-T07: o timeout de step aceita expressão?
+workflow Expressao {
+    step Lento timeout env("SONDA_TIMEOUT_STEP", "1s") {
+        time.sleep(3s)
+        log("nao deveria chegar aqui")
+    }
+}

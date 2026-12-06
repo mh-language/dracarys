@@ -1,0 +1,23 @@
+// F00-T04: SIGTERM no meio de um step.
+// A primeira iteração dorme pouco; a partir da segunda, o step fica em espera
+// em time.sleep ou em um processo filho (SONDA_MODO=cmd).
+loop workflow Sinal max 100 {
+    mem ciclos = 0
+
+    on session_end(session) {
+        log("HOOK session_end")
+    }
+
+    step Dorme {
+        ciclos = ciclos + 1
+        log("CICLO ${ciclos} inicio")
+        if (ciclos > 1) {
+            if (env("SONDA_MODO") == "cmd") {
+                cmd.exec(["sh", "-c", "sleep 31 & sleep 32"])
+            } else {
+                time.sleep(env("SONDA_DORMIR", "30s"))
+            }
+        }
+        log("CICLO ${ciclos} fim")
+    }
+}

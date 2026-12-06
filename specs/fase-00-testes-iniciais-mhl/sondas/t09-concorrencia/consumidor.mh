@@ -1,0 +1,27 @@
+// F00-T09: consumidor que reserva um item por iteração com UPDATE … RETURNING.
+// Termina com break quando a fila esvazia.
+extension data Db {
+    path: env("SONDA_BANCO")
+    read_only: false
+}
+
+tool Fila {
+    reservar(consumidor: string): array {
+        return Db.query("UPDATE item SET status = 'reservado', consumidor = ?1 WHERE id IN (SELECT id FROM item WHERE status = 'pendente' ORDER BY id LIMIT 1) RETURNING id", consumidor)
+    }
+
+    entregar(id: number, consumidor: string): number {
+        return Db.exec("INSERT INTO entrega (item_id, consumidor) VALUES (?1, ?2)", id, consumidor)
+    }
+}
+
+loop workflow Consumidor max 100000 {
+    step Reservar {
+        const nome = env("SONDA_CONSUMIDOR")
+        const itens = Fila.reservar(nome)
+        if (itens.is_empty()) {
+            break "fila vazia"
+        }
+        Fila.entregar(itens[0].id, nome)
+    }
+}

@@ -1,0 +1,74 @@
+// F00-T09: roda dois consumidores mhl e um .NET ao mesmo tempo e confere as entregas,
+// repetindo SONDA_RODADAS vezes (padrão 1).
+// Uso, a partir deste diretório:
+//   SONDA_BANCO=<arquivo> SONDA_ESTADO=<dir temporário> SONDA_DOTNET_DLL=<consumidor-dotnet.dll>
+//   SONDA_ITENS=100 SONDA_RODADAS=10 mhl run rodar.mh --env-file /dev/null --state-dir <dir temporário>
+extension data Db {
+    path: env("SONDA_BANCO")
+    read_only: false
+}
+
+tool Rodada {
+    preparar(): bool {
+        const r = cmd.exec(["mhl", "run", "preparar.mh", "--env-file", "/dev/null", "--state-dir", "${env("SONDA_ESTADO")}/preparar"], timeout: 60s)
+        if (r.exit_code != 0) {
+            fail("preparar: ${r.stderr}")
+        }
+        return true
+    }
+
+    consumir(): number {
+        const estado = env("SONDA_ESTADO")
+        const rs = cmd.exec_all([
+            ["env", "SONDA_CONSUMIDOR=mhl-a", "mhl", "run", "consumidor.mh", "--env-file", "/dev/null", "--state-dir", "${estado}/a"],
+            ["env", "SONDA_CONSUMIDOR=mhl-b", "mhl", "run", "consumidor.mh", "--env-file", "/dev/null", "--state-dir", "${estado}/b"],
+            ["dotnet", env("SONDA_DOTNET_DLL", "saida-dotnet/consumidor-dotnet.dll"), env("SONDA_BANCO"), "dotnet"]
+        ], timeout: 300s)
+        var busy = 0
+        for (var r in rs) {
+            log("exit=${r.exit_code} stderr_busy=${r.stderr.contains("BUSY")} stdout_fim=[${r.stdout.trim().split("\n")[^1..].join("")}]")
+            if (r.stderr.contains("BUSY")) {
+                busy = busy + 1
+            }
+            if (r.exit_code != 0) {
+                fail("consumidor saiu com ${r.exit_code}: ${r.stderr.trim()}")
+            }
+        }
+        return busy
+    }
+
+    conferir(): bool {
+        const itens = Db.queryValue("SELECT count(*) FROM item")
+        const entregas = Db.queryValue("SELECT count(*) FROM entrega")
+        const distintos = Db.queryValue("SELECT count(DISTINCT item_id) FROM entrega")
+        const pendentes = Db.queryValue("SELECT count(*) FROM item WHERE status = 'pendente'")
+        const divergentes = Db.queryValue("SELECT count(*) FROM entrega e JOIN item i ON i.id = e.item_id WHERE i.consumidor <> e.consumidor")
+        const por = Db.query("SELECT consumidor, count(*) AS n FROM entrega GROUP BY consumidor ORDER BY consumidor")
+        log("itens=${itens} entregas=${entregas} distintos=${distintos} pendentes=${pendentes} divergentes=${divergentes} por_consumidor=${json.stringify(por)}")
+        return entregas == itens && distintos == itens && pendentes == 0 && divergentes == 0
+    }
+}
+
+workflow Rodar {
+    step Rodadas {
+        const rodadas = json.parse(env("SONDA_RODADAS", "1"))
+        var ok = 0
+        var com_busy = 0
+        var i = 1
+        while (i <= rodadas) {
+            Rodada.preparar()
+            if (Rodada.consumir() > 0) {
+                com_busy = com_busy + 1
+            }
+            if (Rodada.conferir()) {
+                ok = ok + 1
+            }
+            i = i + 1
+        }
+        log("rodadas OK: ${ok}/${rodadas}; rodadas com SQLITE_BUSY: ${com_busy}")
+        if (ok != rodadas) {
+            fail("cada item deveria ser entregue exatamente uma vez em todas as rodadas")
+        }
+        log("OK: cada item entregue exatamente uma vez")
+    }
+}

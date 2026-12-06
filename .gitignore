@@ -1,0 +1,14 @@
+# Estado de execução do MHL (checkpoints); as extensões vendorizadas em .mhl/extensions são versionadas
+.mhl/state/
+# Saídas de build .NET
+bin/
+obj/
+TestResults/
+# Bancos SQLite locais
+*.db
+*.db-wal
+*.db-shm
+# Variáveis de ambiente locais
+.env
+# macOS
+.DS_Store

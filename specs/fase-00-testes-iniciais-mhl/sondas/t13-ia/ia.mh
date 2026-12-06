@@ -1,0 +1,27 @@
+// F00-T13: agent com command de env(), cwd vindo de input e timeout de env().
+agent Corretor {
+    input repo: string
+    engine: "cli/claude-code"
+    command: env("SONDA_IA_COMANDO", "claude")
+    args: ["-p", "${prompt}", "--permission-mode", "acceptEdits", "--output-format", "text"]
+    cwd: repo
+    timeout: env("SONDA_IA_TIMEOUT", "5s")
+    kill_grace: 1s
+    retry: {
+        max_attempts: 1
+    }
+}
+
+workflow Ia {
+    input repo: string
+
+    step Chamar {
+        try {
+            const resposta = Corretor.run(prompt: "corrija o arquivo", repo: repo)
+            log("resposta: ${resposta.trim()}")
+            log("arquivo: ${fs.read("${repo}/editado.txt").trim()}")
+        } catch (e) {
+            log("ERRO ${e}")
+        }
+    }
+}

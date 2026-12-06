@@ -1,0 +1,50 @@
+// F00-T05: cmd.exec com timeout vindo de env(), árvore de processos,
+// herança de ambiente, limite de stdout e cwd.
+tool Sonda {
+    tentar(rotulo: string, argv: array, cwd: string): bool {
+        try {
+            var r = null
+            if (cwd.is_empty()) {
+                r = cmd.exec(argv, timeout: env("SONDA_TIMEOUT", "2s"))
+            } else {
+                r = cmd.exec(argv, timeout: env("SONDA_TIMEOUT", "2s"), cwd: cwd)
+            }
+            log("${rotulo}: VALOR exit=${r.exit_code} stdout_bytes=${r.stdout.size()} stdout=[${self.curto(r.stdout)}] stderr=[${self.curto(r.stderr)}]")
+        } catch (e) {
+            log("${rotulo}: ERRO ${e}")
+        }
+        return true
+    }
+
+    curto(texto: string): string {
+        const t = texto.trim()
+        if (t.size() > 60) {
+            return "${t.substring(0, 60)}…"
+        }
+        return t
+    }
+}
+
+workflow Cmd {
+    step Timeout {
+        Sonda.tentar("timeout", ["sh", "-c", "sleep 31 & sleep 32"], "")
+    }
+
+    step Heranca {
+        Sonda.tentar("heranca", ["sh", "-c", "echo [$SONDA_HERDADA]"], "")
+    }
+
+    step Saida {
+        Sonda.tentar("saida", ["sh", "-c", "head -c ${env("SONDA_BYTES", "20000000")} /dev/zero | tr '\\0' a"], "")
+    }
+
+    step Diretorio {
+        Sonda.tentar("cwd", ["pwd"], "/usr")
+        Sonda.tentar("cwd_inexistente", ["pwd"], "/nao/existe")
+    }
+
+    step Outros {
+        Sonda.tentar("saida_nao_zero", ["sh", "-c", "echo falhou >&2; exit 3"], "")
+        Sonda.tentar("binario_inexistente", ["nao-existe-binario"], "")
+    }
+}

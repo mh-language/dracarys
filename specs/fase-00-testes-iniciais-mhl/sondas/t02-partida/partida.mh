@@ -1,0 +1,24 @@
+// F00-T02: validação no on session_start de um loop workflow.
+tool Config {
+    exigir(): bool {
+        if (env("SONDA_OBRIGATORIA").is_empty()) {
+            fail("configuração inválida na partida: SONDA_OBRIGATORIA: ausente")
+        }
+
+        return true
+    }
+}
+
+loop workflow Partida max 3 {
+    mem ciclos = 0
+
+    on session_start(session) {
+        log("HOOK session_start")
+        Config.exigir()
+    }
+
+    step Ciclo {
+        ciclos = ciclos + 1
+        log("CICLO ${ciclos}")
+    }
+}

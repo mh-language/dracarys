@@ -1,0 +1,50 @@
+// F00-T06: cmd.exec_all — timeout por comando ou por lote, ordem dos resultados
+// e limite de paralelismo. SONDA_COMANDOS: tamanho do lote de comandos de 1s (padrão 40).
+tool Sonda {
+    lote(rotulo: string, comandos: array): bool {
+        const inicio = time.now()
+        try {
+            const rs = cmd.exec_all(comandos, timeout: env("SONDA_TIMEOUT", "2s"))
+            var i = 0
+            var resumo = ""
+            for (var r in rs) {
+                resumo = "${resumo} [${i}:exit=${r.exit_code} out=${r.stdout.trim()}]"
+                i = i + 1
+            }
+            log("${rotulo}: VALOR n=${rs.size()}${resumo}")
+        } catch (e) {
+            log("${rotulo}: ERRO ${e}")
+        }
+        log("${rotulo}: inicio=${inicio} fim=${time.now()}")
+        return true
+    }
+}
+
+workflow ExecAll {
+    step Ordem {
+        Sonda.lote("ordem", [
+            ["sh", "-c", "sleep 1.5; echo A"],
+            ["sh", "-c", "echo B"],
+            ["sh", "-c", "sleep 0.5; echo C"]
+        ])
+    }
+
+    step TimeoutParcial {
+        Sonda.lote("timeout_parcial", [
+            ["sh", "-c", "echo rapido"],
+            ["sh", "-c", "sleep 5; echo lento"],
+            ["sh", "-c", "exit 4"]
+        ])
+    }
+
+    step Paralelismo {
+        const n = json.parse(env("SONDA_COMANDOS", "40"))
+        var comandos = []
+        var i = 0
+        while (i < n) {
+            comandos = comandos.append(["sh", "-c", "sleep 1; echo ${i}"])
+            i = i + 1
+        }
+        Sonda.lote("paralelismo_${n}x1s", comandos)
+    }
+}

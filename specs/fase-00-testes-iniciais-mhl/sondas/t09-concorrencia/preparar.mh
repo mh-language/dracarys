@@ -1,0 +1,19 @@
+// F00-T09: prepara a fila com SONDA_ITENS itens pendentes, em WAL.
+extension data Db {
+    path: env("SONDA_BANCO")
+    read_only: false
+}
+
+workflow Preparar {
+    step Fila {
+        Db.query("PRAGMA journal_mode=WAL")
+        Db.execScript("
+            DROP TABLE IF EXISTS item;
+            DROP TABLE IF EXISTS entrega;
+            CREATE TABLE item (id INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pendente', consumidor TEXT);
+            CREATE TABLE entrega (item_id INTEGER NOT NULL, consumidor TEXT NOT NULL);
+        ")
+        Db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) INSERT INTO item (id) SELECT i FROM n", json.parse(env("SONDA_ITENS", "100")))
+        log("itens: ${Db.queryValue("SELECT count(*) FROM item")}")
+    }
+}

@@ -1,0 +1,25 @@
+// F00-T02: o hook roda de novo em --resume?
+tool Config {
+    exigir(): bool {
+        log("HOOK validou")
+        return true
+    }
+}
+
+workflow Retomada {
+    on session_start(session) {
+        Config.exigir()
+    }
+
+    step Primeiro {
+        log("PRIMEIRO")
+    }
+
+    step Segundo {
+        if (env("SONDA_FALHAR") == "1") {
+            fail("falha proposital")
+        }
+
+        log("SEGUNDO")
+    }
+}

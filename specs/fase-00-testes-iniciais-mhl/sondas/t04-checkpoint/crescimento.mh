@@ -1,0 +1,13 @@
+// F00-T04: tamanho do estado depois de N iterações de um loop workflow.
+// Falha na iteração SONDA_PARAR_EM para que o checkpoint fique no disco.
+loop workflow Crescimento max 1000 {
+    mem contador = 0
+
+    step Ciclo {
+        contador = contador + 1
+        var item = "item-${contador}"
+        if ("${contador}" == env("SONDA_PARAR_EM")) {
+            fail("parada na iteração ${contador}")
+        }
+    }
+}
