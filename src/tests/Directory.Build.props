@@ -1,0 +1,16 @@
+<Project>
+  <!-- Shared settings of the C# test doubles and of their tests (F03-E01 to F03-E03, F03-E07).
+       Warnings fail the build, NuGet audit warnings (NU190x) included, as in src/api.
+       net10.0 (LTS): the Dockerfiles build on the mcr.microsoft.com/dotnet 10.0 images (F03-E08).
+       The automations of test-monorepo/ import nothing from here (AUTOMATION-CONTRACT.md). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <NuGetAudit>true</NuGetAudit>
+    <NuGetAuditMode>all</NuGetAuditMode>
+    <NuGetAuditLevel>low</NuGetAuditLevel>
+  </PropertyGroup>
+</Project>

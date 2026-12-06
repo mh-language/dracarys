@@ -90,7 +90,7 @@ The section "Outside the `validate.mh` declarations" stays **out of the comparis
 | `DROGON_RAVEN_URL` | yes | `https://` or `http://` URL of the Raven's A2A server for Drogon. | — | — | `http://raven-a2a-drogon:8710` | no |
 | `DROGON_RAVEN_TOKEN` | yes | Drogon's credential on the `raven-a2a-drogon` server: the same value as the `MHL_SERVE_TOKEN` of that service. | — | — | `…` | yes |
 
-Scheduling belongs to the operating system: the `supercronic` crontab or the Task Scheduler wake the cycle up. That is why there is no `DROGON_SCHEDULE` or `DROGON_INTERVAL`.
+Scheduling belongs to the operating system: the `supercronic` crontab of the `drogon-scheduler` service, or the Task Scheduler, runs `drogon/enqueue.mh`, which only writes the scheduled command, and the continuous Drogon runs it. That is why there is no `DROGON_SCHEDULE`. The Drogon loop waits a fixed 2 s when it has nothing to do, so there is no `DROGON_INTERVAL` either.
 
 ## Three-Eyed Raven
 

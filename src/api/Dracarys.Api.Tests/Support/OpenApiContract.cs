@@ -17,7 +17,10 @@ namespace Dracarys.Api.Tests.Support;
 public static partial class OpenApiContract
 {
     static readonly Lazy<JsonObject> Document = new(Load);
-    static readonly ConcurrentDictionary<string, JsonSchema> Schemas = new();
+    // Lazy: JsonSchema.FromText registers the schema globally by its base URI, and a second
+    // build of the same name throws "Overwriting registered schemas is not permitted".
+    // GetOrAdd may run its factory twice under contention; only the stored Lazy is built.
+    static readonly ConcurrentDictionary<string, Lazy<JsonSchema>> Schemas = new();
     static readonly Lock Gate = new();
 
     static readonly EvaluationOptions Options = new()
@@ -45,7 +48,7 @@ public static partial class OpenApiContract
     /// <summary>The validation errors of the instance against <c>components/schemas/&lt;name&gt;</c>.</summary>
     public static IReadOnlyList<string> Errors(string schemaName, JsonElement instance)
     {
-        var schema = Schemas.GetOrAdd(schemaName, Build);
+        var schema = Schemas.GetOrAdd(schemaName, name => new Lazy<JsonSchema>(() => Build(name))).Value;
 
         EvaluationResults results;
 

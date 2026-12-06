@@ -43,10 +43,11 @@ IN-07, IN-08 e IN-03 na variante Linux on-premises, simulada localmente. EC2 Lin
   - `/opt/dracarys/image-manifest.json`, gerado no build com as versões **efetivamente instaladas** (SDK, runtimes, mhl, extensões, CLIs, git).
   - O NGINX fica fora da imagem. (F10-E01)
 - [ ] **F10-T02** Escrever o compose de produção:
-  - serviços `api`, `drogon`, `raven-sync`, `raven-a2a-drogon`, `raven-a2a-gendry`, `raven-a2a-samwell`, `gendry` e `samwell`, mais os `validate-*` com `service_completed_successfully`;
+  - serviços `api`, `drogon`, `drogon-scheduler`, `raven-sync`, `raven-a2a-drogon`, `raven-a2a-gendry`, `raven-a2a-samwell`, `gendry` e `samwell`, mais os `validate-*` com `service_completed_successfully`;
   - tudo da mesma imagem versionada, com o volume persistente para os bancos, o monorepo, o trabalho, as candidatas e os registros;
-  - `env_file` por agente e `restart: unless-stopped` nos daemons e no `supercronic` do Drogon;
-  - o serviço `drogon` roda `supercronic` (com as opções da F06-T01) sobre o crontab montado por configuração, a partir de `templates/drogon.crontab.template`, e o `validate-drogon` também roda `supercronic -test` nesse crontab;
+  - `env_file` por agente e `restart: unless-stopped` nos daemons, inclusive o `drogon`, e no `drogon-scheduler`;
+  - o serviço `drogon` roda o loop contínuo com `init: true`, para o init do contêiner recolher os processos de execução;
+  - o serviço `drogon-scheduler` roda `supercronic` (com as opções da F06-T01) sobre o crontab montado por configuração, a partir de `templates/drogon.crontab.template`, sem as credenciais do Drogon, e o `validate-drogon` também roda `supercronic -test` nesse crontab;
   - healthcheck da API;
   - cada agente recebe só as próprias credenciais;
   - os servidores `raven-a2a-*` recebem o token em `MHL_SERVE_TOKEN`, nunca em `--token`;

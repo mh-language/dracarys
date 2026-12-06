@@ -40,6 +40,7 @@ Fontes: skills em `~/dev/mhl-lang/skills/` e `CHANGELOG.md`, conferidas na Fase 
 - **Durações e timeouts.** Durações não são valores. Desde a 2.3.0, o `timeout:` de `cmd.*`, `http.*` e `time.sleep` aceita uma string vinda de `env()`. `loop … max N` e `spawn concurrency N` exigem literais.
 - **`cmd.exec`.** Não aceita stdin. Desde a 3.1.0, aceita `env:`, `env_remove:` e `env_clear:`, também como propriedades de agentes `cli/*`; sem eles, o filho herda **todo** o ambiente do `mhl`, inclusive o do `--env-file` (F00-T05). O estouro do timeout lança e mata o grupo de processos com SIGKILL, sem carência; com `on_timeout: "result"` (3.1.0), devolve `{exit_code: -1, timed_out: true}` em vez de lançar. O stdout capturado não tem limite.
 - **`cmd.exec_all`.** Roda o lote inteiro em paralelo, devolve na ordem de entrada e só retorna quando todos terminam. Um único item que estoura o `timeout:` faz o lote inteiro lançar e perder os demais resultados (F00-T06). Com `on_timeout: "result"` (3.1.0), cada item volta com o próprio resultado, e o que estourou vem com `timed_out: true`.
+- **Processo em segundo plano.** O MHL não tem um `cmd` que volte antes de o processo terminar. `cmd.exec(["sh", "-c", "nohup … </dev/null >arquivo 2>&1 &"])` volta na hora, o processo segue depois do fim do `mhl run` que o lançou e o `env_remove:` vale para ele. Como PID 1 de um contêiner, o `mhl` não recolhe os processos que ficam órfãos: sem um init (`init: true` no Compose), eles viram zumbis (sonda `mhl-3.1.0/detach/`, macOS e Linux).
 - **Sinais.** SIGTERM e SIGINT cancelam o step em curso, saem com 1 e não rodam `on session_end` (F00-T04).
 - **`http.*`.** Os nomes de cabeçalho vêm na forma canônica do Go (`X-Github-Request-Id`), e `headers.get` diferencia maiúsculas (F00-T12).
 - **Controle de fluxo.** `break` encerra a execução inteira. Em um loop, `complete()` só encerra a iteração. As `var` são reiniciadas a cada iteração. `while` para em 10000 iterações.
@@ -53,16 +54,26 @@ Fontes: skills em `~/dev/mhl-lang/skills/` e `CHANGELOG.md`, conferidas na Fase 
 ## Desenho
 
 ### Princípios
-- **Daemons sem `--resume`.** Todo agente de longa duração (Raven, Gendry e Samwell) é um `loop workflow … max <literal grande>`. Cada iteração envolve as chamadas em `try`, registra o erro e chama `complete()`. Um `fail` não capturado derruba o processo, e o supervisor reinicia. `DRACARYS_MAX_CYCLES` encerra com `break` nos testes.
+- **Daemons sem `--resume`.** Todo agente de longa duração (Drogon, Raven, Gendry e Samwell) é um `loop workflow … max <literal grande>`. Cada iteração envolve as chamadas em `try`, registra o erro e chama `complete()`. Um `fail` não capturado derruba o processo, e o supervisor reinicia. `DRACARYS_MAX_CYCLES` encerra com `break` nos testes.
   - O estado durável vive em máquinas de estado por item no SQLite de cada agente: comando, tentativa, issue, entrega e ciclo.
   - Na partida, o agente recupera os itens presos em estados intermediários.
   - Cada agente usa um `--state-dir` próprio e parte com `--env-file` vazio.
-- **Drogon por ciclos.** O Drogon não é daemon (decisão do usuário). O agendador do sistema operacional o acorda: no Linux, o `supercronic` dentro do contêiner do Drogon, com o crontab montado por configuração; no Windows, o Agendador de Tarefas.
-  - Cada disparo roda um ciclo, `drogon/drogon.mh`, um `workflow` comum, sem `--resume`. O ciclo valida a configuração, aplica o esquema, atualiza o catálogo, recupera os órfãos, reserva e executa os pendentes até o limite, faz a triagem, processa as entregas e encerra.
-  - Uma linha `* * * * *` do crontab atende os comandos da API, com latência de até um minuto. As linhas agendadas passam `--input automation=<id>` e, opcionalmente, `parameters`.
-  - Os ciclos podem se sobrepor. O limite de simultaneidade é global, contado no banco pelo mesmo `UPDATE … RETURNING` da reserva, e cada reserva tem prazo (`reserved_until`): só um `running` com prazo vencido é órfão.
+- **Drogon contínuo, com uma vaga por comando.** O Drogon é um `loop workflow` de longa duração, como os demais agentes (decisão do usuário de 2026-12-06, que substitui o Drogon por ciclos de 2026-12-05). Cada iteração do loop principal, `drogon/drogon.mh`:
+  - recupera os órfãos;
+  - recarrega o catálogo quando `refs/dracarys/available` muda;
+  - reserva até o número de vagas livres;
+  - dispara um processo de execução para cada comando reservado, sem esperar por ele;
+  - faz a triagem dos comandos terminados e processa as entregas;
+  - espera 2 s quando não houve trabalho.
+
+  Os comandos da API são atendidos em segundos.
+  - **Processo de execução.** `drogon/worker.mh --input command=<id>` cuida de um único comando: materializa a versão, confere o perfil, compila, roda as tentativas com timeout e grava o resultado. A vaga se libera quando ele grava o status terminal, sem esperar os demais comandos.
+  - **Disparo.** Usa `sh -c 'nohup … &'` pelo `Shell`, com a saída em `logs/worker/<command>.log`, e volta na hora (sonda `detach/`). No Windows, usa `Start-Process`, homologado na Fase 11.
+  - **Sem credenciais.** O processo de execução não recebe credenciais (`env_remove:`). Por isso não roda `require_valid`, que exige os tokens; a triagem, a issue e as entregas ficam no loop principal.
+  - **Limite e prazo.** O limite de simultaneidade é global, contado no banco pelo mesmo `UPDATE … RETURNING` da reserva. Cada reserva tem prazo (`reserved_until`), e só um `running` com prazo vencido é órfão.
+  - **Gravação condicionada.** O processo de execução grava o resultado só se a reserva ainda for dele: `status='running' AND reserved_until=<o prazo que recebeu>`. Se ele morrer, o comando fica órfão até o prazo vencer, e a recuperação o devolve à fila.
 - **Lógica em tools.** Os steps ficam com uma ou duas chamadas. A lógica fica em `tool` testada com `mhl test`. Uma tool com mais de três parâmetros recebe um objeto tipado.
-- **Validação da configuração.** Cada agente tem um `validate.mh`, executado antes do serviço. No compose, isso é `service_completed_successfully`. Ele também roda no hook `on session_start` do loop e no primeiro step de cada ciclo do Drogon.
+- **Validação da configuração.** Cada agente tem um `validate.mh`, executado antes do serviço. No compose, isso é `service_completed_successfully`. Ele também roda no hook `on session_start` do loop.
   - A regra é uma função pura (`problems(raw)`) coberta por `mhl test`.
   - `fail` sai uma vez, com o nome e o problema de cada variável e nunca o valor.
   - Vazio conta como ausente. Números passam por regex e `json.parse`.
@@ -87,7 +98,7 @@ src/
     common/   config.mh variables.mh db.mh shell.mh git.mh github.mh reservations.mh clock.mh
               a2a.mh deliveries.mh ai.mh automations.mh
     tests/    support.mh, configs.mh, testes de processo (startup, schemas, variables) e fixtures/
-    drogon/   schema.sql validate.mh drogon.mh execution.mh triage.mh scheduler.mh versions.mh
+    drogon/   schema.sql validate.mh drogon.mh worker.mh enqueue.mh execution.mh triage.mh scheduler.mh versions.mh
     raven/    schema.sql validate.mh sync.mh
               a2a-drogon/RegisterIssue.mh  a2a-gendry/OpenPullRequest.mh  a2a-samwell/RegisterRelease.mh
     gendry/   schema.sql validate.mh gendry.mh issue.mh fix.mh
@@ -122,12 +133,20 @@ A preparação do repositório já criou na raiz: `.claude/skills/` com as skill
   - As candidatas do Gendry chegam como `candidates/<id>.tar`, em volume compartilhado e imutável, pelo mesmo caminho.
 - **Drogon.**
   - Reserva os comandos de forma atômica: `UPDATE … SET status='running', reserved_until=? WHERE id IN (SELECT … pending AND automation_id IN json_each(?) … LIMIT max(0, ? - <running com prazo válido>)) RETURNING *`.
-  - O limite de simultaneidade é global entre ciclos. Dentro de um ciclo, o lote roda com `cmd.exec_all`, e um item lento retém o ciclo, não os demais ciclos.
-  - O timeout da tentativa é aplicado por item. No Linux, com `timeout -k <grace> <limit>` do GNU coreutils, que dá à automação uma carência entre o SIGTERM e o SIGKILL: o estouro vira saída 124 (ou 137) e `TIMEOUT`. O `timeout:` do `exec_all` é só rede de segurança, com `on_timeout: "result"`: se disparar, só o item que estourou fica `TIMEOUT` (F00-T06, revisto com o 3.1.0). No Windows não há SIGTERM para processo sem console, e o `timeout:` do `exec_all` com `on_timeout: "result"` é o próprio timeout da tentativa (Fase 11).
+  - O limite de simultaneidade é global e contado no banco. Cada comando reservado roda no próprio processo de execução, e a vaga se libera quando ele grava o resultado: um comando lento não retém os demais.
+  - O timeout da tentativa é aplicado no processo de execução. No Linux, com `timeout -k <grace> <limit>` do GNU coreutils, que dá à automação uma carência entre o SIGTERM e o SIGKILL: o estouro vira saída 124 (ou 137) e `TIMEOUT`. O `timeout:` do `cmd.exec` é só rede de segurança, com `on_timeout: "result"`. No Windows não há SIGTERM para processo sem console, e o `timeout:` do `cmd.exec` com `on_timeout: "result"` é o próprio timeout da tentativa (Fase 11).
   - Cada tentativa tem sua linha e respeita o máximo de tentativas.
   - As listas `retry` e `open_issue` por código de falha vêm da configuração.
   - Sem versão disponível (MO-05), o comando continua `pending`.
-- **Agendamento.** É do sistema operacional (decisão do usuário): o crontab do contêiner do Drogon (`CRON_TZ=<time_zone>`) ou as tarefas do Agendador de Tarefas no Windows. Um disparo agendado grava um comando `scheduled` com `schedule_key = <automation>@<YYYY-MM-DDTHH:MM local>`, por `INSERT … ON CONFLICT DO NOTHING`, só com `DROGON_SCHEDULER_ENABLED=true`. O marcador `{local_date}` dos parâmetros usa `DROGON_TIME_ZONE`. Um disparo perdido com o contêiner parado não é recuperado.
+- **Agendamento.** É do sistema operacional (decisão do usuário de 2026-12-05), mas o disparo só enfileira (decisão de 2026-12-06):
+  - no Linux, o `supercronic` roda no serviço `drogon-scheduler`, com o crontab montado por configuração (`CRON_TZ=<time_zone>`);
+  - no Windows, as tarefas do Agendador de Tarefas cumprem o mesmo papel.
+
+  Cada linha agendada roda `drogon/enqueue.mh --input automation=<id>`. O script grava um comando `scheduled` e sai, e o Drogon contínuo o executa. A gravação:
+  - usa `schedule_key = <automation>@<YYYY-MM-DDTHH:MM local>`, por `INSERT … ON CONFLICT DO NOTHING`;
+  - só acontece com `DROGON_SCHEDULER_ENABLED=true`.
+
+  O marcador `{local_date}` dos parâmetros usa `DROGON_TIME_ZONE`. Um disparo perdido com o serviço parado não é recuperado.
   - `clock.mh` converte para o fuso com `time.format(…, zone:)` e valida o fuso pela própria conversão, igual no Linux, no macOS e no Windows. Antes do 3.1.0, usava `date` com `TZ` e `pwsh` 7 (F00-T14; [solicitação](../doc/solicitacoes-mhl/resolvidas/fuso-horario.md), atendida).
   - `DRACARYS_CLOCK_OFFSET` desloca o relógio, só para testes.
 - **GitHub.** `github.mh` cobre cerca de dez endpoints REST com `GITHUB_API_URL` configurável: issues, labels, PRs, refs de branch e releases.
@@ -164,8 +183,8 @@ A preparação do repositório já criou na raiz: `.claude/skills/` com as skill
   - O argumento `DRACARYS_DOTNET_RUNTIMES` lista os runtimes dos perfis.
   - A imagem leva o runtime ASP.NET Core 11, o `mhl` 3.1.0 conferido, as extensões em bundle, git, `coreutils`, `tzdata` (para o `CRON_TZ` do `supercronic`; o `mhl` tem a própria base de fusos), o `supercronic` conferido por sha256 e os CLIs de IA. O `.dockerignore` exclui `.mhl/`.
   - O manifesto registra as versões instaladas.
-  - O compose tem um serviço por processo, todos da mesma imagem e com o mesmo volume: api, drogon, raven-sync, os três raven-a2a, gendry e samwell, além dos serviços `validate-*`. O serviço drogon roda o `supercronic` com o crontab montado por configuração.
-- **Implantação Windows.** `install-windows.mh` usa `schtasks`: na inicialização para os agentes em segundo plano e, para o Drogon, tarefas na sessão dedicada (uma a cada minuto e uma por linha agendada), com instâncias em paralelo. A API sobe com `UseWindowsService()`. Os perfis e os runtimes também ficam configurados.
+  - O compose tem um serviço por processo, todos da mesma imagem e com o mesmo volume: api, drogon, drogon-scheduler, raven-sync, os três raven-a2a, gendry e samwell, além dos serviços `validate-*`. O serviço `drogon` roda o loop contínuo, com `init: true` para recolher os processos de execução. O `drogon-scheduler` roda o `supercronic` com o crontab montado por configuração.
+- **Implantação Windows.** `install-windows.mh` usa `schtasks`: na inicialização para os agentes em segundo plano e, para o Drogon, uma tarefa no logon da sessão dedicada, que roda o loop contínuo, e uma tarefa por linha agendada, que roda `drogon/enqueue.mh`. A API sobe com `UseWindowsService()`. Os perfis e os runtimes também ficam configurados.
 - **Pacote.** `package.mh` gera `dracarys-<version>.zip` com a imagem (`docker save`), o compose, o instalador Windows, os modelos de variáveis, o manifesto e as instruções.
 
 ## Fases
@@ -180,7 +199,7 @@ Cada fase termina com `mhl lint src/agents` limpo, `mhl test` passando, a verifi
 | 3. Dublês de teste | FakeGitHub, FakeTargetApp, automações A, B e auditoria em .NET 8 e o construtor do monorepo de teste | — | `dotnet test src/tests` |
 | 4. Sincronização no Raven | Clone, fetch, pull, refs de disponibilidade, retentativa e registro das falhas | MO-01, MO-02, MO-04, MO-05, MO-06 | `mhl test src/agents/raven` e E2E com git over HTTP e falhas injetadas |
 | 5. Execução no Drogon | Catálogo, reserva atômica, materialização, compilação, execução, tentativas, timeout, simultaneidade e classificação | EX-01, EX-05, EX-06, EX-07, EX-08, EX-10, MO-03, IN-02 | `docker compose -f src/tests/e2e/compose.test.yml up -d --build && mhl test src/tests/e2e` |
-| 6. Agendamento pelo SO | Sonda do `supercronic`, disparo agendado idempotente por chave, modelo de crontab | EX-03, EX-04 | `mhl test` da regra pura, `supercronic -test` e E2E com o ciclo disparado como o crontab faria |
+| 6. Agendamento pelo SO | Sonda do `supercronic`, disparo agendado idempotente por chave, modelo de crontab | EX-03, EX-04 | `mhl test` da regra pura, `supercronic -test` e E2E com `enqueue.mh` rodado como o crontab faria |
 | 7. Issues e A2A | Abertura de issue sem duplicidade, entregas pendentes e `RegisterIssue` | EX-09 | E2E |
 | 8. Gendry | Parser da issue, reserva por ref, branch, IA CLI e API, validação pela API interna, push, `OpenPullRequest`, labels e recuperação | CO-01 a CO-10, MO-07, MO-08, IN-01 | E2E com o CLI simulado e a API simulada. Uma corrida de duas instâncias para CO-02. |
 | 9. Samwell e consumo de releases | Reserva do dia, seleção, avaliação, migração por IA, validação, tag e release idempotentes, histórico e `RegisterRelease` com catálogo | MI-01, MI-04, MI-05, MI-07 | E2E com relógio, duas instâncias e reinício |
@@ -232,7 +251,7 @@ As decisões entram na `solucao.md`, com mudanças mínimas, em uma seção "Dec
 - Raven com A2A por remetente;
 - credencial de IA do Samwell nas credenciais mínimas;
 - IA padrão Claude Code;
-- agendamento pelo sistema operacional, que acorda ciclos do Drogon;
+- agendamento pelo sistema operacional, que só enfileira, com o Drogon contínuo e um processo de execução por comando;
 - contrato da automação por arquivos;
 - dublês de teste em C# como ferramental;
 - compose com um serviço por processo a partir de uma única imagem.

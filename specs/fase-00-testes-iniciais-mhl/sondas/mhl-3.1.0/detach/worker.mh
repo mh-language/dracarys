@@ -1,0 +1,13 @@
+// Worker launched by launch.mh: waits, then records its environment and its
+// process group, as a Drogon worker would record a result.
+pipeline Worker {
+    input out: string
+    input wait: string = "3"
+
+    step Work {
+        cmd.exec(["sleep", wait])
+        fs.write("${out}/worker-env.txt", cmd.exec(["env"]).stdout)
+        fs.write("${out}/worker-ps.txt", cmd.exec(["sh", "-c", "ps -o pid=,pgid=,sess=,ppid= -p $PPID 2>/dev/null || cat /proc/$PPID/stat"]).stdout)
+        fs.write("${out}/worker-done.txt", time.now())
+    }
+}

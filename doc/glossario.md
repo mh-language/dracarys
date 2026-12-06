@@ -295,7 +295,7 @@ Os specs das fases ainda não implementadas citam estes nomes de contrato. Quem 
 | Raven: `Sinc.sincronizar(cfg)`; Drogon: `trabalho/<comando>/fonte`; A2A: `interpretar(resposta)`, `processar` | `Sync.run(cfg)`; `work/<command>/source`; `interpret(response)`, `process` |
 | testes E2E: `execucao.test.mh`, `sincronizacao.test.mh`, `correcao.test.mh`, `migracao.test.mh`, `implantacao.test.mh`, `agendamento.test.mh` | `execution.test.mh`, `sync.test.mh`, `fix.test.mh`, `migration.test.mh`, `deployment.test.mh`, `scheduling.test.mh` |
 | Raven: `Sinc.estado_copia(dir)` → `ausente`, `valida`, `corrompida`; `Sinc.versao_disponivel(dir)` | `Sync.copy_state(dir)` → `missing`, `valid`, `corrupt`; `Sync.available_version(dir)` |
-| entrada do ciclo do Drogon `automacao` (`--input automacao=<id>`) | `automation` (`--input automation=<id>`) |
+| entrada do ciclo do Drogon `automacao` (`--input automacao=<id>`) | `automation` (`--input automation=<id>`), hoje entrada de `drogon/enqueue.mh` |
 | `agenda_chave = <automacao>@<AAAA-MM-DDTHH:MM local>` | `schedule_key = <automation>@<YYYY-MM-DDTHH:MM local>` |
 | `Agendador.disparo(pedido)` → `registrar`, `ignorar_desabilitado`, `ignorar_automacao` | `Scheduler.trigger(request)` → `record`, `skip_disabled`, `skip_automation` |
 | `common/a2a.mh`: `enviar(destino, skill, entrada, id_notificacao)`, `consultar(destino, tarefa)` | `send(target, skill, input, notification_id)`, `get_task(target, task)` |
@@ -411,3 +411,70 @@ Nomes criados em 2026-12-06, quando o código passou ao MHL 3.1.0 e ao `mhl.data
 | chaves `variable` e `test` da memória `ChosenDb` | `common/db.mh` | Substituem a chave `choice`. |
 | `env_keep: not a credential of CommonVariables.credential_names: <names>`, `not a database variable: <name>` | `common/shell.mh`, `common/db.mh` | Mensagens de erro. |
 | `TestSupport.run_mhl_with_env`; fixtures `tests/fixtures/shell-env.mh`, `git-credential.mh`, `config-read.mh`; `DbTestWorkflow` | `src/agents/tests/`, `common/db.test.mh` | Apoio aos testes de processo com ambiente controlado. |
+
+## Nomes acrescentados com o Drogon contínuo
+
+Nomes criados em 2026-12-06, quando o Drogon passou a rodar de forma contínua, com um processo de execução por comando, e o disparo agendado passou a só enfileirar (decisão do usuário). Não têm forma em português.
+
+| Nome | Onde | O que é |
+|---|---|---|
+| `drogon/worker.mh`, entrada `command` | `src/agents/drogon/` | Processo de execução de um comando: materializa, confere o perfil, compila, roda as tentativas e grava o resultado. Não recebe credenciais. |
+| `drogon/enqueue.mh`, entradas `automation` e `parameters` | `src/agents/drogon/` | Disparo agendado: grava o comando `scheduled` com a `schedule_key` e termina. |
+| `drogon-scheduler` | serviço do Compose | Roda o `supercronic` com o crontab do Drogon, sem as credenciais do Drogon. |
+| `logs/worker/<command>.log` | `DRACARYS_DATA_DIR` | Saída de cada processo de execução. |
+
+## Nomes acrescentados na Fase 03
+
+Nomes criados em 2026-12-06 pelos dublês de teste, pelo monorepo de teste e pelo contrato da automação. Não têm forma em português.
+
+### Contrato da automação e monorepo de teste
+
+| Nome | Onde | O que é |
+|---|---|---|
+| marcadores `{parameters}` e `{result}` em `arguments`; `result: "file"` | `dracarys.json` | Lugar dos caminhos dos arquivos de parâmetros e de resultado na linha de comando; `file` é o único modo de resultado. |
+| `os_version: "any"` | `profiles/<id>.json` | Perfil sem restrição de versão do SO. `sdk` é a versão mínima. |
+| `runtime`: `Microsoft.NETCore.App 8.0`, `.NETFramework 4.8`; `build_tool`: `dotnet`, `msbuild` | `profiles/<id>.json` | Formato do runtime e ferramentas de build aceitas. |
+| `linux-dotnet8-x64`, `linux-dotnet8-arm64`, `windows-dotnet8-x64`, `windows-dotnet-framework-48-x86`, `linux-dotnet10-x64` | `profiles/` | Perfis de teste. |
+| `INVALID_PARAMETERS`, `INVALID_CONFIGURATION`, `UNEXPECTED_ERROR` (saída 1); `TARGET_TIMEOUT` (saída 4) | automações de referência | Códigos de falha das automações, além de `ELEMENT_NOT_FOUND` (saída 2) e `APPLICATION_UNAVAILABLE`. |
+| `DRACARYS_TARGET_TIMEOUT_SECONDS` (padrão `100`) | automações de referência | Timeout da chamada HTTP à aplicação-alvo. `DRACARYS_TARGET_URL` já estava no glossário. |
+| janela `Orders` | `extract-orders-winforms` | Título da janela lida por UI Automation (Fase 11). |
+| `fixture.json` (`a` e `b` com `ref` e `sha`, `variant`); ref `refs/heads/fixture-b` | repositório bare do construtor | SHAs de A e B gravados pelo `build.mh`; B fica na branch `fixture-b`. |
+| entradas `target`, `variant` (`standard`, `two-eligible`, `incompatible-dependency`) e `source` | `test-monorepo/build.mh` | Construtor do monorepo de teste. |
+| `pipeline BuildTestMonorepo` (steps `Prepare`, `CommitA`, `CommitB`, `Record`), `tool MonorepoBuilder`; tipos `BuildPlan`, `FixtureCommit`, `MonorepoFixture`, `VariantFile` | `test-monorepo/build.mh` | Estrutura do construtor. |
+| chave de config `dracarys.builder = test-monorepo`; diretório `build-work/` | repositório bare | Marca de um alvo criado pelo construtor; área temporária. |
+| automações `legacy-invoices` e `legacy-shipments`; projeto `legacy-remoting`, classe `RemotingChannel` | variantes do construtor | Automações .NET Framework das variantes da Fase 09. |
+
+### CLI de IA simulado
+
+| Nome | Onde | O que é |
+|---|---|---|
+| entradas `dir` e `mode` (`cli-success`, `cli-failure`); saída `outcome` (`applied`, `already-applied`) | `fake-ai/fake-cli.mh` | CLI de IA simulado. `cli-failure` é a variante de falha. |
+| `pipeline FakeCli` (step `Apply`), `tool FakeAiCli`, `tool FixturePatch`, `tool FixtureDocument`; prefixo `dracarys-fake-cli-` | `src/tests/fake-ai/` | Estrutura do CLI simulado e cópia MHL do diff da fixture. |
+
+### FakeTargetApp
+
+| Nome | Onde | O que é |
+|---|---|---|
+| `FAKE_TARGET_APP_HOLD_MS` | variável | Tempo de espera do modo `persistent-timeout`. |
+| `normal` em `POST /_control/mode` | controle | Modo sem falha, ao lado de `unavailable`, `controlled-slow` e `persistent-timeout` da fixture. |
+| `hold_ms` em `POST /_control/mode`; `waiting` em `GET /_control/barrier` | controle | Espera configurável; solicitações presas na barreira. |
+| `GET /_control/state`: `layout`, `mode`, `hold_ms`, `received_first`, `waiting`, `requests` | controle | Inspeção do estado. |
+
+### FakeGitHub
+
+| Nome | Onde | O que é |
+|---|---|---|
+| `FAKE_GITHUB_REPOS_DIR`, `FAKE_GITHUB_HTML_URL` (padrão `https://github.example.test`), `FAKE_GITHUB_FIRST_PULL_NUMBER`, `FAKE_GITHUB_NEXT_ISSUE_NUMBER`, `FAKE_GITHUB_GIT` | variáveis | Repositórios bare servidos, URL das páginas, numeração e caminho do `git`. |
+| `/_control/faults`: `target` (`git-upload-pack`, `git-receive-pack` ou `"METHOD path"`), `count`, `status`, `delay_ms`, `remaining` | controle | Injeção de falhas. |
+| `/_control/tokens`: `token`, `login`, `scopes`; escopos `issues`, `pulls`, `contents:read`, `contents:write`, `releases` | controle | Tokens com escopo. |
+| tokens `token-drogon`, `token-raven`, `token-gendry`, `token-samwell`; logins `drogon`, `raven`, `gendry`, `samwell` | padrão do dublê | Um token por agente. |
+| `/_control/reset`: `first_pull_number`, `next_issue_number`; `/_control/state`: `repositories`, `full_name`, `comment_bodies`, `refs`, `tokens`, `faults` | controle | Reinício e inspeção. |
+| usuário git `x-access-token` | git por HTTP | Usuário do Basic auth; a senha é o token. |
+| `FAKES_TEST_GIT_TOKEN` | só nos testes | Token passado ao credential helper dos testes de git. |
+
+### FakeAiProvider
+
+| Nome | Onde | O que é |
+|---|---|---|
+| texto do modelo `{summary, patch}` | `/v1/messages`, `/v1/responses` | JSON devolvido como texto da resposta. |
+| `GET /_control/mode`; `calls` (`messages`, `responses`, `total`) | controle | Modo atual e contagem de chamadas. |

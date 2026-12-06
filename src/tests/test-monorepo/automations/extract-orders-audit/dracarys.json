@@ -1,0 +1,8 @@
+{
+  "id": "extract-orders-audit",
+  "kind": "console",
+  "profile": "linux-dotnet8-x64",
+  "project": "extract-orders-audit.csproj",
+  "arguments": ["--dracarys-parameters", "{parameters}", "--dracarys-result", "{result}"],
+  "result": "file"
+}

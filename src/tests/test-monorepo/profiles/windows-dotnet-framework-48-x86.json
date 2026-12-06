@@ -1,0 +1,10 @@
+{
+  "os": "windows",
+  "os_version": "any",
+  "architecture": "x86",
+  "runtime": ".NETFramework 4.8",
+  "sdk": "8.0.100",
+  "build_tool": "dotnet",
+  "requires_desktop": true,
+  "dependencies": []
+}

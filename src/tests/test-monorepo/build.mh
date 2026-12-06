@@ -1,0 +1,507 @@
+// Builder of the test monorepo (F03-T04, F03-E05).
+//
+//     mhl run src/tests/test-monorepo/build.mh --input target=<dir> [--input variant=<variant>] [--input source=<dir>]
+//
+// Inputs:
+// - target: the directory of the bare repository to create. It must be absent,
+//   empty or an earlier output of this builder, which is replaced.
+// - variant: standard (the default), two-eligible or incompatible-dependency.
+// - source: the tree of commit A. Empty (the default): src/tests/test-monorepo
+//   of the repository above the working directory.
+//
+// Result, in target:
+// - a bare repository with HEAD on main and http.receivepack enabled, so that
+//   git http-backend in the FakeGitHub also accepts push (F03-T07). Its config
+//   carries dracarys.builder = test-monorepo, the mark that lets a later build
+//   replace it;
+// - commit A on refs/heads/main: the source tree without build.mh,
+//   build.test.mh and generated output (.mhl/, bin/, obj/, TestResults/, *.db*,
+//   .env, .DS_Store), plus the files of the variant;
+// - commit B on refs/heads/fixture-b, child of A: A with the fixture patch
+//   (../fake-ai/fixture-patch.mh, the one fake-cli.mh applies) applied to
+//   automations/extract-orders/Selectors.cs. The patch applies only to version A
+//   of doc/fixtures-de-teste.md, so the build also checks that file;
+// - fixture.json: {"a": {"ref", "sha"}, "b": {"ref", "sha"}, "variant"}, with
+//   the full SHAs.
+//
+// Variants, for the fixtures two-eligible and incompatible-dependency of Phase 09:
+// - two-eligible adds two .NET Framework 4.8 Console automations that follow
+//   AUTOMATION-CONTRACT.md, with the profile windows-dotnet-framework-48-x86:
+//   legacy-invoices (classic csproj, TargetFrameworkVersion v4.8) and
+//   legacy-shipments (SDK-style csproj, net48);
+// - incompatible-dependency is two-eligible with legacy-invoices, the first in
+//   the order of ids, referencing the project legacy-remoting (inside its own
+//   folder, which stays self-contained), which uses .NET Remoting
+//   (System.Runtime.Remoting): an API exclusive to .NET Framework, without an
+//   alternative. legacy-shipments stays eligible.
+//
+// Reproducible SHAs: git runs without the system and global configuration, with
+// core.autocrlf=false and its own exclude file, and the author, the committer,
+// the dates and the messages are fixed. The same source gives the same SHAs on
+// every run and machine. A checkout of this repository with other line endings
+// (core.autocrlf on Windows) changes the source, and so the SHAs.
+//
+// Local git only: no remote and no credential. The argv prefix env and
+// /dev/null make it Linux and macOS tooling.
+import {FixturePatch} from "../fake-ai/fixture-patch.mh"
+import {Git} from "../../agents/common/git.mh"
+import {Shell, ShellResult} from "../../agents/common/shell.mh"
+
+/// What a build works on: absolute paths and the variant. work is a scratch
+/// directory inside target, deleted at the end.
+export type BuildPlan = { target: string, source: string, variant: string, work: string }
+
+/// A commit of the fixture: its ref and its full SHA.
+export type FixtureCommit = { ref: string, sha: string }
+
+/// The content of fixture.json.
+export type MonorepoFixture = { variant: string, a: FixtureCommit, b: FixtureCommit }
+
+/// A file that a variant adds to commit A, relative to the monorepo root.
+export type VariantFile = { path: string, content: string }
+
+export tool MonorepoBuilder {
+    variants(): string[] -> ["standard", "two-eligible", "incompatible-dependency"]
+
+    ref_a(): string -> "refs/heads/main"
+
+    ref_b(): string -> "refs/heads/fixture-b"
+
+    // Validates the inputs and resolves the paths, before touching anything.
+    plan(target: string, variant: string, source: string): BuildPlan {
+        if (!self.variants().contains(variant)) {
+            fail("variant: expected ${self.variants().join(", ")}, got ${variant}")
+        }
+
+        var tree = if (source.trim().is_empty()) self.default_source() else fs.join(Git.absolute(source.trim()), "")
+
+        if (!dir.exists(tree)) {
+            fail("source: directory not found: ${tree}")
+        }
+
+        if (!fs.exists(fs.join(tree, FixturePatch.file()))) {
+            fail("source: ${FixturePatch.file()} not found in ${tree}")
+        }
+
+        if (target.trim().is_empty()) {
+            fail("target: missing")
+        }
+
+        var repository = fs.join(Git.absolute(target.trim()), "")
+
+        self.require_target(repository, tree)
+
+        return {target: repository, source: tree, variant: variant, work: fs.join(repository, "build-work")}
+    }
+
+    // The target is replaced only when it is absent, empty or an earlier output.
+    require_target(repository: string, tree: string): bool {
+        if (repository == "/" || repository == tree || repository.starts_with("${tree}/")) {
+            fail("target: must be outside the source tree ${tree}: ${repository}")
+        }
+
+        if (fs.exists(repository) && !dir.exists(repository)) {
+            fail("target: not a directory: ${repository}")
+        }
+
+        if (dir.exists(repository) && !dir.list(repository).is_empty() && !self.is_earlier_output(repository)) {
+            fail("target: not empty and not a test monorepo built by build.mh: ${repository}")
+        }
+
+        return true
+    }
+
+    // A bare repository marked by init with dracarys.builder.
+    is_earlier_output(repository: string): bool {
+        var result = Shell.try_run(["env", ...self.environment(), "git", "--git-dir=${repository}", "config", "--get", "dracarys.builder"], {})
+
+        return result.exit_code == 0 && result.stdout.trim() == "test-monorepo"
+    }
+
+    // src/tests/test-monorepo of the first directory above the working directory
+    // (itself included) that has it.
+    default_source(): string {
+        var root = self.ancestors(os.cwd()).find((path) -> fs.exists(fs.join(path, "src", "tests", "test-monorepo", "build.mh")))
+
+        if (root == null) {
+            fail("source: src/tests/test-monorepo not found above ${os.cwd()}; pass --input source=<dir>")
+        }
+
+        return fs.join(root, "src", "tests", "test-monorepo")
+    }
+
+    // path and its parents, nearest first, up to the filesystem root.
+    ancestors(path: string): string[] {
+        var levels = [0, 1, 2, 3, 4, 5, 6, 7]
+
+        return levels.map((level) -> levels[..level].reduce((current, n) -> fs.join(current, ".."), path)).unique()
+    }
+
+    // Empties the target and creates the bare repository, HEAD on main.
+    init(plan: BuildPlan): bool {
+        dir.create(plan.target)
+        dir.clear(plan.target)
+
+        Shell.must_run(["env", ...self.environment(), "git", "init", "--quiet", "--bare", "-b", "main", plan.target], {})
+        self.must_git(plan, [], ["config", "dracarys.builder", "test-monorepo"])
+        self.must_git(plan, [], ["config", "http.receivepack", "true"])
+
+        dir.create(plan.work)
+        fs.write(fs.join(plan.work, "exclude"), "${self.excluded().join("\n")}\n")
+
+        return true
+    }
+
+    // Generated output and the builder itself stay out of commit A
+    // (gitignore patterns, relative to the source tree).
+    excluded(): string[] -> ["/build.mh", "/build.test.mh", ".mhl/", "bin/", "obj/", "TestResults/", "*.db", "*.db-wal", "*.db-shm", ".env", ".DS_Store"]
+
+    // Commit A: the index starts empty and takes the source tree and the files
+    // of the variant. Updates main and returns the full SHA.
+    commit_a(plan: BuildPlan): string {
+        self.must_git(plan, [], ["read-tree", "--empty"])
+        Shell.must_run(self.git_argv(plan, [], ["--work-tree=${plan.source}", "add", "--all", "--", "."]), {cwd: plan.source})
+        self.add_variant(plan)
+
+        var sha = self.commit(plan, "Test monorepo, version A", self.date_a(), [])
+
+        self.must_git(plan, [], ["update-ref", self.ref_a(), sha])
+
+        return sha
+    }
+
+    // The files of the variant, written to a scratch tree and added by name, so
+    // the entries of the source stay in the index.
+    add_variant(plan: BuildPlan): bool {
+        var files = self.variant_files(plan.variant)
+
+        if (files.is_empty()) {
+            return true
+        }
+
+        var tree = fs.join(plan.work, "variant")
+
+        dir.create(tree)
+        dir.clear(tree)
+
+        for (var file in files) {
+            fs.write(fs.join(tree, file.path), file.content)
+        }
+
+        Shell.must_run(self.git_argv(plan, [], ["--work-tree=${tree}", "add", "--", ...files.map((file) -> file.path)]), {cwd: tree})
+
+        return true
+    }
+
+    // Commit B: commit A with the fixture patch applied to the index. Updates
+    // refs/heads/fixture-b and returns the full SHA.
+    commit_b(plan: BuildPlan, a: string): string {
+        var patch = fs.join(plan.work, "fixture.patch")
+
+        FixturePatch.write(patch)
+        self.must_git(plan, [], ["read-tree", a])
+
+        var applied = Shell.try_run(self.git_argv(plan, [], ["apply", "--cached", patch]), {cwd: plan.work})
+
+        if (applied.exit_code != 0) {
+            fail("the fixture patch does not apply to ${FixturePatch.file()} of ${plan.source}: it must be version A of doc/fixtures-de-teste.md (${Shell.summary(applied.stderr)})")
+        }
+
+        var sha = self.commit(plan, FixturePatch.summary(), self.date_b(), [a])
+
+        self.must_git(plan, [], ["update-ref", self.ref_b(), sha])
+
+        return sha
+    }
+
+    // Writes fixture.json and deletes the scratch directory.
+    record(plan: BuildPlan, a: string, b: string): MonorepoFixture {
+        var fixture = {variant: plan.variant, a: {ref: self.ref_a(), sha: a}, b: {ref: self.ref_b(), sha: b}}
+
+        fs.write(fs.join(plan.target, "fixture.json"), "${json.stringify(fixture)}\n")
+
+        if (dir.exists(plan.work)) {
+            dir.clear(plan.work)
+            dir.delete(plan.work)
+        }
+
+        return fixture
+    }
+
+    // A commit of the index's tree, with fixed author, committer and date.
+    commit(plan: BuildPlan, message: string, date: string, parents: string[]): string {
+        var tree = self.must_git(plan, [], ["write-tree"]).stdout.trim()
+        var args = ["commit-tree", tree, ...parents.flat_map((parent) -> ["-p", parent]), "-m", message]
+        var sha = self.must_git(plan, self.identity(date), args).stdout.trim()
+
+        Git.require_sha(sha)
+
+        return sha
+    }
+
+    identity(date: string): string[] -> [
+        "GIT_AUTHOR_NAME=Dracarys Fixture",
+        "GIT_AUTHOR_EMAIL=fixture@dracarys.test",
+        "GIT_AUTHOR_DATE=${date}",
+        "GIT_COMMITTER_NAME=Dracarys Fixture",
+        "GIT_COMMITTER_EMAIL=fixture@dracarys.test",
+        "GIT_COMMITTER_DATE=${date}"
+    ]
+
+    date_a(): string -> "2026-12-01T12:00:00Z"
+
+    date_b(): string -> "2026-12-02T12:00:00Z"
+
+    must_git(plan: BuildPlan, variables: string[], args: string[]): ShellResult -> Shell.must_run(self.git_argv(plan, variables, args), {})
+
+    // git on the target, with the index in the scratch directory, without the
+    // system and global configuration and with messages in English.
+    git_argv(plan: BuildPlan, variables: string[], args: string[]): string[] -> [
+        "env",
+        ...self.environment(),
+        "GIT_INDEX_FILE=${fs.join(plan.work, "index")}",
+        ...variables,
+        "git",
+        "-c", "core.autocrlf=false",
+        "-c", "core.excludesFile=${fs.join(plan.work, "exclude")}",
+        "--git-dir=${plan.target}",
+        ...args
+    ]
+
+    environment(): string[] -> ["LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"]
+
+    // The files that the variant adds to commit A. Each automation folder is
+    // self-contained, as AUTOMATION-CONTRACT.md requires: the library of
+    // incompatible-dependency lives inside automations/legacy-invoices.
+    variant_files(variant: string): VariantFile[] {
+        if (variant == "standard") {
+            return []
+        }
+
+        var remoting = variant == "incompatible-dependency"
+        var files = [
+            {path: "automations/legacy-invoices/dracarys.json", content: self.manifest("legacy-invoices")},
+            {path: "automations/legacy-invoices/legacy-invoices.csproj", content: self.invoices_project(remoting)},
+            {path: "automations/legacy-invoices/Program.cs", content: self.program("legacy-invoices", remoting)},
+            {path: "automations/legacy-shipments/dracarys.json", content: self.manifest("legacy-shipments")},
+            {path: "automations/legacy-shipments/legacy-shipments.csproj", content: self.shipments_project()},
+            {path: "automations/legacy-shipments/Program.cs", content: self.program("legacy-shipments", false)}
+        ]
+
+        if (!remoting) {
+            return files
+        }
+
+        return [
+            ...files,
+            {path: "automations/legacy-invoices/legacy-remoting/legacy-remoting.csproj", content: self.remoting_project()},
+            {path: "automations/legacy-invoices/legacy-remoting/RemotingChannel.cs", content: self.remoting_source()}
+        ]
+    }
+
+    // dracarys.json of a .NET Framework Console automation, with the six
+    // fields and the arguments of AUTOMATION-CONTRACT.md.
+    manifest(id: string): string -> self.manifest_text().replace("__ID__", id)
+
+    // A program that follows the contract with a fixed result. With remoting,
+    // the summary goes through the library, so the dependency is in use.
+    program(id: string, remoting: bool): string {
+        var summary = if (remoting) "\"${id} ran with \" + RemotingChannel.Kind()" else "\"${id} ran.\""
+
+        return self.program_text().replace("__SUMMARY__", summary)
+    }
+
+    // Classic csproj (TargetFrameworkVersion v4.8, x86). With remoting, it
+    // references legacy-remoting/legacy-remoting.csproj: the indirect
+    // incompatible dependency.
+    invoices_project(remoting: bool): string {
+        var reference = if (remoting) self.remoting_reference() else ""
+
+        return self.invoices_project_text().replace("  <!-- references -->\n", reference)
+    }
+
+    // A plain string: a """ string would lose the indentation of its first line.
+    internal remoting_reference(): string -> "  <ItemGroup>\n    <ProjectReference Include=\"legacy-remoting\\legacy-remoting.csproj\" />\n  </ItemGroup>\n"
+
+    // The """ strings below keep their lines as written, so they start at column 0.
+    internal manifest_text(): string -> """
+{
+  "id": "__ID__",
+  "kind": "console",
+  "profile": "windows-dotnet-framework-48-x86",
+  "project": "__ID__.csproj",
+  "arguments": ["--dracarys-parameters", "{parameters}", "--dracarys-result", "{result}"],
+  "result": "file"
+}
+""" + "\n"
+
+    internal program_text(): string -> """
+using System;
+using System.IO;
+
+// Variant automation of the test monorepo (build.mh, Phase 09). It follows
+// AUTOMATION-CONTRACT.md with a fixed result.
+internal static class Program
+{
+    private static int Main(string[] args)
+    {
+        var index = Array.IndexOf(args, "--dracarys-result");
+
+        if (index < 0 || index + 1 >= args.Length)
+        {
+            Console.Error.WriteLine("--dracarys-result is required.");
+            return 1;
+        }
+
+        File.WriteAllText(args[index + 1], "{\"summary\": \"" + __SUMMARY__ + "\", \"data\": {}}");
+        return 0;
+    }
+}
+""" + "\n"
+
+    internal invoices_project_text(): string -> """
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Variant automation of the test monorepo (build.mh, Phase 09): a classic
+       .NET Framework 4.8 project. Self-contained: it imports nothing from the
+       folders above it. -->
+  <PropertyGroup>
+    <ImportDirectoryBuildProps>false</ImportDirectoryBuildProps>
+    <ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>
+    <ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps>
+  </PropertyGroup>
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>LegacyInvoices</RootNamespace>
+    <AssemblyName>legacy-invoices</AssemblyName>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <PlatformTarget>x86</PlatformTarget>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+  <!-- references -->
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>
+""" + "\n"
+
+    // SDK-style csproj with TargetFramework net48, self-contained like the
+    // reference automations.
+    internal shipments_project(): string -> """
+<Project>
+  <!-- Variant automation of the test monorepo (build.mh, Phase 09): an SDK-style
+       .NET Framework 4.8 project. Self-contained: it imports nothing from the
+       folders above it. -->
+  <PropertyGroup>
+    <ImportDirectoryBuildProps>false</ImportDirectoryBuildProps>
+    <ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>
+    <ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps>
+  </PropertyGroup>
+
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x86</PlatformTarget>
+    <AssemblyName>legacy-shipments</AssemblyName>
+    <RootNamespace>LegacyShipments</RootNamespace>
+  </PropertyGroup>
+
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
+</Project>
+""" + "\n"
+
+    // Class library on .NET Remoting, which exists only in .NET Framework.
+    internal remoting_project(): string -> """
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <ImportDirectoryBuildProps>false</ImportDirectoryBuildProps>
+    <ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>
+    <ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps>
+  </PropertyGroup>
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <RootNamespace>LegacyRemoting</RootNamespace>
+    <AssemblyName>legacy-remoting</AssemblyName>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <PlatformTarget>x86</PlatformTarget>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Runtime.Remoting" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="RemotingChannel.cs" />
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>
+""" + "\n"
+
+    internal remoting_source(): string -> """
+using System.Runtime.Remoting.Channels.Tcp;
+
+// .NET Remoting exists only in .NET Framework: modern .NET has no equivalent API.
+public static class RemotingChannel
+{
+    public static string Kind()
+    {
+        return typeof(TcpChannel).FullName;
+    }
+
+    public static TcpChannel Open(int port)
+    {
+        return new TcpChannel(port);
+    }
+}
+""" + "\n"
+}
+
+/// Builds the test monorepo: a bare repository with commit A on main, commit B
+/// (the fixture patch to Selectors.cs) on refs/heads/fixture-b, and
+/// fixture.json with their full SHAs. Local git only: never touches a remote.
+export pipeline BuildTestMonorepo {
+    /// Directory of the bare repository: absent, empty or an earlier output of this builder, which is replaced.
+    input target: string
+
+    /// Fixture variant: standard, two-eligible or incompatible-dependency.
+    input variant: string = "standard"
+
+    /// Tree of commit A. Empty: src/tests/test-monorepo of the repository above the working directory.
+    input source: string = ""
+
+    var plan = {target: "", source: "", variant: "", work: ""}
+    var a = ""
+    var b = ""
+    var fixture = {}
+
+    output: { fixture }
+
+    step Prepare {
+        self.plan = MonorepoBuilder.plan(target, variant, source)
+
+        MonorepoBuilder.init(self.plan)
+    }
+
+    step CommitA {
+        self.a = MonorepoBuilder.commit_a(plan)
+    }
+
+    step CommitB {
+        self.b = MonorepoBuilder.commit_b(plan, a)
+    }
+
+    step Record {
+        self.fixture = MonorepoBuilder.record(plan, a, b)
+
+        log("A ${a} ${MonorepoBuilder.ref_a()}")
+        log("B ${b} ${MonorepoBuilder.ref_b()}")
+        log("fixture.json in ${plan.target}")
+    }
+}

@@ -38,7 +38,9 @@ Fase 10: pacote, manifesto e `verify.mh`. Fases 03, 05 e 09: automações e flux
   4. Publicar a API e registrá-la com `sc.exe create`, já que ela usa `UseWindowsService()`.
   5. Criar as tarefas com `schtasks`:
      - `ONSTART` para raven-sync, os três raven-a2a, gendry e samwell, como conta de serviço;
-     - para o Drogon, tarefas na sessão dedicada (só com o usuário conectado): uma que repete a cada minuto, para os comandos da API, e uma por linha agendada, com `--input automation=<id>`. As tarefas são criadas por XML (`schtasks /create /xml`), com `MultipleInstancesPolicy=Parallel`, porque os ciclos podem se sobrepor.
+     - para o Drogon, tarefas na sessão dedicada (só com o usuário conectado). As tarefas são criadas por XML (`schtasks /create /xml`):
+       - uma no logon, que roda o loop contínuo `drogon.mh`, com reinício automático se ele sair e `MultipleInstancesPolicy=IgnoreNew`;
+       - uma por linha agendada, que roda `drogon/enqueue.mh --input automation=<id>`, com `MultipleInstancesPolicy=Parallel`, porque dois disparos podem se sobrepor.
      - O instalador traduz as linhas do crontab do Drogon para gatilhos do Agendador de Tarefas: minuto e hora fixos, com dias da semana opcionais. Uma expressão sem gatilho equivalente é recusada com a linha e o motivo.
 
      Cada tarefa roda `cmd /c mhl run … --env-file C:\Dracarys\config\<agent>.env 1>> logs\<agent>.out 2>> logs\<agent>.err`, para registrar stderr e o código de saída.
@@ -50,7 +52,8 @@ Fase 10: pacote, manifesto e `verify.mh`. Fases 03, 05 e 09: automações e flux
   - fora dela, a falha é `PROFILE_INCOMPATIBLE: desktop session unavailable`;
   - a automação Windows Forms é iniciada diretamente, na mesma sessão;
   - a arquitetura `x86` é verificada;
-  - o timeout da tentativa no Windows, onde não há o `timeout` do GNU: o `timeout:` do `cmd.exec_all` com `on_timeout: "result"` (MHL 3.1.0) encerra a árvore do item que estoura e devolve `timed_out: true`, que vira `TIMEOUT`. No Windows não há carência: o runtime encerra a árvore direto (F00-T06, revisto). (F11-E04)
+  - o disparo do processo de execução com `Start-Process`, sem janela, na mesma sessão de desktop e sem as credenciais, voltando na hora como o `nohup … &` do Linux;
+  - o timeout da tentativa no Windows, onde não há o `timeout` do GNU: o `timeout:` do `cmd.exec` com `on_timeout: "result"` (MHL 3.1.0) encerra a árvore da tentativa que estoura e devolve `timed_out: true`, que vira `TIMEOUT`. No Windows não há carência: o runtime encerra a árvore direto (F00-T06, revisto). (F11-E04)
 - [ ] **F11-T05** Escrever a tela de teste Windows Forms, com a grade `orders` e o layout alterável, e a automação `extract-orders-winforms` (`net48` x86), que lê a grade por UI Automation e devolve o mesmo resultado da fixture. (F11-E05)
 - [ ] **F11-T06** Escrever `homologacao.md`, com o passo a passo e as evidências esperadas de cada cenário:
   - EX-02;
@@ -58,7 +61,7 @@ Fase 10: pacote, manifesto e `verify.mh`. Fases 03, 05 e 09: automações e flux
   - IN-03 Windows, on-premises e EC2 com AMI homologada;
   - MI-02, MI-03 e MI-06, com o Samwell validando a origem .NET Framework;
   - a retomada da sessão gráfica depois de reinício;
-  - as pendências da Fase 00 e do MHL 3.1.0 no Windows: a extensão SQLite carregada do bundle, a conversão de fuso do `mhl` e a recusa de fuso inválido, o timeout por item do `exec_all`, a remoção das credenciais do ambiente dos processos filhos (no Windows os nomes não diferenciam maiúsculas) e a ausência de credenciais do agente no Gerenciador de Credenciais depois de um push (o Git for Windows configura `credential.helper=manager` no sistema).
+  - as pendências da Fase 00 e do MHL 3.1.0 no Windows: a extensão SQLite carregada do bundle, a conversão de fuso do `mhl` e a recusa de fuso inválido, o timeout da tentativa pelo `cmd.exec`, o disparo do processo de execução com `Start-Process`, a remoção das credenciais do ambiente dos processos filhos (no Windows os nomes não diferenciam maiúsculas) e a ausência de credenciais do agente no Gerenciador de Credenciais depois de um push (o Git for Windows configura `credential.helper=manager` no sistema).
 
   Ao fim, o resultado de cada cenário volta para o `progresso.md`. (F11-E06)
 - [ ] **F11-T07** Escrever os testes do instalador em modo simulação, conferindo a lista exata de comandos (`sc.exe`, `schtasks` e `dotnet-install.ps1`) para uma configuração de exemplo, e a lógica de detecção de sessão com entradas simuladas. (F11-E07)

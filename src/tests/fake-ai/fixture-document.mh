@@ -1,0 +1,77 @@
+// Test support: reads doc/fixtures-de-teste.md, the source of the fixture, so
+// the tests of fake-cli.mh and of test-monorepo/build.mh compare against the
+// document instead of against a second copy of its text.
+//
+// MHL relative paths start from the working directory. The repository root is
+// the first directory above it (itself included) that holds the document, so
+// the tests run from the root or from any folder below it.
+
+export tool FixtureDocument {
+    // Absolute path of the repository root.
+    repository_root(): string {
+        var root = self.ancestors(os.cwd()).find((path) -> fs.exists(fs.join(path, "doc", "fixtures-de-teste.md")))
+
+        if (root == null) {
+            fail("doc/fixtures-de-teste.md not found above ${os.cwd()}: run the tests inside the repository")
+        }
+
+        return root
+    }
+
+    // path and its parents, nearest first, up to the filesystem root.
+    ancestors(path: string): string[] {
+        var levels = [0, 1, 2, 3, 4, 5, 6, 7]
+
+        return levels.map((level) -> levels[..level].reduce((current, n) -> fs.join(current, ".."), path)).unique()
+    }
+
+    text(): string -> fs.read(fs.join(self.repository_root(), "doc", "fixtures-de-teste.md"))
+
+    // The ```diff block of the document, ending in a newline.
+    diff(): string {
+        var blocks = self.blocks("diff")
+
+        if (blocks.size() != 1) {
+            fail("doc/fixtures-de-teste.md: expected one diff block, found ${blocks.size()}")
+        }
+
+        return blocks[0]
+    }
+
+    // Version A of Selectors.cs: the ```csharp block with the Selectors class.
+    selectors_a(): string {
+        var block = self.blocks("csharp").find((text) -> text.contains("class Selectors"))
+
+        if (block == null) {
+            fail("doc/fixtures-de-teste.md: Selectors.cs of version A not found")
+        }
+
+        return block
+    }
+
+    // Version B of Selectors.cs, derived from the document alone: version A with
+    // the removed line of the diff replaced by the added one.
+    selectors_b(): string {
+        var lines = self.diff().split("\n")
+        var removed = lines.find((line) -> line.starts_with("-") && !line.starts_with("---"))
+        var added = lines.find((line) -> line.starts_with("+") && !line.starts_with("+++"))
+
+        return self.selectors_a().replace(removed.substring(1, removed.size()), added.substring(1, added.size()))
+    }
+
+    // The fenced blocks of a language, each ending in a newline.
+    blocks(language: string): string[] {
+        var parts = self.text().split("```${language}\n")
+
+        return parts[1..].map((part) -> "${part.split("\n```")[0]}\n")
+    }
+
+    // Writes version A of Selectors.cs under root, as a copy of A would hold it.
+    write_version_a(root: string): string {
+        var path = fs.join(root, "automations", "extract-orders", "Selectors.cs")
+
+        fs.write(path, self.selectors_a())
+
+        return path
+    }
+}

@@ -1,0 +1,29 @@
+<Project>
+  <!-- Reference automation extract-orders-audit, the second Console automation of the
+       fixture, with the same logic as extract-orders (doc/fixtures-de-teste.md, AUTOMATION-CONTRACT.md).
+       Self-contained: Drogon materializes only this folder, so the project imports nothing
+       from the folders above it and has no package references. -->
+  <PropertyGroup>
+    <ImportDirectoryBuildProps>false</ImportDirectoryBuildProps>
+    <ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>
+    <ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps>
+  </PropertyGroup>
+
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <!-- .NET 8 is out of support since 2026-11-10 and is kept only for the test profiles. -->
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+    <AssemblyName>extract-orders-audit</AssemblyName>
+    <RootNamespace>ExtractOrdersAudit</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Drogon runs dotnet extract-orders-audit.dll: no native launcher. -->
+    <UseAppHost>false</UseAppHost>
+  </PropertyGroup>
+
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
+</Project>

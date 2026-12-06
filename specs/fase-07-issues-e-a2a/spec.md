@@ -49,7 +49,7 @@ EX-09. A notificação do Drogon segue a tabela "Notificações entre agentes" d
     - HTTP 401: erro de configuração do token, registrado e sem reenvio automático;
     - erro JSON-RPC `-32602` ou tarefa `failed`: recusa definitiva, terminal com o motivo;
     - erro JSON-RPC `-32001` (tarefa desconhecida, por exemplo depois de um reinício do servidor): reenviar com o mesmo `notification_id`;
-    - falha de transporte (exceção do `http.post`): tentar de novo no próximo ciclo.
+    - falha de transporte (exceção do `http.post`): tentar de novo na próxima iteração do remetente.
 
   O token é lido com `env()` no ponto de uso, dentro da tool. Os timeouts vêm de env. O servidor não deduplica por `messageId`, então a idempotência fica na skill, pela chave `notification_id`. (F07-E03)
 - [ ] **F07-T05** Escrever `deliveries.mh`, a tabela `delivery` em cada remetente: `notification_id` UUID v7, `operation`, `payload`, `status` (`pending`, `sent` ou `terminal`), `a2a_task`, `attempts`, `response` e `updated_at`.
@@ -65,7 +65,7 @@ EX-09. A notificação do Drogon segue a tabela "Notificações entre agentes" d
 - [ ] **F07-T07** No compose:
   - o serviço `raven-a2a-drogon` roda `mhl serve a2a --addr :8710 src/agents/raven/a2a-drogon`, com o token em `MHL_SERVE_TOKEN` no ambiente do serviço (nunca em `--token`, que expõe o valor no argv), depois de `validate-raven`;
   - o Drogon recebe `DROGON_RAVEN_URL` e `DROGON_RAVEN_TOKEN`. (F07-E06)
-- [ ] **F07-T08** Integrar ao ciclo do Drogon: depois da triagem `fixable`, abrir a issue, registrar a entrega `RegisterIssue` e processar as entregas pendentes a cada ciclo.
+- [ ] **F07-T08** Integrar ao loop contínuo do Drogon, no processo principal, que guarda as credenciais: depois da triagem `fixable`, abrir a issue, registrar a entrega `RegisterIssue` e processar as entregas pendentes a cada iteração. O processo de execução não abre issue nem notifica.
 - [ ] **F07-T09** Escrever os testes MHL (modelo da issue, interpretação da resposta A2A e transições da entrega) e o E2E EX-09 com `changed-layout`. (F07-E07)
 - [ ] **F07-T10** Conferir a decisão de um servidor A2A por remetente nas "Decisões de implementação" da `solucao.md` contra o que a fase implementou. O `--principal-header` do MHL 3.1.0 não é usado: com um token compartilhado, um remetente poderia se declarar outro (decisão do usuário de 2026-12-06).
 

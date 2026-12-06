@@ -751,3 +751,49 @@ sem o cabeçalho → "";  sem --principal-header → "";  sem token ou token err
 - A base de fusos embutida só entra quando o sistema não tem a sua: o runtime chama o `time.LoadLocation` do Go, que procura antes em `/usr/share/zoneinfo`. Os resultados de conversão são os mesmos, mas no macOS, cujo disco não diferencia maiúsculas, `america/sao_paulo` é aceito; no `alpine:3.20` (sem `zoneinfo`) e no `debian:bookworm-slim` (com `tzdata`), é recusado. `Brazil/East`, `EST5EDT`, `UTC` e `Etc/UTC` são aceitos nos três; `Brazil/Sao_Paulo`, `GMT-3` e `America/Nowhere` são recusados nos três. Programa: `tz/names.mh`.
 
 **Consequência.** A adoção do 3.1.0 e os contornos que ela permite remover estão em "Bloqueios e decisões" do [`progresso.md`](../specs/progresso.md#bloqueios-e-decisões).
+
+## Processo em segundo plano (Drogon contínuo)
+
+**Pergunta.** O Drogon contínuo dispara um processo de execução por comando e segue o loop sem esperar por ele (decisão do usuário de 2026-12-06). O MHL 3.1.0 não tem um `cmd` que volte antes de o processo terminar. Um `cmd.exec` de `sh -c 'nohup … &'` serve? Ele volta na hora? O processo segue depois do fim do `mhl run` que o lançou? O `env_remove:` vale para ele? O que acontece quando o `mhl` é o PID 1 de um contêiner?
+
+**Programas.** Em [`specs/fase-00-testes-iniciais-mhl/sondas/mhl-3.1.0/detach/`](../specs/fase-00-testes-iniciais-mhl/sondas/mhl-3.1.0/detach/):
+- `launch.mh` lança `worker.mh` com `cmd.exec(["sh", "-c", "nohup \"$0\" run \"$1\" … </dev/null >\"$2/worker.log\" 2>&1 &", mhl, worker, out], timeout: "10s", on_timeout: "result", env_remove: ["PROBE_SECRET"])` e termina;
+- `worker.mh` espera, grava o próprio ambiente e o pai, e marca o fim;
+- `check.sh` confere o resultado;
+- `supervisor.mh` é o lançador de longa duração, como o Drogon: lança o processo, fica vivo enquanto ele termina e lista os processos zumbis;
+- `noredirect.mh` lança `nohup sleep 3 &` sem redirecionar a saída.
+
+No Linux, rodou no `debian:bookworm-slim` arm64, com o `mhl` 3.1.0 oficial para linux-arm64 (sha256 `1e5bf95a…`, conferido com o `checksums.txt` da release `v3.1.0`) como PID 1, sem e com `docker run --init`.
+
+**Saída observada.**
+```text
+# macOS: PROBE_SECRET=s3cr3t-value mhl run launch.mh …; ./check.sh
+exit=0 timed_out=false before=2026-12-06T14:44:52Z after=2026-12-06T14:44:52Z
+launcher took 0s
+worker done: 2026-12-06T14:44:55Z          ← 3 s depois do fim do lançador
+secret in worker env: 0
+worker parent: 37715 37714 0 1             ← pid, pgid, sessão, ppid: adotado pelo launchd
+
+# macOS: mhl run noredirect.mh
+exit=0 before=2026-12-06T14:50:59Z after=2026-12-06T14:51:02Z   ← o cmd.exec esperou o sleep 3
+
+# Linux, mhl como PID 1, sem init
+launch exit=0
+pid1: mhl
+zombies: [18 (mhl) Z ppid=1]
+
+# Linux, docker run --init
+launch exit=0
+pid1: docker-init
+zombies: []
+worker done: true, secret in worker env: false
+```
+
+**Conclusões.**
+- O `cmd.exec` de `sh -c 'nohup … &'` volta na hora, desde que a saída do processo vá para um arquivo. Se ela ficasse na saída herdada, o `cmd.exec` esperaria o fim do processo para fechar a captura.
+- O processo lançado segue depois do fim do `mhl run` que o lançou e recebe o ambiente já filtrado pelo `env_remove:`.
+- Ele fica no grupo de processos do `sh`, que termina logo. Por isso, o fim ou o SIGKILL do lançador não o atinge.
+- Como PID 1, o `mhl` não recolhe os processos órfãos, e cada processo de execução que termina vira zumbi. Com um init como PID 1 (`docker run --init`, ou `init: true` no Compose), não sobra nenhum.
+- O Windows fica para a Fase 11, com `Start-Process`.
+
+**Consequência.** O desenho do Drogon contínuo no [`plano.md`](../specs/plano.md) usa esse disparo, com `init: true` no serviço `drogon`. Não é preciso uma solicitação ao MHL: o disparo funciona com o que a 3.1.0 oferece.

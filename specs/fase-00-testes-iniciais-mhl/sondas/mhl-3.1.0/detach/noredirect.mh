@@ -1,0 +1,8 @@
+pipeline NoRedirect {
+    step Start {
+        var before = time.now()
+        var r = cmd.exec(["sh", "-c", "nohup sleep 3 &"], timeout: "10s", on_timeout: "result")
+
+        log("exit=${r.exit_code} before=${before} after=${time.now()}")
+    }
+}

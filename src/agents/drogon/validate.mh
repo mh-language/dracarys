@@ -18,8 +18,8 @@ export tool DrogonConfig {
         Config.list("DROGON_ENABLED_PROFILES", []),
 
         // Scheduling by the operating system: the supercronic crontab (or the
-        // Task Scheduler) wakes the cycle up; here only the enablement and the time zone
-        // of the local date of the triggers.
+        // Task Scheduler) runs enqueue.mh, which only writes the scheduled command;
+        // here only the enablement and the time zone of the local date of the triggers.
         Config.optional(Config.boolean("DROGON_SCHEDULER_ENABLED"), "false"),
         Config.time_zone("DROGON_TIME_ZONE"),
 

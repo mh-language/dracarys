@@ -1,0 +1,10 @@
+{
+  "os": "linux",
+  "os_version": "any",
+  "architecture": "arm64",
+  "runtime": "Microsoft.NETCore.App 8.0",
+  "sdk": "8.0.100",
+  "build_tool": "dotnet",
+  "requires_desktop": false,
+  "dependencies": []
+}

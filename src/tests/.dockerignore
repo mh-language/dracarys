@@ -1,0 +1,10 @@
+# Build context of the Dockerfiles of the test doubles: docker build -f src/tests/<Fake>/Dockerfile src/tests
+**/bin/
+**/obj/
+**/TestResults/
+**/.mhl/
+**/.DS_Store
+Dracarys.Fakes.Tests/
+test-monorepo/
+fake-ai/
+e2e/

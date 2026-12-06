@@ -1,0 +1,418 @@
+// Tests of build.mh (F03-T04). The source trees and the repositories live in
+// .mhl/test-tmp/test-monorepo/ and are deleted at the end of each case. The
+// source is a minimal tree whose Selectors.cs is version A taken from
+// doc/fixtures-de-teste.md, so the tests do not depend on the reference
+// automations; one case also builds the real folder when it has Selectors.cs.
+import {BuildTestMonorepo, MonorepoBuilder} from "build.mh"
+import {FixturePatch} from "../fake-ai/fixture-patch.mh"
+import {FixtureDocument} from "../fake-ai/fixture-document.mh"
+import {Shell} from "../../agents/common/shell.mh"
+import {TestSupport} from "../../agents/tests/support.mh"
+
+tool BuildFixture {
+    // A minimal source tree at <root>/source: version A of Selectors.cs, a
+    // manifest, a profile and a document, plus the builder and generated output,
+    // which stay out of commit A.
+    source(root: string): string {
+        var source = fs.join(root, "source")
+
+        FixtureDocument.write_version_a(source)
+        fs.write(fs.join(source, "automations", "extract-orders", "dracarys.json"), "{\"id\": \"extract-orders\"}\n")
+        fs.write(fs.join(source, "profiles", "linux-dotnet8-x64.json"), "{\"os\": \"linux\"}\n")
+        fs.write(fs.join(source, "AUTOMATION-CONTRACT.md"), "# Automation contract\n")
+
+        fs.write(fs.join(source, "build.mh"), "// builder\n")
+        fs.write(fs.join(source, "build.test.mh"), "// tests\n")
+        fs.write(fs.join(source, "automations", "extract-orders", "bin", "Debug", "ExtractOrders.dll"), "binary\n")
+        fs.write(fs.join(source, "automations", "extract-orders", "obj", "project.assets.json"), "{}\n")
+        fs.write(fs.join(source, "automations", "extract-orders", "TestResults", "run.trx"), "<run />\n")
+        fs.write(fs.join(source, ".mhl", "state.json"), "{}\n")
+        fs.write(fs.join(source, "profiles", "local.db"), "db\n")
+        fs.write(fs.join(source, ".env"), "TARGET=1\n")
+        fs.write(fs.join(source, ".DS_Store"), "finder\n")
+
+        return source
+    }
+
+    // The files of commit A built from source().
+    expected_a(): string[] -> ["AUTOMATION-CONTRACT.md", "automations/extract-orders/Selectors.cs", "automations/extract-orders/dracarys.json", "profiles/linux-dotnet8-x64.json"]
+
+    // The files that two-eligible adds.
+    two_eligible_files(): string[] -> [
+        "automations/legacy-invoices/Program.cs",
+        "automations/legacy-invoices/dracarys.json",
+        "automations/legacy-invoices/legacy-invoices.csproj",
+        "automations/legacy-shipments/Program.cs",
+        "automations/legacy-shipments/dracarys.json",
+        "automations/legacy-shipments/legacy-shipments.csproj"
+    ]
+
+    git(repository: string, args: string[]): string -> Shell.must_run(["git", "--git-dir=${repository}", ...args], {}).stdout.trim()
+
+    files(repository: string, ref: string): string[] -> self.git(repository, ["ls-tree", "-r", "--name-only", ref]).split("\n")
+
+    // The content of a file of a commit, untrimmed.
+    show(repository: string, ref: string, path: string): string -> Shell.must_run(["git", "--git-dir=${repository}", "show", "${ref}:${path}"], {}).stdout
+
+    fixture(repository: string): any -> json.parse(fs.read(fs.join(repository, "fixture.json")))
+
+    // Runs `mhl run build.mh` with inputs ["name=value", ...] and the state in <root>/state.
+    run_process(inputs: string[], root: string, dry_run: bool): any {
+        var file = fs.join(FixtureDocument.repository_root(), "src", "tests", "test-monorepo", "build.mh")
+        var flags = inputs.flat_map((input) -> ["--input", input])
+        var mode = if (dry_run) ["--dry-run"] else []
+
+        return cmd.exec([os.executable(), "run", file, ...mode, "--env-file", "/dev/null", "--state-dir", fs.join(root, "state"), ...flags], timeout: 120s)
+    }
+}
+
+test build {
+    describe builds_a_on_main_and_b_on_fixture_b {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var source = BuildFixture.source(root)
+        var target = fs.join(root, "monorepo.git")
+        var result = BuildTestMonorepo.run(inputs: {target: target, source: source})
+        var fixture = BuildFixture.fixture(target)
+
+        are_equal(result.state, "completed")
+        are_equal(result.executed, ["Prepare", "CommitA", "CommitB", "Record"])
+        are_equal(result.output, {fixture: fixture})
+        are_equal(fixture.variant, "standard")
+        are_equal(fixture.a.ref, "refs/heads/main")
+        are_equal(fixture.b.ref, "refs/heads/fixture-b")
+        is_true(fixture.a.sha.matches("[0-9a-f]{40}"))
+        is_true(fixture.b.sha.matches("[0-9a-f]{40}"))
+
+        are_equal(BuildFixture.git(target, ["rev-parse", "--is-bare-repository"]), "true")
+        are_equal(BuildFixture.git(target, ["symbolic-ref", "HEAD"]), "refs/heads/main")
+        are_equal(BuildFixture.git(target, ["rev-parse", "refs/heads/main"]), fixture.a.sha)
+        are_equal(BuildFixture.git(target, ["rev-parse", "refs/heads/fixture-b"]), fixture.b.sha)
+        are_equal(BuildFixture.git(target, ["rev-parse", "refs/heads/fixture-b^"]), fixture.a.sha)
+        are_equal(BuildFixture.git(target, ["config", "--get", "http.receivepack"]), "true")
+
+        are_equal(BuildFixture.files(target, "main"), BuildFixture.expected_a())
+        are_equal(BuildFixture.files(target, "fixture-b"), BuildFixture.expected_a())
+        are_equal(BuildFixture.show(target, "main", FixturePatch.file()), FixtureDocument.selectors_a())
+        are_equal(BuildFixture.show(target, "fixture-b", FixturePatch.file()), FixtureDocument.selectors_b())
+        are_equal(BuildFixture.git(target, ["diff", "--name-only", "main", "fixture-b"]), FixturePatch.file())
+
+        is_false(dir.exists(fs.join(target, "build-work")))
+        is_false(fs.exists(fs.join(target, "index")))
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe commits_have_a_fixed_author_committer_date_and_message {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var target = fs.join(root, "monorepo.git")
+
+        BuildTestMonorepo.run(inputs: {target: target, source: BuildFixture.source(root)})
+
+        var format = "--format=%an <%ae>|%aI|%cn <%ce>|%cI|%s"
+
+        are_equal(BuildFixture.git(target, ["log", "-1", format, "main"]), "Dracarys Fixture <fixture@dracarys.test>|2026-12-01T12:00:00Z|Dracarys Fixture <fixture@dracarys.test>|2026-12-01T12:00:00Z|Test monorepo, version A")
+        are_equal(BuildFixture.git(target, ["log", "-1", format, "fixture-b"]), "Dracarys Fixture <fixture@dracarys.test>|2026-12-02T12:00:00Z|Dracarys Fixture <fixture@dracarys.test>|2026-12-02T12:00:00Z|Accept both selectors")
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe the_same_source_gives_the_same_shas_and_a_rebuild_replaces_the_target {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var source = BuildFixture.source(root)
+        var first = fs.join(root, "first.git")
+        var second = fs.join(root, "second.git")
+
+        BuildTestMonorepo.run(inputs: {target: first, source: source})
+        BuildTestMonorepo.run(inputs: {target: second, source: source})
+
+        var expected = BuildFixture.fixture(first)
+
+        are_equal(BuildFixture.fixture(second), expected)
+
+        fs.write(fs.join(first, "leftover.txt"), "from an earlier build\n")
+
+        var again = BuildTestMonorepo.run(inputs: {target: first, source: source})
+
+        are_equal(again.state, "completed")
+        are_equal(BuildFixture.fixture(first), expected)
+        is_false(fs.exists(fs.join(first, "leftover.txt")))
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe each_commit_step_can_run_again_with_the_same_result {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var plan = MonorepoBuilder.plan(fs.join(root, "monorepo.git"), "incompatible-dependency", BuildFixture.source(root))
+
+        MonorepoBuilder.init(plan)
+
+        var a = MonorepoBuilder.commit_a(plan)
+        var b = MonorepoBuilder.commit_b(plan, a)
+
+        are_equal(MonorepoBuilder.commit_a(plan), a)
+        are_equal(MonorepoBuilder.commit_b(plan, a), b)
+        are_equal(MonorepoBuilder.record(plan, a, b), MonorepoBuilder.record(plan, a, b))
+        are_equal(BuildFixture.git(plan.target, ["rev-parse", "refs/heads/fixture-b"]), b)
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe a_change_in_the_source_changes_both_shas {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var source = BuildFixture.source(root)
+        var before = fs.join(root, "before.git")
+        var after = fs.join(root, "after.git")
+
+        BuildTestMonorepo.run(inputs: {target: before, source: source})
+        fs.write(fs.join(source, "profiles", "linux-dotnet8-arm64.json"), "{\"os\": \"linux\"}\n")
+        BuildTestMonorepo.run(inputs: {target: after, source: source})
+
+        are_not_equal(BuildFixture.fixture(after).a.sha, BuildFixture.fixture(before).a.sha)
+        are_not_equal(BuildFixture.fixture(after).b.sha, BuildFixture.fixture(before).b.sha)
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe the_repository_clones_with_a_and_fetches_b {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var target = fs.join(root, "monorepo.git")
+        var clone = fs.join(root, "clone")
+
+        BuildTestMonorepo.run(inputs: {target: target, source: BuildFixture.source(root)})
+        Shell.must_run(["git", "clone", "--quiet", target, clone], {})
+        Shell.must_run(["git", "fetch", "--quiet", "origin", "refs/heads/fixture-b"], {cwd: clone})
+
+        var fixture = BuildFixture.fixture(target)
+
+        are_equal(Shell.must_run(["git", "rev-parse", "HEAD"], {cwd: clone}).stdout.trim(), fixture.a.sha)
+        are_equal(Shell.must_run(["git", "rev-parse", "FETCH_HEAD"], {cwd: clone}).stdout.trim(), fixture.b.sha)
+        are_equal(fs.read(fs.join(clone, FixturePatch.file())), FixtureDocument.selectors_a())
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe two_eligible_adds_two_net_framework_automations {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var standard = fs.join(root, "standard.git")
+        var target = fs.join(root, "two-eligible.git")
+        var source = BuildFixture.source(root)
+
+        BuildTestMonorepo.run(inputs: {target: standard, source: source})
+
+        var result = BuildTestMonorepo.run(inputs: {target: target, source: source, variant: "two-eligible"})
+        var expected = [...BuildFixture.expected_a(), ...BuildFixture.two_eligible_files()].sort_by((path) -> path)
+        var invoices = json.parse(BuildFixture.show(target, "main", "automations/legacy-invoices/dracarys.json"))
+        var shipments = json.parse(BuildFixture.show(target, "main", "automations/legacy-shipments/dracarys.json"))
+        var arguments = ["--dracarys-parameters", "{parameters}", "--dracarys-result", "{result}"]
+
+        are_equal(result.state, "completed")
+        are_equal(BuildFixture.fixture(target).variant, "two-eligible")
+        are_equal(BuildFixture.files(target, "main"), expected)
+        are_equal(BuildFixture.files(target, "fixture-b"), expected)
+        are_equal(BuildFixture.show(target, "fixture-b", FixturePatch.file()), FixtureDocument.selectors_b())
+        are_not_equal(BuildFixture.fixture(target).a.sha, BuildFixture.fixture(standard).a.sha)
+
+        are_equal(invoices, {id: "legacy-invoices", kind: "console", profile: "windows-dotnet-framework-48-x86", project: "legacy-invoices.csproj", arguments: arguments, result: "file"})
+        are_equal(shipments, {id: "legacy-shipments", kind: "console", profile: "windows-dotnet-framework-48-x86", project: "legacy-shipments.csproj", arguments: arguments, result: "file"})
+
+        var invoices_project = BuildFixture.show(target, "main", "automations/legacy-invoices/legacy-invoices.csproj")
+        var shipments_project = BuildFixture.show(target, "main", "automations/legacy-shipments/legacy-shipments.csproj")
+
+        is_true(invoices_project.contains("<TargetFrameworkVersion>v4.8</TargetFrameworkVersion>"))
+        is_true(shipments_project.contains("<TargetFramework>net48</TargetFramework>"))
+        is_false(invoices_project.contains("ProjectReference"))
+        is_true([invoices_project, shipments_project].all((text) -> text.contains("<ImportDirectoryBuildProps>false</ImportDirectoryBuildProps>")))
+        is_true(BuildFixture.show(target, "main", "automations/legacy-invoices/Program.cs").contains("\"--dracarys-result\""))
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe incompatible_dependency_reaches_remoting_through_a_library {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var source = BuildFixture.source(root)
+        var eligible = fs.join(root, "two-eligible.git")
+        var target = fs.join(root, "incompatible.git")
+
+        BuildTestMonorepo.run(inputs: {target: eligible, source: source, variant: "two-eligible"})
+
+        var result = BuildTestMonorepo.run(inputs: {target: target, source: source, variant: "incompatible-dependency"})
+        var library = ["automations/legacy-invoices/legacy-remoting/RemotingChannel.cs", "automations/legacy-invoices/legacy-remoting/legacy-remoting.csproj"]
+        var expected = [...BuildFixture.expected_a(), ...BuildFixture.two_eligible_files(), ...library].sort_by((path) -> path)
+        var project = BuildFixture.show(target, "main", "automations/legacy-invoices/legacy-invoices.csproj")
+        var shipments = "automations/legacy-shipments/legacy-shipments.csproj"
+
+        are_equal(result.state, "completed")
+        are_equal(BuildFixture.fixture(target).variant, "incompatible-dependency")
+        are_equal(BuildFixture.files(target, "main"), expected)
+        is_true(project.contains("\n  <ItemGroup>\n    <ProjectReference Include=\"legacy-remoting\\legacy-remoting.csproj\" />\n  </ItemGroup>\n  <Import "))
+        is_true(BuildFixture.show(target, "main", "automations/legacy-invoices/Program.cs").contains("\"legacy-invoices ran with \" + RemotingChannel.Kind()"))
+        is_true(BuildFixture.show(target, "main", library[1]).contains("<Reference Include=\"System.Runtime.Remoting\" />"))
+        is_true(BuildFixture.show(target, "main", library[0]).contains("using System.Runtime.Remoting.Channels.Tcp;"))
+        are_equal(BuildFixture.show(target, "main", shipments), BuildFixture.show(eligible, "main", shipments))
+        are_equal(BuildFixture.show(target, "fixture-b", FixturePatch.file()), FixtureDocument.selectors_b())
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe an_unknown_variant_fails_before_creating_the_target {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var target = fs.join(root, "monorepo.git")
+        var result = BuildTestMonorepo.run(inputs: {target: target, source: BuildFixture.source(root), variant: "winforms-convertible"})
+
+        are_equal(result.state, "failed")
+        are_equal(result.step, "Prepare")
+        is_true(result.error.contains("variant: expected standard, two-eligible, incompatible-dependency, got winforms-convertible"))
+        is_false(fs.exists(target))
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe a_source_without_selectors_fails {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var source = fs.join(root, "source")
+
+        fs.write(fs.join(source, "README.md"), "no automations\n")
+
+        var result = BuildTestMonorepo.run(inputs: {target: fs.join(root, "monorepo.git"), source: source})
+
+        are_equal(result.state, "failed")
+        is_true(result.error.contains("source: ${FixturePatch.file()} not found in ${source}"))
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe a_missing_source_fails {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var result = BuildTestMonorepo.run(inputs: {target: fs.join(root, "monorepo.git"), source: fs.join(root, "missing")})
+
+        are_equal(result.state, "failed")
+        is_true(result.error.contains("source: directory not found: ${fs.join(root, "missing")}"))
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe selectors_at_another_version_fails_on_commit_b {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var source = BuildFixture.source(root)
+
+        fs.write(fs.join(source, FixturePatch.file()), FixtureDocument.selectors_b())
+
+        var result = BuildTestMonorepo.run(inputs: {target: fs.join(root, "monorepo.git"), source: source})
+
+        are_equal(result.state, "failed")
+        are_equal(result.step, "CommitB")
+        is_true(result.error.contains("the fixture patch does not apply to ${FixturePatch.file()} of ${source}: it must be version A of doc/fixtures-de-teste.md"))
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe a_foreign_non_empty_target_is_left_untouched {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var target = fs.join(root, "documents")
+
+        fs.write(fs.join(target, "keep.txt"), "not a test monorepo\n")
+
+        var result = BuildTestMonorepo.run(inputs: {target: target, source: BuildFixture.source(root)})
+
+        are_equal(result.state, "failed")
+        is_true(result.error.contains("target: not empty and not a test monorepo built by build.mh: ${target}"))
+        are_equal(fs.read(fs.join(target, "keep.txt")), "not a test monorepo\n")
+        are_equal(dir.list(target), [fs.join(target, "keep.txt")])
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe an_existing_empty_target_is_used {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var target = fs.join(root, "empty")
+
+        dir.create(target)
+
+        are_equal(BuildTestMonorepo.run(inputs: {target: target, source: BuildFixture.source(root)}).state, "completed")
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe a_target_inside_the_source_or_a_file_fails {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var source = BuildFixture.source(root)
+        var file = fs.join(root, "file.txt")
+
+        fs.write(file, "a file\n")
+
+        var inside = BuildTestMonorepo.run(inputs: {target: fs.join(source, "out.git"), source: source})
+        var same = BuildTestMonorepo.run(inputs: {target: source, source: source})
+        var not_directory = BuildTestMonorepo.run(inputs: {target: file, source: source})
+        var empty = BuildTestMonorepo.run(inputs: {target: " ", source: source})
+
+        is_true(inside.error.contains("target: must be outside the source tree ${source}"))
+        is_true(same.error.contains("target: must be outside the source tree ${source}"))
+        is_true(not_directory.error.contains("target: not a directory: ${file}"))
+        is_true(empty.error.contains("target: missing"))
+        is_false(fs.exists(fs.join(source, "out.git")))
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe the_default_source_is_the_real_folder {
+        are_equal(MonorepoBuilder.default_source(), fs.join(FixtureDocument.repository_root(), "src", "tests", "test-monorepo"))
+        are_equal(MonorepoBuilder.ancestors("/a/b")[..3], ["/a/b", "/a", "/"])
+    }
+
+    describe the_real_folder_builds_when_selectors_is_there {
+        var real = MonorepoBuilder.default_source()
+
+        if (!fs.exists(fs.join(real, FixturePatch.file()))) {
+            incomplete("the reference automations (F03-T02) are not in ${real} yet")
+        } else {
+            var root = TestSupport.temp_dir("test-monorepo")
+            var target = fs.join(root, "real.git")
+            var result = BuildTestMonorepo.run(inputs: {target: target})
+            var files = BuildFixture.files(target, "main")
+
+            are_equal(result.state, "completed")
+            are_equal(BuildFixture.show(target, "main", FixturePatch.file()), FixtureDocument.selectors_a())
+            are_equal(BuildFixture.show(target, "fixture-b", FixturePatch.file()), FixtureDocument.selectors_b())
+            is_false(files.contains("build.mh"))
+            is_false(files.contains("build.test.mh"))
+            is_false(files.any((path) -> path.contains("/bin/") || path.contains("/obj/")))
+
+            TestSupport.discard("test-monorepo")
+        }
+    }
+
+    describe the_process_builds_and_prints_the_shas {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var target = fs.join(root, "monorepo.git")
+        var result = BuildFixture.run_process(["target=${target}", "source=${BuildFixture.source(root)}"], root, false)
+        var fixture = BuildFixture.fixture(target)
+
+        are_equal(result.exit_code, 0)
+        is_true(result.stdout.contains("A ${fixture.a.sha} refs/heads/main"))
+        is_true(result.stdout.contains("B ${fixture.b.sha} refs/heads/fixture-b"))
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe the_process_fails_with_a_message {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var result = BuildFixture.run_process(["target=${fs.join(root, "monorepo.git")}", "variant=other"], root, false)
+
+        are_not_equal(result.exit_code, 0)
+        is_true(result.stderr.contains("variant: expected standard, two-eligible, incompatible-dependency, got other"))
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe the_dry_run_validates_without_creating_the_target {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var target = fs.join(root, "monorepo.git")
+        var result = BuildFixture.run_process(["target=${target}"], root, true)
+
+        are_equal(result.exit_code, 0)
+        is_true(result.stdout.contains("pipeline BuildTestMonorepo"))
+        is_false(fs.exists(target))
+
+        TestSupport.discard("test-monorepo")
+    }
+}

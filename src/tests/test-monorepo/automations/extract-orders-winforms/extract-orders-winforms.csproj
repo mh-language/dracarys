@@ -1,0 +1,33 @@
+<Project>
+  <!-- Reference automation extract-orders-winforms (doc/fixtures-de-teste.md, AUTOMATION-CONTRACT.md):
+       .NET Framework 4.8, x86. It reads the DataGridView of the Windows Forms test screen through
+       UI Automation. It only builds on Windows and is homologated in Phase 11 (F11-T05).
+       Self-contained: Drogon materializes only this folder, so the project imports nothing
+       from the folders above it and has no package references. -->
+  <PropertyGroup>
+    <ImportDirectoryBuildProps>false</ImportDirectoryBuildProps>
+    <ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>
+    <ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps>
+  </PropertyGroup>
+
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x86</PlatformTarget>
+    <LangVersion>7.3</LangVersion>
+    <AssemblyName>extract-orders-winforms</AssemblyName>
+    <RootNamespace>ExtractOrdersWinForms</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Assemblies of the .NET Framework itself: JSON (JavaScriptSerializer) and UI Automation. -->
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="UIAutomationClient" />
+    <Reference Include="UIAutomationTypes" />
+    <Reference Include="WindowsBase" />
+  </ItemGroup>
+
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
+</Project>

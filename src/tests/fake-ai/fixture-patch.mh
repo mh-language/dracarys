@@ -1,0 +1,37 @@
+// The fixture's candidate fix: the diff of doc/fixtures-de-teste.md (section
+// "Correção candidata e dublês de IA") that turns version A of
+// automations/extract-orders/Selectors.cs into version B.
+//
+// This is the MHL copy of the diff. test-monorepo/build.mh applies it to make
+// commit B, and fake-cli.mh applies it to the working directory. The other
+// copy is FakeAiProvider/FixturePatch.cs, because the image of the fake
+// provider does not read doc/. Each copy is compared with the document by its
+// own tests (fixture-patch.test.mh here), so a change in the fixture fails the
+// tests until both copies follow it.
+
+export tool FixturePatch {
+    // The patched file, relative to the monorepo root.
+    file(): string -> "automations/extract-orders/Selectors.cs"
+
+    // The summary that the fake AI doubles give for the fix.
+    summary(): string -> "Accept both selectors"
+
+    // The diff, ending in a newline, as git apply expects.
+    text(): string -> "${self.diff()}\n"
+
+    // Writes the diff to path, creating the parent directories.
+    write(path: string): bool -> fs.write(path, self.text())
+
+    // A """ string keeps its lines as written, so they start at column 0.
+    internal diff(): string -> """
+diff --git a/automations/extract-orders/Selectors.cs b/automations/extract-orders/Selectors.cs
+--- a/automations/extract-orders/Selectors.cs
++++ b/automations/extract-orders/Selectors.cs
+@@ -1,4 +1,4 @@
+ internal static class Selectors
+ {
+-    internal static bool IsOrdersGrid(string id) => id == "orders";
++    internal static bool IsOrdersGrid(string id) => id == "orders" || id == "orders-v2";
+ }
+"""
+}

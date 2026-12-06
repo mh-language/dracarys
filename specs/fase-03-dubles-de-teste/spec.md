@@ -29,32 +29,32 @@ Nenhum diretamente. As entregas são pré-condição dos cenários EX, MO, CO, M
 | F03-E08 | Dockerfiles dos dublês, usados no E2E | `src/tests/*/Dockerfile` |
 
 ## Tarefas
-- [ ] **F03-T01** Escrever o contrato da automação em `src/tests/test-monorepo/AUTOMATION-CONTRACT.md`, que vale também para as automações reais:
+- [x] **F03-T01** Escrever o contrato da automação em `src/tests/test-monorepo/AUTOMATION-CONTRACT.md`, que vale também para as automações reais:
   - `dracarys.json` declara `id`, `kind` (`console` ou `winforms`), `profile`, `project`, `arguments` e `result`;
   - a execução recebe `--dracarys-parameters <file.json> --dracarys-result <file.json>`;
   - o resultado tem `summary`, `data` e `failure {code, message}`;
   - o código de saída é `0` em caso de sucesso.
 
   Os perfis em `profiles/<id>.json` declaram `os`, `os_version`, `architecture`, `runtime`, `sdk`, `build_tool`, `requires_desktop` e `dependencies`. (F03-E04)
-- [ ] **F03-T02** Escrever a automação `extract-orders` (Console, `net8.0`) com `Selectors.cs` idêntico ao da fixture na versão A:
+- [x] **F03-T02** Escrever a automação `extract-orders` (Console, `net8.0`) com `Selectors.cs` idêntico ao da fixture na versão A:
   - lê `reference_date`;
   - lê a URL da aplicação em `DRACARYS_TARGET_URL`;
   - procura a tabela pelo seletor;
   - ordena por `order_id` e soma `amount_cents`.
 
-  As falhas são `ELEMENT_NOT_FOUND` (saída 2), `APPLICATION_UNAVAILABLE` (HTTP 503) e `TARGET_TIMEOUT`. Escrever também `extract-orders-audit`, com a mesma lógica, e `extract-orders-winforms` (`net48`, x86), que só compila no Windows e é usada na Fase 11. (F03-E04)
-- [ ] **F03-T03** Escrever os perfis de teste:
+  As falhas são `ELEMENT_NOT_FOUND` (saída 2), `APPLICATION_UNAVAILABLE` (HTTP 503) e `TARGET_TIMEOUT`. Escrever também `extract-orders-audit`, com a mesma lógica, e `extract-orders-winforms` (`net48`, x86), que aqui só é compilada, contra os reference assemblies do .NET Framework 4.8, e roda na Fase 11, no Windows. (F03-E04)
+- [x] **F03-T03** Escrever os perfis de teste:
   - `linux-dotnet8-x64` e `linux-dotnet8-arm64`, este para execução nativa em Apple Silicon;
   - `windows-dotnet8-x64`;
   - `windows-dotnet-framework-48-x86`;
   - `linux-dotnet10-x64`, para IN-07. (F03-E04)
-- [ ] **F03-T04** Escrever `build.mh`, que cria em um diretório informado:
+- [x] **F03-T04** Escrever `build.mh`, que cria em um diretório informado:
   - um repositório bare;
   - o commit **A** em `main`;
   - o commit **B** (o patch de `Selectors.cs` da fixture) em `refs/heads/fixture-b`.
 
   Ele grava `fixture.json` com os SHAs de A e B e aceita variantes: duas automações .NET Framework elegíveis e uma dependência incompatível, para a Fase 09. (F03-E05)
-- [ ] **F03-T05** Escrever a FakeTargetApp:
+- [x] **F03-T05** Escrever a FakeTargetApp:
   - `GET /orders?date=` devolve a tabela HTML com os dados da fixture, com `id="orders"` ou `id="orders-v2"`.
   - O controle fica em `/_control`:
     - `POST layout {original|changed}`;
@@ -63,7 +63,7 @@ Nenhum diretamente. As entregas são pré-condição dos cenários EX, MO, CO, M
     - `GET barrier` (`{received_first: bool}`);
     - `POST reset`.
   - `persistent-timeout` segura a resposta por mais tempo que um valor configurável. (F03-E02)
-- [ ] **F03-T06** Escrever o FakeGitHub com a API REST mínima usada pelos agentes, todos os endpoints sob `/repos/{owner}/{repo}`:
+- [x] **F03-T06** Escrever o FakeGitHub com a API REST mínima usada pelos agentes, todos os endpoints sob `/repos/{owner}/{repo}`:
   - issues: criar, listar por label e estado, obter e editar labels e comentários;
   - labels;
   - pulls: criar, devolvendo 422 "A pull request already exists" para o mesmo head e base abertos, e listar por `head`;
@@ -71,18 +71,18 @@ Nenhum diretamente. As entregas são pré-condição dos cenários EX, MO, CO, M
   - releases: criar, obter por tag e listar.
 
   O primeiro número de PR é configurável (padrão `100`) e o próximo número de issue também (padrão `42`). (F03-E01)
-- [ ] **F03-T07** Servir no FakeGitHub o git smart-HTTP por `git http-backend`, como CGI, sobre os repositórios bare criados pelo construtor: clone, fetch, push e refs personalizadas `refs/dracarys/*`. (F03-E01)
-- [ ] **F03-T08** Acrescentar ao FakeGitHub:
+- [x] **F03-T07** Servir no FakeGitHub o git smart-HTTP por `git http-backend`, como CGI, sobre os repositórios bare criados pelo construtor: clone, fetch, push e refs personalizadas `refs/dracarys/*`. (F03-E01)
+- [x] **F03-T08** Acrescentar ao FakeGitHub:
   - **tokens com escopo**, por exemplo `token-drogon` com `issues`, `token-raven` com `contents:read` e `pulls`, `token-gendry` com `issues` e `contents:write` e `token-samwell` com `contents:write` e `releases`. Uma operação fora do escopo devolve 403;
   - **injeção de falhas** em `/_control/faults`: as próximas N chamadas de `git-upload-pack`, `git-receive-pack` ou de um endpoint REST devolvem 503 ou atraso;
   - **inspeção** em `/_control/state` (issues, labels, PRs, releases e refs) e **reinício** em `/_control/reset`. (F03-E01)
-- [ ] **F03-T09** Escrever o FakeAiProvider:
+- [x] **F03-T09** Escrever o FakeAiProvider:
   - `POST /v1/messages` (formato Anthropic) e `POST /v1/responses` (formato OpenAI) devolvem o patch da fixture com o resumo "Accept both selectors";
   - o controle de modo fica em `/_control/mode {api-success|invalid-key|unavailable}`, que devolve 200, 401 ou 503;
   - o simulado conta as chamadas recebidas. (F03-E03)
-- [ ] **F03-T10** Escrever `fake-cli.mh`, que recebe o diretório de trabalho, aplica o patch da fixture com `git apply` e sai com 0. A variante de falha sai com código não-zero e uma mensagem. (F03-E06)
-- [ ] **F03-T11** Escrever os Dockerfiles dos três dublês C#. O FakeGitHub inclui `git` e `git-http-backend`. (F03-E08)
-- [ ] **F03-T12** Escrever os testes dos dublês e das automações, listados em "Critérios de aceite". (F03-E07)
+- [x] **F03-T10** Escrever `fake-cli.mh`, que recebe o diretório de trabalho, aplica o patch da fixture com `git apply` e sai com 0. A variante de falha sai com código não-zero e uma mensagem. (F03-E06)
+- [x] **F03-T11** Escrever os Dockerfiles dos três dublês C#. O FakeGitHub inclui `git` e `git-http-backend`. (F03-E08)
+- [x] **F03-T12** Escrever os testes dos dublês e das automações, listados em "Critérios de aceite". (F03-E07)
 
 ## Resultado esperado
 Um teste consegue montar do zero:

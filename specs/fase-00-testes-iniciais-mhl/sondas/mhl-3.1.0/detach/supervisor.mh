@@ -1,0 +1,27 @@
+// Long-lived launcher, as the continuous Drogon would be: launches the worker,
+// stays alive while the worker ends, then lists the zombie processes left.
+pipeline Supervisor {
+    input out: string
+    input mhl: string = "mhl"
+    input worker: string
+
+    step Start {
+        var script = "nohup \"$0\" run \"$1\" --env-file /dev/null --state-dir \"$2/state\" --input out=\"$2\" --input wait=1 </dev/null >\"$2/worker.log\" 2>&1 &"
+        var r = cmd.exec(["sh", "-c", script, mhl, worker, out], timeout: "10s", on_timeout: "result", env_remove: ["PROBE_SECRET"])
+
+        log("launch exit=${r.exit_code}")
+        fs.write("${out}/launched.txt", time.now())
+    }
+
+    step Watch {
+        time.sleep(6s)
+
+        var zombies = cmd.exec(["sh", "-c", "for f in /proc/[0-9]*/stat; do awk '$3 == \"Z\" { print $1, $2, $3, \"ppid=\" $4 }' \"$f\" 2>/dev/null; done"])
+
+        var pid1 = cmd.exec(["sh", "-c", "cat /proc/1/comm"])
+
+        log("pid1: ${pid1.stdout.trim()}")
+        log("zombies: [${zombies.stdout.trim()}]")
+        log("worker done: ${fs.exists("${out}/worker-done.txt")}, secret in worker env: ${fs.read("${out}/worker-env.txt").contains("PROBE_SECRET")}")
+    }
+}

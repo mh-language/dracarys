@@ -1,0 +1,8 @@
+{
+  "id": "extract-orders-winforms",
+  "kind": "winforms",
+  "profile": "windows-dotnet-framework-48-x86",
+  "project": "extract-orders-winforms.csproj",
+  "arguments": ["--dracarys-parameters", "{parameters}", "--dracarys-result", "{result}"],
+  "result": "file"
+}

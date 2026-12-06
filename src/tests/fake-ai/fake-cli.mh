@@ -1,0 +1,137 @@
+// Fake AI CLI (F03-T10, F03-E06). It stands in for claude, codex or copilot in
+// the tests of Phase 08: fixture cli-success of doc/fixtures-de-teste.md.
+//
+//     mhl run src/tests/fake-ai/fake-cli.mh --state-dir <dir> [--input dir=<dir>] [--input mode=<mode>]
+//
+// Inputs:
+// - dir: the working directory, a copy or a git checkout of the monorepo at
+//   version A. Empty (the default): the process working directory, as when an
+//   agent starts the CLI with cwd.
+// - mode:
+//   - cli-success (the default) applies the fixture patch (fixture-patch.mh) to
+//     automations/extract-orders/Selectors.cs with git apply, prints
+//     "Accept both selectors" and exits with 0. With the file already at
+//     version B it changes nothing and also exits with 0, so a repeated call
+//     is harmless. With the file at neither version it exits with 1 and
+//     "fake AI CLI: the fixture patch does not apply to …".
+//   - cli-failure changes nothing and exits with 1, with the message
+//     "fake AI CLI: simulated failure (mode cli-failure)".
+//
+// Notes for the callers:
+// - Pass --state-dir outside the working directory. Without it, mhl writes its
+//   checkpoints to .mhl/ inside the checkout, and they would go into the fix.
+// - mhl run prints its own lines on stdout around the summary ("session: …",
+//   "step: Apply", "executed 1 step(s)"). The failure message goes to stdout
+//   and, as "mhl: runtime: step "Apply" failed: …", to stderr.
+// - The patch goes to a temporary file outside the working directory (TMPDIR,
+//   TEMP or /tmp), deleted at the end: the only change in the checkout is
+//   Selectors.cs.
+// - git runs with GIT_CEILING_DIRECTORIES set to the parent of the working
+//   directory. A plain copy inside another repository is then patched in place,
+//   instead of git taking the outer repository as the root and skipping the file.
+import {FixturePatch} from "fixture-patch.mh"
+import {Git} from "../../agents/common/git.mh"
+import {Shell, ShellResult} from "../../agents/common/shell.mh"
+
+export tool FakeAiCli {
+    modes(): string[] -> ["cli-success", "cli-failure"]
+
+    require_mode(mode: string): bool {
+        if (!self.modes().contains(mode)) {
+            fail("fake AI CLI: mode: expected ${self.modes().join(" or ")}, got ${mode}")
+        }
+
+        return true
+    }
+
+    // The working directory, absolute: directory, or the process working directory when empty.
+    working_dir(directory: string): string {
+        var path = if (directory.trim().is_empty()) os.cwd() else Git.absolute(directory.trim())
+
+        if (!dir.exists(path)) {
+            fail("fake AI CLI: working directory not found: ${path}")
+        }
+
+        return fs.join(path, "")
+    }
+
+    // Applies the fixture patch in directory. Returns "applied", or "already-applied"
+    // when the file is already at version B.
+    apply(directory: string): string {
+        var patch = self.temporary_file()
+        var outcome = ""
+        var error = ""
+
+        FixturePatch.write(patch)
+
+        try {
+            outcome = self.apply_file(directory, patch)
+        } catch (e) {
+            error = "${e}"
+        } finally {
+            fs.delete(patch)
+        }
+
+        if (!error.is_empty()) {
+            fail(error)
+        }
+
+        return outcome
+    }
+
+    apply_file(directory: string, patch: string): string {
+        var check = self.git(directory, ["apply", "--check", patch])
+
+        if (check.exit_code == 0) {
+            Shell.must_run(self.git_argv(directory, ["apply", patch]), {cwd: directory})
+
+            return "applied"
+        }
+
+        if (self.git(directory, ["apply", "--check", "--reverse", patch]).exit_code == 0) {
+            return "already-applied"
+        }
+
+        fail("fake AI CLI: the fixture patch does not apply to ${FixturePatch.file()} in ${directory}: ${Shell.summary(check.stderr)}")
+    }
+
+    git(directory: string, args: string[]): ShellResult -> Shell.try_run(self.git_argv(directory, args), {cwd: directory})
+
+    // git without looking for a repository above directory, with messages in English.
+    git_argv(directory: string, args: string[]): string[] -> ["env", "LC_ALL=C", "GIT_CEILING_DIRECTORIES=${fs.join(directory, "..")}", "git", ...args]
+
+    // A new path in the system temporary directory, outside any working directory.
+    temporary_file(): string {
+        var base = [env("TMPDIR"), env("TEMP"), "/tmp"].find((path) -> !path.trim().is_empty())
+
+        return fs.join(base, "dracarys-fake-cli-${uuid.v4()}.patch")
+    }
+}
+
+/// Fake AI CLI for the tests: applies the fixture patch to Selectors.cs in the
+/// working directory and exits with 0 (cli-success), or exits non-zero with a
+/// message and no change (cli-failure). Never touches a remote.
+export pipeline FakeCli {
+    /// Working directory with the monorepo at version A. Empty: the process working directory.
+    input dir: string = ""
+
+    /// cli-success applies the fixture patch; cli-failure fails without changes.
+    input mode: string = "cli-success"
+
+    var outcome = ""
+
+    output: { outcome }
+
+    step Apply {
+        FakeAiCli.require_mode(mode)
+
+        if (mode == "cli-failure") {
+            log("fake AI CLI: simulated failure (mode cli-failure)")
+            fail("fake AI CLI: simulated failure (mode cli-failure)")
+        }
+
+        self.outcome = FakeAiCli.apply(FakeAiCli.working_dir(dir))
+
+        log(FixturePatch.summary())
+    }
+}
