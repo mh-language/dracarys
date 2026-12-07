@@ -36,6 +36,8 @@ Nenhum diretamente. As entregas são pré-condição dos cenários EX, MO, CO, M
   - o código de saída é `0` em caso de sucesso.
 
   Os perfis em `profiles/<id>.json` declaram `os`, `os_version`, `architecture`, `runtime`, `sdk`, `build_tool`, `requires_desktop` e `dependencies`. (F03-E04)
+
+  Em 2026-12-06, o contrato ganhou o índice `dracarys.json` na raiz do monorepo, que lista as automações e os perfis com os seus caminhos (decisão do usuário). O monorepo de teste tem o seu índice, com as três automações e os cinco perfis, e o `build.mh` reescreve o índice nas variantes que acrescentam automações.
 - [x] **F03-T02** Escrever a automação `extract-orders` (Console, `net8.0`) com `Selectors.cs` idêntico ao da fixture na versão A:
   - lê `reference_date`;
   - lê a URL da aplicação em `DRACARYS_TARGET_URL`;

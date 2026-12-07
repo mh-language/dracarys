@@ -1,0 +1,218 @@
+// Tests of common/github.mh (F07-T01): the pure rules of the GitHub client and
+// its failures without a server. The calls to a real REST API (create, list by
+// label and state, labels, comments, 401 and 404) run against the FakeGitHub in
+// the E2E, src/tests/e2e/issues.test.mh, through tests/fixtures/github-issues.mh.
+import {GitHub, GitHubRepository, GitHubResponse} from "../github.mh"
+
+tool GitHubFixture {
+    // A repository whose token variable is not set in the test process.
+    repo(): GitHubRepository -> {api_url: "http://127.0.0.1:9/", repository: "owner-k9q2/repo-k9q2", credential: "DRACARYS_TEST_ABSENT_K9Q2_TOKEN", timeout: "2s"}
+
+    response(status: number, body: string): GitHubResponse {
+        var parsed = null
+
+        try {
+            parsed = json.parse(body)
+        } catch (e) {
+            parsed = null
+        }
+
+        return {status: status, body: body, json: parsed, error: ""}
+    }
+
+    // The message of a failure of check, or "" when it passes.
+    check_error(method: string, path: string, response: GitHubResponse): string {
+        try {
+            GitHub.check(method, path, response)
+
+            return ""
+        } catch (e) {
+            return "${e}"
+        }
+    }
+
+    issue_json(): any -> {
+        number: 7,
+        html_url: "https://github.invalid/owner-k9q2/repo-k9q2/issues/7",
+        title: "extract-orders fails with ELEMENT_NOT_FOUND",
+        body: "## Failure data",
+        state: "open",
+        labels: [{id: 1, name: "dracarys:fix"}, {id: 2, name: "triage"}]
+    }
+}
+
+test github {
+    describe the_url_joins_the_api_and_the_repository {
+        var repo = GitHubFixture.repo() with { api_url: " https://api.github.invalid/// " }
+
+        are_equal(GitHub.url(repo, "/issues"), "https://api.github.invalid/repos/owner-k9q2/repo-k9q2/issues")
+        are_equal(GitHub.path(repo, "/issues/7/comments"), "/repos/owner-k9q2/repo-k9q2/issues/7/comments")
+    }
+
+    describe a_repository_outside_owner_repo_and_an_empty_api_are_refused {
+        var messages = []
+
+        for (var name in ["owner", "owner/repo/extra", "../repo", "owner/", "/repo", "owner/re po"]) {
+            try {
+                GitHub.url(GitHubFixture.repo() with { repository: name }, "/issues")
+                messages = messages.append("accepted ${name}")
+            } catch (e) {
+                messages = messages.append("${e}".contains("GitHub: the repository must be owner/repo"))
+            }
+        }
+
+        are_equal(messages, [true, true, true, true, true, true])
+
+        var empty = ""
+
+        try {
+            GitHub.url(GitHubFixture.repo() with { api_url: " / " }, "/issues")
+        } catch (e) {
+            empty = "${e}"
+        }
+
+        is_true(empty.contains("GitHub: the API URL is empty"))
+    }
+
+    describe the_list_query_carries_state_labels_and_page {
+        are_equal(GitHub.list_query("open", ["dracarys:fix", "triage"], 2), {state: "open", per_page: "100", page: "2", labels: "dracarys:fix,triage"})
+        are_equal(GitHub.list_query("all", [], 1), {state: "all", per_page: "100", page: "1"})
+        are_equal([GitHub.per_page(), GitHub.max_pages()], [100, 50])
+    }
+
+    describe a_list_with_an_unknown_state_is_refused_before_any_call {
+        var message = ""
+
+        try {
+            GitHub.list_issues(GitHubFixture.repo(), "merged", ["dracarys:fix"])
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("GitHub: the state of an issue list must be open, closed or all"))
+    }
+
+    describe issue_numbers_and_labels_are_checked_before_they_go_in_a_path {
+        are_equal(GitHub.number_segment(42), "42")
+        are_equal(GitHub.label_segment("dracarys:fix"), "dracarys:fix")
+
+        var refused = []
+
+        for (var number in [0, -1, 1.5]) {
+            try {
+                GitHub.number_segment(number)
+            } catch (e) {
+                refused = refused.append("${e}".contains("an issue number must be a positive integer"))
+            }
+        }
+
+        for (var label in ["a b", "a/b", "", "a?b"]) {
+            try {
+                GitHub.label_segment(label)
+            } catch (e) {
+                refused = refused.append("${e}".contains("cannot go in a path"))
+            }
+        }
+
+        are_equal(refused, [true, true, true, true, true, true, true])
+    }
+
+    describe an_issue_is_read_with_its_label_names {
+        var issue = GitHub.issue_of(GitHubFixture.issue_json())
+
+        are_equal(issue, {number: 7, html_url: "https://github.invalid/owner-k9q2/repo-k9q2/issues/7", title: "extract-orders fails with ELEMENT_NOT_FOUND", body: "## Failure data", state: "open", labels: ["dracarys:fix", "triage"]})
+        are_equal(GitHub.issue_of({number: 8, body: null}).body, "")
+        are_equal(GitHub.label_names(["a", {name: "b"}, {name: ""}, {}]), ["a", "b"])
+
+        var message = ""
+
+        try {
+            GitHub.issue_of({message: "Not Found"})
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("GitHub: the response is not an issue"))
+    }
+
+    describe pull_requests_are_told_apart_from_issues {
+        is_true(GitHub.is_pull_request({number: 3, pull_request: {url: "u"}}))
+        is_false(GitHub.is_pull_request(GitHubFixture.issue_json()))
+        is_false(GitHub.is_pull_request("text"))
+    }
+
+    describe a_comment_is_read_with_its_author {
+        are_equal(GitHub.comment_of({id: 11, body: "b", user: {login: "dracarys-drogon"}}), {id: 11, body: "b", user: "dracarys-drogon"})
+        are_equal(GitHub.comment_of({id: 12}), {id: 12, body: "", user: ""})
+    }
+
+    describe a_2xx_passes_and_another_status_fails_with_the_code_and_the_message {
+        are_equal(GitHubFixture.check_error("POST", "/repos/o/r/issues", GitHubFixture.response(201, "{}")), "")
+        are_equal(GitHubFixture.check_error("GET", "/repos/o/r/issues", GitHubFixture.response(200, "[]")), "")
+
+        var not_found = GitHubFixture.check_error("GET", "/repos/o/r/issues/9", GitHubFixture.response(404, "{\"message\":\"Not Found\"}"))
+        var invalid = GitHubFixture.check_error("POST", "/repos/o/r/issues", GitHubFixture.response(422, "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"Issue\",\"field\":\"title\",\"code\":\"missing_field\"}]}"))
+        var plain = GitHubFixture.check_error("GET", "/repos/o/r/issues", GitHubFixture.response(503, "service unavailable"))
+        var empty = GitHubFixture.check_error("GET", "/repos/o/r/issues", GitHubFixture.response(500, ""))
+        var redirect = GitHubFixture.check_error("GET", "/repos/o/r/issues", GitHubFixture.response(301, ""))
+
+        is_true(not_found.contains("GitHub GET /repos/o/r/issues/9: HTTP 404: Not Found"))
+        is_true(invalid.contains("GitHub POST /repos/o/r/issues: HTTP 422: Validation Failed (title missing_field)"))
+        is_true(plain.contains("GitHub GET /repos/o/r/issues: HTTP 503: service unavailable"))
+        is_true(empty.contains("HTTP 500: no message"))
+        is_true(redirect.contains("HTTP 301"))
+    }
+
+    describe a_transport_failure_fails_with_the_method_and_the_path {
+        var response = {status: 0, body: "", json: null, error: "dial tcp 127.0.0.1:9: connection refused"}
+
+        is_true(GitHubFixture.check_error("GET", "/repos/o/r/issues", response).contains("GitHub GET /repos/o/r/issues: dial tcp 127.0.0.1:9: connection refused"))
+    }
+
+    // The exchange returns a transport failure as a value, without the token.
+    describe an_unreachable_api_comes_back_as_an_error_without_the_token {
+        var token = "tok_k9q2_github_never_shown"
+        var response = GitHub.exchange("GET", "http://127.0.0.1:9/repos/o/r/issues", token, "2s", {state: "open"}, null)
+
+        are_equal(response.status, 0)
+        is_false(response.error.is_empty())
+        is_false(response.error.contains(token))
+
+        var posted = GitHub.exchange("POST", "http://127.0.0.1:9/repos/o/r/issues", token, "2s", {}, {title: "t"})
+
+        is_false(posted.error.is_empty())
+        is_false(posted.error.contains(token))
+    }
+
+    describe an_unsupported_method_is_refused {
+        var response = GitHub.exchange("TRACE", "http://127.0.0.1:9/x", "t", "2s", {}, null)
+
+        is_true(response.error.contains("GitHub: unsupported method TRACE"))
+    }
+
+    // The token is read at the point of use: a missing one stops the call
+    // before any request, citing the variable.
+    describe a_missing_token_fails_citing_the_variable {
+        var messages = []
+
+        try {
+            GitHub.create_issue(GitHubFixture.repo(), "t", "b", ["dracarys:fix"])
+        } catch (e) {
+            messages = messages.append("${e}")
+        }
+
+        try {
+            GitHub.token(GitHubFixture.repo() with { credential: "" })
+        } catch (e) {
+            messages = messages.append("${e}")
+        }
+
+        are_equal(messages.size(), 2)
+        is_true(messages[0].contains("DRACARYS_TEST_ABSENT_K9Q2_TOKEN: missing"))
+        is_true(messages[1].contains("GitHub: the repository has no credential variable"))
+    }
+
+    describe the_headers_name_the_api_version {
+        are_equal(GitHub.headers(), {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "dracarys"})
+    }
+}

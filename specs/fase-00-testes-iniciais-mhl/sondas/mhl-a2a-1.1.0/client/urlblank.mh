@@ -1,0 +1,11 @@
+/// The url with a default and PROBE_URL unset.
+extension a2a Plain {
+    url: env("PROBE_URL", default: "")
+}
+
+workflow UrlBlank {
+    step Calls {
+        var b = Plain.send(skill: "Wait", wait: false, on_error: "result")
+        log("unset: kind=${b.kind} reason=${b?.reason} message=${b?.message}")
+    }
+}

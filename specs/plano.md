@@ -22,14 +22,14 @@ Os cenários de `cenarios-de-teste.md` com as fixtures de `fixtures-de-teste.md`
 ### Decisões do usuário
 1. **Escopo.** Tudo, em fases, e cada fase é verificada antes da próxima. A modalidade Windows é escrita aqui, mas só pode ser homologada em um host Windows real. A máquina de desenvolvimento é macOS arm64, com Docker, SDKs .NET 9, 10 e 11, git, gh, claude, codex e copilot.
 2. **Controle compartilhado.** É feito com refs atômicas `refs/dracarys/...` no próprio monorepo do GitHub. Não há infraestrutura nova.
-3. **Samwell Tarly.** Reutiliza o módulo de IA do Gendry, com credencial própria.
+3. **Samwell Tarly.** Reutiliza o módulo de IA do Gendry, com credencial própria. Porta para o .NET moderno no Linux as automações em .NET Framework, de qualquer versão, e em .NET anterior ao destino, e entrega a migração em um pull request para validação humana, sem release (decisão do usuário de 2026-12-06).
 4. **IA padrão.** Claude Code CLI (`claude -p`). Codex CLI, Copilot CLI, Anthropic Messages API e OpenAI Responses API são selecionáveis por variável de ambiente.
-5. **Runtime.** MHL **3.1.0**, já instalado em `~/.mhl/bin/mhl`, com o `mhl.data.sqlite` 1.0.1. O projeto começou no 3.0.0 e adotou o 3.1.0 em 2026-12-06, quando ele atendeu as seis solicitações da Fase 00. O fonte e o CHANGELOG estão em `~/dev/mhl-lang`.
-6. **`~/dev/dracarys-old` fica fora.** Nenhum código, achado ou modelo dele é usado. Tudo parte de `doc/` e das skills do MHL, copiadas em `.claude/skills/` (hoje as da 3.1.0).
+5. **Runtime.** MHL **3.2.0**, já instalado em `~/.mhl/bin/mhl`, com o `mhl.data.sqlite` 1.0.1. O projeto começou no 3.0.0, adotou o 3.1.0 em 2026-12-06, quando ele atendeu as seis solicitações da Fase 00, e o 3.2.0 em 2026-12-07, quando ele atendeu a solicitação 7. O fonte e o CHANGELOG estão em `~/dev/mhl-lang`.
+6. **`~/dev/dracarys-old` fica fora.** Nenhum código, achado ou modelo dele é usado. Tudo parte de `doc/` e das skills do MHL, copiadas em `.claude/skills/` (hoje as da 3.2.0).
 
-### Fatos do MHL 3.1.0 que moldam o desenho
-Fontes: skills em `~/dev/mhl-lang/skills/` e `CHANGELOG.md`, conferidas na Fase 00 e na verificação do 3.1.0 ([`doc/investigacao-mhl-3.md`](../doc/investigacao-mhl-3.md)). Os itens marcados com 3.1.0 mudaram nessa versão; os demais valem desde o 3.0.0.
-- **A2A e MCP.** Os clientes saíram do runtime e só funcionam com os pacotes `mhl.a2a` e `mhl.mcp`. Os agentes chamam o Raven por `http.post` JSON-RPC (`message/send` e `tasks/get`), sem pacote. O `mhl serve a2a` (`--addr`, `--token`/`MHL_SERVE_TOKEN`) não mudou. Ele não tem `--state-dir` nem limite de concorrência, não deduplica por `messageId` e perde as tarefas ao reiniciar (`-32001`). Desde a 3.1.0, `--principal-header` passa um cabeçalho para `context.principal`, mas confia em quem tiver o token, que é um só por servidor.
+### Fatos do MHL 3.2.0 que moldam o desenho
+Fontes: skills em `~/dev/mhl-lang/skills/` e `CHANGELOG.md`, conferidas na Fase 00 e nas verificações do 3.1.0 e do 3.2.0 ([`doc/investigacao-mhl-3.md`](../doc/investigacao-mhl-3.md)). Os itens marcados com 3.1.0 ou 3.2.0 mudaram nessa versão; os demais valem desde o 3.0.0.
+- **A2A e MCP.** Os clientes saíram do runtime e só funcionam com os pacotes `mhl.a2a` e `mhl.mcp`. Os agentes chamam o Raven por `http.post` JSON-RPC (`message/send` e `tasks/get`), sem pacote: o `mhl.a2a` 1.0.0 não envia `metadata.skill` nem `metadata.input`, espera a tarefa terminar e só expõe o erro como texto ([solicitação 8](../doc/solicitacoes-mhl/resolvidas/cliente-a2a.md)). O `mhl.a2a` 1.1.0, com o MHL 3.2.0, resolveu os três pontos, mas cada requisição tem prazo fixo de 60 s, e o `DROGON_HTTP_TIMEOUT` deixaria de valer ([solicitação 9](../doc/solicitacoes-mhl/timeout-do-cliente-a2a.md)). Até lá, o cliente próprio fica. Desde a 3.2.0, os ids `mhl.*` são reservados aos pacotes que o runtime lista, e o 3.2.0 lista a `packages-v1.1.1`: o 1.1.0 só se instala com `--allow-unofficial`. O `mhl serve a2a` (`--addr`, `--token`/`MHL_SERVE_TOKEN`) não mudou na chamada; desde a 3.2.0, a resposta traz a saída da skill também como parte `data`. Ele não tem `--state-dir` nem limite de concorrência, não deduplica por `messageId` e perde as tarefas ao reiniciar (`-32001`). Desde a 3.1.0, `--principal-header` passa um cabeçalho para `context.principal`, mas confia em quem tiver o token, que é um só por servidor.
 - **SQLite.** Vem do pacote `mhl.data.sqlite` **1.0.1**, da release `packages-v1.1.1`: `…/packages-v1.1.1/mhl-sql-sqlite.tar.gz#sha256=fd50dfc293de380b151d6f5a837fa0673baa44763d5b34efe3a31d45228dc03b`, conforme o `SHA256SUMS` publicado. A cópia em `~/dev/mhl-lang/src/mhl-packages/dist/release/` é um build local, com outro hash, e não é usada (F00-T08).
   - Cada declaração `extension data` tem a própria conexão, e um `path` calculado segue cada chamada (1.0.1). O 1.0.0 abria um único banco por processo (F01-T05; [solicitação](../doc/solicitacoes-mhl/resolvidas/sqlite-um-banco-por-processo.md), atendida). A declaração continua única, `Sqlite`, em `common/db.mh`: `Db.open(Agent.X)` escolhe o banco do agente, com o caminho lido de `<AGENT>_DB` no ponto de uso, e pode trocar de agente no mesmo processo. Nos testes, cada agente tem o próprio arquivo.
   - Métodos: `query`, `queryRow`, `queryValue`, `exec` e `execScript`. Só há escrita com `read_only: false`.
@@ -47,7 +47,7 @@ Fontes: skills em `~/dev/mhl-lang/skills/` e `CHANGELOG.md`, conferidas na Fase 
 - **Testes.** `Name.run` não aceita workflows `loop`, e os hooks não rodam sob `mhl test`.
 - **Argumentos de tool.** Vinculam por posição, e o lint não acusa troca de ordem.
 - **`git.rev_parse`.** Devolve o hash curto.
-- **`env()`.** Devolve `""` quando a variável está ausente. Com `sensitive: true` (3.1.0), o valor é mascarado em toda saída seguinte e o checkpoint guarda só a referência `env("NAME")`, qualquer que seja o nome. Sem isso, vale a regra automática por nome e tamanho (achado lateral da Fase 00).
+- **`env()`.** Devolve `""` quando a variável está ausente. Com `sensitive: true` (3.1.0), o valor é mascarado em toda saída seguinte e o checkpoint guarda só a referência `env("NAME")`, qualquer que seja o nome. Um valor em branco nunca é mascarado (3.2.0), e um valor curto é trocado onde quer que o texto apareça; em `command` e `args` de agente, o valor em branco é recusado como o ausente (3.2.0). Sem isso, vale a regra automática por nome e tamanho (achado lateral da Fase 00).
 - **`time.*`.** `time.format` e `time.parse` aceitam `zone:` com um nome IANA (3.1.0), com horário de verão e a base de fusos embutida no `mhl`. Fuso desconhecido, `""` e `"Local"` lançam. Sem `zone:`, tudo é UTC.
 - **Estado no checkpoint.** `var`, `mem` e entradas vão para o checkpoint. Credenciais nunca ficam em `var` nem em entradas de workflow servido.
 
@@ -95,18 +95,23 @@ src/
   api/Dracarys.Api/                 Minimal API .NET 11 (Microsoft.Data.Sqlite no banco do Drogon)
   api/Dracarys.Api.Tests/           xUnit + WebApplicationFactory
   agents/                           um projeto MHL (mhlproj.json); a extensão vem do bundle de deployment/extensions.pin.json
-    common/   config.mh variables.mh db.mh shell.mh git.mh github.mh reservations.mh clock.mh
-              a2a.mh deliveries.mh ai.mh automations.mh
-    tests/    support.mh, configs.mh, testes de processo (startup, schemas, variables) e fixtures/
-    drogon/   schema.sql validate.mh drogon.mh worker.mh enqueue.mh execution.mh triage.mh scheduler.mh versions.mh
-    raven/    schema.sql validate.mh sync.mh
-              a2a-drogon/RegisterIssue.mh  a2a-gendry/OpenPullRequest.mh  a2a-samwell/RegisterRelease.mh
-    gendry/   schema.sql validate.mh gendry.mh issue.mh fix.mh
-    samwell/  schema.sql validate.mh samwell.mh assessment.mh migration.mh publication.mh
-    operations/ verify.mh install-windows.mh uninstall-windows.mh package.mh
+    README.md índice: agente → entradas → quem roda cada uma
+    common/   config.mh variables.mh db.mh shell.mh git.mh tar.mh github.mh reservations.mh clock.mh
+              a2a.mh deliveries.mh ai.mh automations.mh       tests/
+    tests/    support.mh, configs.mh, testes entre agentes (startup, schemas, variables) e fixtures/
+    drogon/   README.md schema.sql worker.input.json  ▶ drogon.mh worker.mh validate.mh
+              lib/ execution.mh triage.mh versions.mh issues.mh       tests/
+    raven/    README.md schema.sql  ▶ sync.mh validate.mh
+              ▶ a2a-drogon/RegisterIssue.mh  a2a-gendry/OpenPullRequest.mh  a2a-samwell/OpenPullRequest.mh
+              lib/ sync-tools.mh       tests/
+    gendry/   README.md schema.sql  ▶ gendry.mh validate.mh
+              lib/ issue.mh fix.mh       tests/
+    samwell/  README.md schema.sql  ▶ samwell.mh validate.mh
+              lib/ cycle.mh selection.mh assessment.mh migration.mh verification.mh publication.mh history.mh   tests/
+    operations/ ▶ verify.mh install-windows.mh uninstall-windows.mh package.mh
   deployment/
     extensions.pin.json
-    docker/Dockerfile compose.yml templates/<agent>.env.template templates/drogon.crontab.template
+    docker/Dockerfile compose.yml templates/<agent>.env.template
     windows/templates/<agent>.env.template
     manifest.json
   tests/                            dublês (ferramental de teste, fora da regra "código próprio em MHL")
@@ -116,20 +121,25 @@ src/
     fake-ai/                        CLI simulado em MHL (`mhl run fake-cli.mh`)
     e2e/compose.test.yml + *.test.mh   cenários dirigidos por HTTP, um `describe` por ID de cenário
 ```
-A preparação do repositório já criou na raiz: `.claude/skills/` com as skills do MHL (3.0.0, atualizadas para a 3.1.0 em 2026-12-06), copiadas de `~/dev/mhl-lang/skills` (os links da `solucao.md` apontam para ela), `.claude/agents/`, `AGENTS.md`, `CLAUDE.md` e `.gitignore`.
+Na raiz de cada agente ficam só as entradas (▶, os arquivos que `mhl run` ou `mhl serve` inicia), o `schema.sql` e um `README.md` que diz quem roda cada entrada. As tools ficam em `lib/`, e os testes em `tests/` (decisão do usuário de 2026-12-06). Os caminhos dos serviços não mudam, porque as entradas continuam na raiz.
+
+A preparação do repositório já criou na raiz: `.claude/skills/` com as skills do MHL (3.0.0, atualizadas para a 3.1.0 em 2026-12-06 e para a 3.2.0 em 2026-12-07), copiadas de `~/dev/mhl-lang/skills` (os links da `solucao.md` apontam para ela), `.claude/agents/`, `AGENTS.md`, `CLAUDE.md` e `.gitignore`.
 
 ### Contratos internos
 - **Catálogo do monorepo.**
-  - Cada automação tem um manifesto em `automations/<id>/dracarys.json`. Ele declara o id, o perfil, o projeto, o tipo, o modelo de argumentos e o modo de resultado.
-  - Os perfis ficam em `profiles/<id>.json`.
+  - A raiz do monorepo tem o índice `dracarys.json`, com `automations` (id → caminho do manifesto) e `profiles` (id → caminho do perfil). Só o que o índice lista entra no catálogo (decisão do usuário de 2026-12-06).
+  - Cada automação tem um manifesto `dracarys.json` na sua pasta, que pode ficar em qualquer lugar do monorepo. Ele declara o id (igual ao id do índice), o perfil, o projeto (relativo à pasta do manifesto), o tipo, o modelo de argumentos e o modo de resultado. O monorepo de teste usa `automations/<id>/dracarys.json` e `profiles/<id>.json`.
+  - O id do perfil é a chave no índice.
+  - Um manifesto ou um perfil ausente ou inválido afeta só aquela automação ou aquele perfil. Uma versão sem índice, ou com o índice inválido, não carrega catálogo: o Drogon mantém o anterior e registra o erro.
   - A instância habilita subconjuntos por env.
-  - O Drogon grava `automation` e `profile` no próprio banco, e a API usa essas tabelas para responder 404, 409 e 422. A API devolve 503 enquanto o catálogo não foi carregado.
+  - O Drogon grava `automation` e `profile` no próprio banco, e a API usa essas tabelas para responder 404, 409 e 422. A API devolve 503 enquanto nenhum catálogo foi carregado.
+  - O processo de execução acha a pasta da automação e o perfil pelo índice da versão fixada e materializa só o índice, a pasta e os perfis listados.
 - **Contrato da automação.** Parâmetros e resultado passam por arquivos: `--dracarys-parameters <file>` e `--dracarys-result <file>`. O resultado traz `summary`, `data` e `failure.code` e vem junto do código de saída.
   - A automação é compilada uma vez por comando, fora do timeout da tentativa, e roda com `dotnet <dll>`.
 - **Versões.**
   - O Raven mantém o clone e publica a versão disponível em refs locais (`git update-ref refs/dracarys/available`), que são atômicas.
-  - As releases de migração consumidas ficam em `refs/dracarys/catalog/<automation>/<version>`.
-  - O Drogon fixa o SHA ao reservar o comando e materializa a versão com `git archive` + `tar` em `work/<command>/`. Assim, as execuções em andamento continuam na versão com que começaram.
+  - O Drogon fixa o SHA no início do processo de execução, logo depois da reserva, e materializa a versão com `git archive` + `bsdtar` em `work/<command>/`. Assim, as execuções em andamento continuam na versão com que começaram.
+  - O programa de extração é o `bsdtar`, que no Windows se chama `tar.exe` (decisão do usuário de 2026-12-06). O GNU tar do Ubuntu 26.04 falha sob o Rosetta, e a imagem E2E `linux/amd64` roda emulada no Mac.
   - As candidatas do Gendry chegam como `candidates/<id>.tar`, em volume compartilhado e imutável, pelo mesmo caminho.
 - **Drogon.**
   - Reserva os comandos de forma atômica: `UPDATE … SET status='running', reserved_until=? WHERE id IN (SELECT … pending AND automation_id IN json_each(?) … LIMIT max(0, ? - <running com prazo válido>)) RETURNING *`.
@@ -138,21 +148,13 @@ A preparação do repositório já criou na raiz: `.claude/skills/` com as skill
   - Cada tentativa tem sua linha e respeita o máximo de tentativas.
   - As listas `retry` e `open_issue` por código de falha vêm da configuração.
   - Sem versão disponível (MO-05), o comando continua `pending`.
-- **Agendamento.** É do sistema operacional (decisão do usuário de 2026-12-05), mas o disparo só enfileira (decisão de 2026-12-06):
-  - no Linux, o `supercronic` roda no serviço `drogon-scheduler`, com o crontab montado por configuração (`CRON_TZ=<time_zone>`);
-  - no Windows, as tarefas do Agendador de Tarefas cumprem o mesmo papel.
-
-  Cada linha agendada roda `drogon/enqueue.mh --input automation=<id>`. O script grava um comando `scheduled` e sai, e o Drogon contínuo o executa. A gravação:
-  - usa `schedule_key = <automation>@<YYYY-MM-DDTHH:MM local>`, por `INSERT … ON CONFLICT DO NOTHING`;
-  - só acontece com `DROGON_SCHEDULER_ENABLED=true`.
-
-  O marcador `{local_date}` dos parâmetros usa `DROGON_TIME_ZONE`. Um disparo perdido com o serviço parado não é recuperado.
-  - `clock.mh` converte para o fuso com `time.format(…, zone:)` e valida o fuso pela própria conversão, igual no Linux, no macOS e no Windows. Antes do 3.1.0, usava `date` com `TZ` e `pwsh` 7 (F00-T14; [solicitação](../doc/solicitacoes-mhl/resolvidas/fuso-horario.md), atendida).
+- **Sem agendamento.** O Dracarys não agenda execuções (decisão do usuário de 2026-12-06, que substitui o agendamento pelo sistema operacional de 2026-12-05 e o disparo que só enfileirava). O Drogon executa só o que a API grava: comandos `manual`, de `POST /v1/executions`, e `validation`. Quem precisa de um horário usa um agendador externo que chama a API pelo gateway (cron no Linux, Agendador de Tarefas no Windows), com uma `Idempotency-Key` por horário e os parâmetros calculados por ele. É orientação do `INSTALL.md` (F10-T06), sem código do Dracarys: não há `enqueue.mh`, serviço `drogon-scheduler`, `supercronic`, crontab, origem `scheduled` nem `schedule_key`.
+- **Relógio.** `clock.mh` converte para o fuso com `time.format(…, zone:)` e valida o fuso pela própria conversão, igual no Linux, no macOS e no Windows; serve ao ciclo diário do Samwell. Antes do 3.1.0, usava `date` com `TZ` e `pwsh` 7 (F00-T14; [solicitação](../doc/solicitacoes-mhl/resolvidas/fuso-horario.md), atendida).
   - `DRACARYS_CLOCK_OFFSET` desloca o relógio, só para testes.
-- **GitHub.** `github.mh` cobre cerca de dez endpoints REST com `GITHUB_API_URL` configurável: issues, labels, PRs, refs de branch e releases.
+- **GitHub.** `github.mh` cobre cerca de dez endpoints REST com `GITHUB_API_URL` configurável: issues, labels, PRs e refs de branch.
   - Os estados da issue são labels: `dracarys:fix`, `dracarys:in-progress` e `dracarys:in-review`.
   - Antes de abrir uma issue (EX-09), o Drogon procura as issues abertas com a label e o mesmo `execution_id`.
-  - Antes de criar uma release (MI-05), o Samwell procura a release pela tag.
+  - Antes de selecionar uma automação, o Samwell lista os PRs de migração dela: um PR aberto, ou fechado sem merge no commit de origem atual, a deixa fora da seleção (MI-09).
 - **Reservas por refs** (`reservations.mh`).
   - A criação é atômica: `git push --force-with-lease=<ref>: origin <sha>:<ref>`.
   - O conteúdo é um `commit-tree` da árvore vazia, com JSON na mensagem: instância, momento e estado.
@@ -171,7 +173,7 @@ A preparação do repositório já criou na raiz: `.claude/skills/` com as skill
   - Respostas possíveis:
     - `RegisterIssue` devolve `registered`.
     - `OpenPullRequest` devolve `opened` (número e URL) ou `revalidate`, quando a branch mudou (MO-08). A unicidade vem do 422 do GitHub, seguido da busca do PR existente (MO-07).
-    - `RegisterRelease` devolve `pending` até o loop do Raven sincronizar a release e `consumed` depois.
+    - Toda skill do Raven devolve `retry` (com `reason`) numa falha passageira, como o banco ocupado. A entrega volta a `pending` e é reenviada com o mesmo id; `failed` e `rejected` são recusas definitivas (F07-T11).
 - **IA** (`ai.mh`). Há agentes `cli/claude-code`, `codex` e `copilot`, com `cwd` da branch de trabalho e `timeout:` vindo de env. O modo API usa `http.post` na Anthropic Messages ou na OpenAI Responses.
   - O patch é gravado em arquivo e aplicado com `git apply`.
   - O fornecedor, o modo e o modelo vêm de env.
@@ -181,10 +183,10 @@ A preparação do repositório já criou na raiz: `.claude/skills/` com as skill
 - **Implantação Linux.**
   - O Dockerfile tem o argumento obrigatório `DRACARYS_DOTNET_SDK_VERSION`. Sem ele, o build para com uma mensagem que cita o nome.
   - O argumento `DRACARYS_DOTNET_RUNTIMES` lista os runtimes dos perfis.
-  - A imagem leva o runtime ASP.NET Core 11, o `mhl` 3.1.0 conferido, as extensões em bundle, git, `coreutils`, `tzdata` (para o `CRON_TZ` do `supercronic`; o `mhl` tem a própria base de fusos), o `supercronic` conferido por sha256 e os CLIs de IA. O `.dockerignore` exclui `.mhl/`.
+  - A imagem leva o runtime ASP.NET Core 11, o `mhl` 3.2.0 conferido, as extensões em bundle, git, `bsdtar` (`libarchive-tools`), `coreutils`, `tzdata` (os fusos do sistema que as automações .NET leem; o `mhl` tem a própria base de fusos) e os CLIs de IA. O `.dockerignore` exclui `.mhl/`.
   - O manifesto registra as versões instaladas.
-  - O compose tem um serviço por processo, todos da mesma imagem e com o mesmo volume: api, drogon, drogon-scheduler, raven-sync, os três raven-a2a, gendry e samwell, além dos serviços `validate-*`. O serviço `drogon` roda o loop contínuo, com `init: true` para recolher os processos de execução. O `drogon-scheduler` roda o `supercronic` com o crontab montado por configuração.
-- **Implantação Windows.** `install-windows.mh` usa `schtasks`: na inicialização para os agentes em segundo plano e, para o Drogon, uma tarefa no logon da sessão dedicada, que roda o loop contínuo, e uma tarefa por linha agendada, que roda `drogon/enqueue.mh`. A API sobe com `UseWindowsService()`. Os perfis e os runtimes também ficam configurados.
+  - O compose tem um serviço por processo, todos da mesma imagem e com o mesmo volume: api, drogon, raven-sync, os três raven-a2a, gendry e samwell, além dos serviços `validate-*`. O serviço `drogon` roda o loop contínuo, com `init: true` para recolher os processos de execução.
+- **Implantação Windows.** `install-windows.mh` usa `schtasks`: na inicialização para os agentes em segundo plano e, para o Drogon, uma tarefa no logon da sessão dedicada, que roda o loop contínuo. Não há tarefa de execução agendada. A API sobe com `UseWindowsService()`. Os perfis e os runtimes também ficam configurados.
 - **Pacote.** `package.mh` gera `dracarys-<version>.zip` com a imagem (`docker save`), o compose, o instalador Windows, os modelos de variáveis, o manifesto e as instruções.
 
 ## Fases
@@ -198,13 +200,13 @@ Cada fase termina com `mhl lint src/agents` limpo, `mhl test` passando, a verifi
 | 2. API | Os 3 endpoints do OpenAPI, idempotência com hash do corpo, Problem Details com `code` e erros 404, 409, 422 e 503 | Exemplos HTTP das fixtures (202 e repetição; 409 `IDEMPOTENCY_CONFLICT`) | `dotnet test src/Dracarys.slnx --filter "FullyQualifiedName~Dracarys.Api"` |
 | 3. Dublês de teste | FakeGitHub, FakeTargetApp, automações A, B e auditoria em .NET 8 e o construtor do monorepo de teste | — | `dotnet test src/tests` |
 | 4. Sincronização no Raven | Clone, fetch, pull, refs de disponibilidade, retentativa e registro das falhas | MO-01, MO-02, MO-04, MO-05, MO-06 | `mhl test src/agents/raven` e E2E com git over HTTP e falhas injetadas |
-| 5. Execução no Drogon | Catálogo, reserva atômica, materialização, compilação, execução, tentativas, timeout, simultaneidade e classificação | EX-01, EX-05, EX-06, EX-07, EX-08, EX-10, MO-03, IN-02 | `docker compose -f src/tests/e2e/compose.test.yml up -d --build && mhl test src/tests/e2e` |
-| 6. Agendamento pelo SO | Sonda do `supercronic`, disparo agendado idempotente por chave, modelo de crontab | EX-03, EX-04 | `mhl test` da regra pura, `supercronic -test` e E2E com `enqueue.mh` rodado como o crontab faria |
+| 5. Execução no Drogon | Catálogo, reserva atômica, materialização, compilação, execução, tentativas, timeout, simultaneidade e classificação | EX-01, EX-05, EX-06, EX-07, EX-08, EX-10, MO-03, IN-02 | `docker compose -f src/tests/e2e/compose.test.yml up -d --build && mhl test src/tests/e2e/execution.test.mh`, com um stack novo (`down -v` antes) |
+| 6. Agendamento pelo SO (**removida** em 2026-12-06) | — (o Dracarys não agenda execuções; um agendador externo chama a API) | — (EX-03 e EX-04 removidos) | — |
 | 7. Issues e A2A | Abertura de issue sem duplicidade, entregas pendentes e `RegisterIssue` | EX-09 | E2E |
 | 8. Gendry | Parser da issue, reserva por ref, branch, IA CLI e API, validação pela API interna, push, `OpenPullRequest`, labels e recuperação | CO-01 a CO-10, MO-07, MO-08, IN-01 | E2E com o CLI simulado e a API simulada. Uma corrida de duas instâncias para CO-02. |
-| 9. Samwell e consumo de releases | Reserva do dia, seleção, avaliação, migração por IA, validação, tag e release idempotentes, histórico e `RegisterRelease` com catálogo | MI-01, MI-04, MI-05, MI-07 | E2E com relógio, duas instâncias e reinício |
+| 9. Samwell | Reserva do dia, seleção das automações legadas, avaliação, porte por IA para o Linux, verificação (compilação, testes e CA1416), branch de migração e `OpenPullRequest`, histórico | MI-01 a MI-09 | E2E com relógio, duas instâncias, reinício e merge do PR no FakeGitHub |
 | 10. Empacotamento Linux | Dockerfile, compose de produção, modelos de variáveis, `verify.mh` e `package.mh` | IN-07, IN-08, IN-03 (Linux local) | `docker build` sem o argumento falha e cita `DRACARYS_DOTNET_SDK_VERSION`. Com SDK 10 e uma automação net10, a imagem compila e executa. `mhl run src/agents/operations/package.mh` gera o zip. |
-| 11. Windows (escrito, sem homologação) | `install-windows.mh`, Drogon na sessão de desktop, automação Windows Forms de teste e modelos Windows | EX-02, IN-05, MI-02, MI-03, MI-06 e IN-03 Windows ficam pendentes de host Windows | `mhl lint`. A homologação fica documentada. |
+| 11. Windows (escrito, sem homologação) | `install-windows.mh`, Drogon na sessão de desktop, automação Windows Forms de teste e modelos Windows | EX-02, IN-05 e IN-03 Windows ficam pendentes de host Windows | `mhl lint`. A homologação fica documentada. |
 
 Pendentes por dependência externa:
 - IN-06 precisa de tokens reais do GitHub;
@@ -251,7 +253,7 @@ As decisões entram na `solucao.md`, com mudanças mínimas, em uma seção "Dec
 - Raven com A2A por remetente;
 - credencial de IA do Samwell nas credenciais mínimas;
 - IA padrão Claude Code;
-- agendamento pelo sistema operacional, que só enfileira, com o Drogon contínuo e um processo de execução por comando;
+- sem agendamento (um agendador externo chama a API), com o Drogon contínuo e um processo de execução por comando;
 - contrato da automação por arquivos;
 - dublês de teste em C# como ferramental;
 - compose com um serviço por processo a partir de uma única imagem.
@@ -262,12 +264,12 @@ As limitações do MHL vão para `doc/solicitacoes-mhl/`, no formato que a `solu
 - controle do ambiente do processo filho;
 - resultado por comando quando um item do `cmd.exec_all` estoura o timeout.
 
-As quatro foram escritas na Fase 00 (F00-T16), e mais duas depois: um banco por processo no SQLite e mascaramento de segredos. As seis foram resolvidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1 e estão em `doc/solicitacoes-mhl/resolvidas/`. O controle do que foi aberto e resolvido é o [`README.md`](../doc/solicitacoes-mhl/README.md) da pasta.
+As quatro foram escritas na Fase 00 (F00-T16), e mais duas depois: um banco por processo no SQLite e mascaramento de segredos. As seis foram resolvidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1 e estão em `doc/solicitacoes-mhl/resolvidas/`. Depois vieram o mascaramento de valor em branco, resolvido no MHL 3.2.0, o cliente `mhl.a2a`, resolvido no `mhl.a2a` 1.1.0, e o timeout do cliente `mhl.a2a`, aberto em 2026-12-07. O controle do que foi aberto e resolvido é o [`README.md`](../doc/solicitacoes-mhl/README.md) da pasta.
 
 ## Verificação de ponta a ponta (final)
 1. `mhl lint src/agents` imprime `No problems found.`, e `mhl test src/agents` sai com 0.
 2. `dotnet test src/Dracarys.slnx` passa (API e dublês).
-3. `docker compose -f src/tests/e2e/compose.test.yml up -d --build` sobe o stack com FakeGitHub e FakeTargetApp. Em seguida, `mhl test src/tests/e2e` roda os cenários EX, MO, CO, MI e IN cobertos. A imagem é construída em `linux/amd64` para casar com o perfil `linux-dotnet8-x64` das fixtures.
+3. `docker compose -f src/tests/e2e/compose.test.yml up -d --build` sobe o stack com FakeGitHub e FakeTargetApp, sempre depois de um `down -v`. Em seguida, `mhl test` roda cada suíte de cenários (EX, MO, CO, MI e IN) cobertos. O `sync.test.mh` roda à parte, só com o `fake-github` no ar, porque as falhas injetadas no FakeGitHub são globais e o `raven-sync` do stack as consumiria (ver o cabeçalho do `compose.test.yml`). A imagem é construída em `linux/amd64` para casar com o perfil `linux-dotnet8-x64` das fixtures.
 4. O fluxo IN-01 é conferido à mão: execução que falha (layout alterado) → issue no FakeGitHub → PR #100 aberto pelo Raven → label Em revisão.
 5. `docker build` sem `DRACARYS_DOTNET_SDK_VERSION` falha com a mensagem. `package.mh` gera `dracarys-<version>.zip`, e a verificação inicial (`verify.mh`) passa no stack local.
 6. O relatório final lista os cenários pendentes e o motivo de cada um: Windows, tokens reais do GitHub e EC2.

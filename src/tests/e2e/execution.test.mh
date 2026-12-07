@@ -1,0 +1,792 @@
+// E2E scenarios of Drogon's execution (F05-T11, F05-E08): EX-01, EX-05, EX-06,
+// EX-07, EX-08, EX-10 and MO-03 of doc/cenarios-de-teste.md and the re-execution
+// part of IN-02, with the fixtures of doc/fixtures-de-teste.md. Operations is the
+// test: it sends commands and reads results over HTTP, through the nginx gateway
+// of compose.test.yml. Run from the repository root, on a fresh stack each time:
+//
+//     docker compose -f src/tests/e2e/compose.test.yml down -v
+//     docker compose -f src/tests/e2e/compose.test.yml up -d --build
+//     mhl test src/tests/e2e/execution.test.mh
+//     docker compose -f src/tests/e2e/compose.test.yml down -v
+//
+// - One stack per run. The describes run in order, and the remote's main only
+//   moves forward: A (prepare-monorepo) until MO-03, which moves it to B; the
+//   re-execution of IN-02 runs on B; EX-06 pushes a commit C, child of B. The
+//   Raven follows main with pull --ff-only and never goes back, so a second run
+//   needs `down -v` and `up` again. A describe that checks a version first
+//   checks where drogon's catalog is, and says so when it is elsewhere.
+// - Drogon's policy is the fixture's (compose.test.yml) for EX-01, EX-05, EX-08,
+//   EX-10 and the first part of IN-02. EX-07, MO-03 and the re-execution of
+//   IN-02 run with DROGON_ATTEMPT_TIMEOUT=30s (fixture: the barrier raises the
+//   timeout to 30 s). EX-06 runs with 2 s again and with extract-orders-audit and
+//   the profile linux-dotnet7-x64 enabled (DROGON_ENABLED_AUTOMATIONS,
+//   DROGON_ENABLED_PROFILES). ExecutionE2e.configure recreates only the drogon
+//   service (`up -d --force-recreate --no-deps drogon`, with the four values in
+//   the environment) when its policy differs, and only with no command running.
+// - IN-02: the execution that fails on A has the Idempotency-Key
+//   e2e-in-02-before-the-fix. After the fix, the same key and body give that
+//   execution back (openapi.yaml, IdempotencyKey), and its state must not change.
+//   Since Phase 07 the failure on A is fixable and Drogon opens its issue: the
+//   first part waits for result.issue_url, so the second reads a result that no
+//   longer changes. The issues scenarios themselves are in issues.test.mh.
+// - EX-06: commit C adds profiles/linux-dotnet7-x64.json (Microsoft.NETCore.App
+//   7.0; the image has 8.0, 10.0 and 11.0) and points extract-orders-audit at it.
+//   It is made on the host, in a clone of the bare repository, and pushed to main.
+// - What the API does not return (failure_class, the attempt rows, the catalog
+//   commit, the enabled automations, the running count) is read inside the drogon
+//   container by agents/tests/fixtures/drogon-commands.mh, which also writes the
+//   pending extract-orders-audit command of EX-05 (the API of this instance
+//   refuses that automation).
+// - The FakeTargetApp's layout, mode and barrier go through its /_control on
+//   127.0.0.1:FAKE_TARGET_APP_PORT; each describe starts it from reset.
+// - No git fault is injected here. sync.test.mh injects them and needs only
+//   fake-github up: run it before `up` of the whole stack or after `down -v`,
+//   never with raven-sync up (compose.test.yml).
+import {TestSupport} from "../../agents/tests/support.mh"
+import {Shell} from "../../agents/common/shell.mh"
+
+export tool ExecutionE2e {
+    repo_root(): string -> fs.join(TestSupport.agents_root(), "..", "..")
+
+    compose_file(): string -> fs.join(self.repo_root(), "src", "tests", "e2e", "compose.test.yml")
+
+    gateway(): string -> "http://127.0.0.1:${env("E2E_GATEWAY_PORT", "18000")}"
+
+    target(): string -> "http://127.0.0.1:${env("FAKE_TARGET_APP_PORT", "18081")}"
+
+    github(): string -> "http://127.0.0.1:${env("FAKE_GITHUB_PORT", "18080")}"
+
+    repos_dir(): string {
+        var configured = env("FAKE_GITHUB_REPOS_DIR").trim()
+
+        return if (configured.is_empty()) fs.join(self.repo_root(), "src", "tests", "e2e", "repos") else configured
+    }
+
+    bare(): string -> fs.join(self.repos_dir(), "e2e", "monorepo.git")
+
+    // fixture.json of prepare-monorepo: {a: {ref, sha}, b: {ref, sha}, variant}.
+    fixture(): any -> json.parse(fs.read(fs.join(self.bare(), "fixture.json")))
+
+    // The result data of extract-orders for each date of the fixture.
+    data_of(date: string): any -> if (date == "2026-12-02") {order_ids: ["P-1003"], total_orders: 1, total_amount_cents: 4000} else {order_ids: ["P-1001", "P-1002"], total_orders: 2, total_amount_cents: 20000}
+
+    in_02_key(): string -> "e2e-in-02-before-the-fix"
+
+    // Drogon's settings that the scenarios change; the others stay as in
+    // compose.test.yml. automations is in the order of the catalog (by id).
+    policy(): any -> {attempt_timeout: "2s", max_concurrent: "1", automations: "extract-orders", profiles: "linux-dotnet8-x64"}
+
+    barrier_policy(): any -> self.policy() with {attempt_timeout: "30s"}
+
+    ex_06_policy(): any -> self.policy() with {automations: "extract-orders,extract-orders-audit", profiles: "linux-dotnet8-x64,linux-dotnet7-x64"}
+
+    compose(args: string[]): any -> Shell.must_run(["docker", "compose", "-f", self.compose_file(), ...args], {cwd: self.repo_root(), timeout: "300s"})
+
+    // --- Stack -------------------------------------------------------------
+
+    is_up(): bool {
+        try {
+            var api = http.get(url: "${self.gateway()}/v1/executions/00000000-0000-7000-8000-000000000000", timeout: 5s)
+            var app = http.get(url: "${self.target()}/_control/state", timeout: 5s)
+
+            return api.status == 404 && app.ok
+        } catch (e) {
+            return false
+        }
+    }
+
+    has_catalog(): bool {
+        try {
+            return self.db([]).catalog != null
+        } catch (e) {
+            return false
+        }
+    }
+
+    // Waits up to 180 s for the gateway, the FakeTargetApp and a catalog loaded by drogon.
+    ready(): bool {
+        var started = time.now()
+
+        while (!(self.is_up() && self.has_catalog()) && time.diff(time.now(), started) < 180) {
+            time.sleep(1s)
+        }
+
+        if (!(self.is_up() && self.has_catalog())) {
+            fail("the E2E stack is not ready (gateway ${self.gateway()}, FakeTargetApp ${self.target()}, drogon's catalog): docker compose -f src/tests/e2e/compose.test.yml up -d --build")
+        }
+
+        return true
+    }
+
+    // --- Drogon's database, read by tests/fixtures/drogon-commands.mh ---------
+
+    fixture_argv(inputs: string[]): string[] -> ["exec", "-T", "drogon", "mhl", "run", "/opt/dracarys/agents/tests/fixtures/drogon-commands.mh", "--env-file", "/dev/null", "--state-dir", "/tmp/drogon-commands", ...inputs]
+
+    // {catalog, enabled, running, commands, attempts} for the given command ids.
+    db(ids: string[]): any -> self.parse_dump(self.compose(self.fixture_argv(["--input", "ids=${ids.join(",")}"])))
+
+    // Writes a pending manual command for the automation, then reads it back.
+    insert_pending(id: string, automation: string): any -> self.parse_dump(self.compose(self.fixture_argv(["--input", "ids=${id}", "--input", "insert_id=${id}", "--input", "insert_automation=${automation}"])))
+
+    parse_dump(result: any): any {
+        var lines = "${result.stdout}\n${result.stderr}".split("\n").filter((line) -> line.contains("drogon: {"))
+
+        if (lines.is_empty()) {
+            fail("drogon-commands.mh printed no dump: ${result.stdout} ${result.stderr}")
+        }
+
+        return json.parse(lines[0].split("drogon: ")[1..].join("drogon: "))
+    }
+
+    command_of(dump: any, id: string): any -> dump.commands.find((row) -> row.id == id)
+
+    statuses(dump: any, ids: string[]): any[] -> ids.map((id) -> dump.commands.find((row) -> row.id == id)?.status)
+
+    all_terminal(dump: any, ids: string[]): bool -> self.statuses(dump, ids).all((status) -> status == "succeeded" || status == "failed")
+
+    // The attempt rows of a command, without the times and the messages.
+    attempts_of(dump: any, id: string): any[] -> dump.attempts.filter((row) -> row.command_id == id).map((row) -> {number: row.number, outcome: row.outcome, failure_code: row.failure_code})
+
+    attempt_row(dump: any, id: string, number: number): any -> dump.attempts.find((row) -> row.command_id == id && row.number == number)
+
+    // Reads the execution every 500 ms until its result has issue_url (Phase 07).
+    wait_issue_url(id: string, limit: number): any {
+        var started = time.now()
+        var execution = self.get(id)
+
+        while (execution?.result?.issue_url == null && time.diff(time.now(), started) < limit) {
+            time.sleep(500ms)
+            execution = self.get(id)
+        }
+
+        if (execution?.result?.issue_url == null) {
+            fail("execution ${id}: no result.issue_url after ${limit} s: ${json.stringify(execution)}")
+        }
+
+        return execution
+    }
+
+    // Waits for the triage of a terminal command (the loop's next iteration).
+    wait_classified(id: string, limit: number): any {
+        var started = time.now()
+        var dump = self.db([id])
+
+        while (self.command_of(dump, id)?.failure_class == null && time.diff(time.now(), started) < limit) {
+            time.sleep(1s)
+            dump = self.db([id])
+        }
+
+        return dump
+    }
+
+    // count dumps, one per second: the running count and the status of each id.
+    sample(ids: string[], count: number): any[] {
+        var samples = []
+        var n = 0
+
+        while (n < count) {
+            var dump = self.db(ids)
+
+            samples.append({running: dump.running, statuses: self.statuses(dump, ids)})
+            time.sleep(1s)
+            n = n + 1
+        }
+
+        return samples
+    }
+
+    // Reads the database until every id is terminal; returns the last dump and
+    // the largest running count seen.
+    watch(ids: string[], limit: number): any {
+        var started = time.now()
+        var dump = self.db(ids)
+        var most = dump.running
+
+        while (!self.all_terminal(dump, ids) && time.diff(time.now(), started) < limit) {
+            time.sleep(500ms)
+            dump = self.db(ids)
+
+            if (dump.running > most) {
+                most = dump.running
+            }
+        }
+
+        if (!self.all_terminal(dump, ids)) {
+            fail("commands not terminal after ${limit} s: ${json.stringify(dump.commands)}")
+        }
+
+        return {max_running: most, dump: dump}
+    }
+
+    // Waits until no command is running: a recreation would kill its process.
+    wait_idle(limit: number): bool {
+        var started = time.now()
+        var running = self.db([]).running
+
+        while (running != 0 && time.diff(time.now(), started) < limit) {
+            time.sleep(1s)
+            running = self.db([]).running
+        }
+
+        if (running != 0) {
+            fail("drogon still has ${running} running command(s) after ${limit} s")
+        }
+
+        return true
+    }
+
+    // Waits for raven-sync to make sha available and for drogon to load its catalog.
+    wait_catalog(sha: string, limit: number): any {
+        var started = time.now()
+        var dump = self.db([])
+
+        while (dump.catalog != sha && time.diff(time.now(), started) < limit) {
+            time.sleep(1s)
+            dump = self.db([])
+        }
+
+        if (dump.catalog != sha) {
+            fail("drogon's catalog is at ${dump.catalog}, not at ${sha}, after ${limit} s")
+        }
+
+        return dump
+    }
+
+    require_catalog(sha: string, name: string): any {
+        var dump = self.db([])
+
+        if (dump.catalog != sha) {
+            fail("drogon's catalog is at ${dump.catalog}, not at ${name} (${sha}): run the whole suite on a fresh stack (down -v, then up -d --build)")
+        }
+
+        return dump
+    }
+
+    // --- Drogon's policy -----------------------------------------------------
+
+    settings(): any {
+        var lines = self.compose(["exec", "-T", "drogon", "printenv", "DROGON_ATTEMPT_TIMEOUT", "DROGON_MAX_CONCURRENT", "DROGON_ENABLED_AUTOMATIONS", "DROGON_ENABLED_PROFILES"]).stdout.trim().split("\n").map((line) -> line.trim())
+
+        return {attempt_timeout: lines[0], max_concurrent: lines[1], automations: lines[2], profiles: lines[3]}
+    }
+
+    // The running drogon has the policy, and its catalog enables policy.automations.
+    has_policy(policy: any): bool {
+        try {
+            return self.settings().deep_equal(policy) && self.db([]).enabled.join(",") == policy.automations
+        } catch (e) {
+            return false
+        }
+    }
+
+    configure(policy: any): bool {
+        if (self.has_policy(policy)) {
+            return false
+        }
+
+        self.wait_idle(300)
+
+        var variables = ["DROGON_ATTEMPT_TIMEOUT=${policy.attempt_timeout}", "DROGON_MAX_CONCURRENT=${policy.max_concurrent}", "DROGON_ENABLED_AUTOMATIONS=${policy.automations}", "DROGON_ENABLED_PROFILES=${policy.profiles}"]
+
+        Shell.must_run(["env", ...variables, "docker", "compose", "-f", self.compose_file(), "up", "-d", "--force-recreate", "--no-deps", "drogon"], {cwd: self.repo_root(), timeout: "300s"})
+
+        var started = time.now()
+
+        while (!self.has_policy(policy) && time.diff(time.now(), started) < 120) {
+            time.sleep(1s)
+        }
+
+        if (!self.has_policy(policy)) {
+            fail("drogon did not come back with ${json.stringify(policy)} after 120 s")
+        }
+
+        return true
+    }
+
+    // --- API, through the gateway -----------------------------------------------
+
+    body_of(response: any): any {
+        try {
+            return json.parse(response.body)
+        } catch (e) {
+            return response.body
+        }
+    }
+
+    request(automation: string, date: string, key: string): any {
+        var response = http.post(url: "${self.gateway()}/v1/executions", headers: {"Idempotency-Key": key}, body: {automation_id: automation, parameters: {reference_date: date}}, timeout: 30s)
+
+        return {status: response.status, location: response.headers.get("Location", ""), body: self.body_of(response)}
+    }
+
+    // A new execution: 202, with Location pointing at the id. Returns the id.
+    submit(automation: string, date: string): string {
+        var response = self.request(automation, date, "e2e-${uuid.v7()}")
+        var id = if (is_object(response.body)) response.body.get("id", "") else ""
+
+        if (response.status != 202 || id.is_empty() || response.location != "/v1/executions/${id}") {
+            fail("POST /v1/executions ${automation} ${date}: HTTP ${response.status}, Location ${response.location}: ${json.stringify(response.body)}")
+        }
+
+        return id
+    }
+
+    get(id: string): any {
+        var response = http.get(url: "${self.gateway()}/v1/executions/${id}", timeout: 10s)
+
+        if (response.status != 200) {
+            fail("GET /v1/executions/${id}: HTTP ${response.status}: ${response.body}")
+        }
+
+        return json.parse(response.body)
+    }
+
+    // Reads the execution every 500 ms until its status is one of wanted.
+    wait_status(id: string, wanted: string[], limit: number): any {
+        var started = time.now()
+        var execution = self.get(id)
+
+        while (!wanted.contains(execution.status) && time.diff(time.now(), started) < limit) {
+            time.sleep(500ms)
+            execution = self.get(id)
+        }
+
+        if (!wanted.contains(execution.status)) {
+            fail("execution ${id}: ${execution.status} after ${limit} s, expected ${wanted.join(" or ")}: ${json.stringify(execution)}")
+        }
+
+        return execution
+    }
+
+    // Terminal within 5 min: the first build of a container fetches the net8.0
+    // targeting pack.
+    wait_terminal(id: string): any -> self.wait_status(id, ["succeeded", "failed"], 300)
+
+    // --- FakeTargetApp ----------------------------------------------------------
+
+    control(path: string, body: any): any {
+        var url = "${self.target()}/_control/${path}"
+        var response = if (body == null) http.post(url: url, timeout: 10s) else http.post(url: url, body: body, timeout: 10s)
+
+        if (!response.ok) {
+            fail("POST /_control/${path}: HTTP ${response.status}: ${response.body}")
+        }
+
+        return json.parse(response.body)
+    }
+
+    target_reset(): any -> self.control("reset", null)
+
+    target_mode(mode: string): any -> self.control("mode", {mode: mode})
+
+    target_layout(layout: string): any -> self.control("layout", {layout: layout})
+
+    release(): any -> self.control("barrier/release", null)
+
+    target_state(): any -> json.parse(http.get(url: "${self.target()}/_control/state", timeout: 10s, raise_for_status: true).body)
+
+    barrier(): any -> json.parse(http.get(url: "${self.target()}/_control/barrier", timeout: 10s, raise_for_status: true).body)
+
+    // Waits for the first request held by controlled-slow: an attempt is running.
+    wait_barrier(limit: number): any {
+        var started = time.now()
+        var state = self.barrier()
+
+        while (!state.received_first && time.diff(time.now(), started) < limit) {
+            time.sleep(500ms)
+            state = self.barrier()
+        }
+
+        if (!state.received_first) {
+            fail("no request reached the barrier of controlled-slow after ${limit} s")
+        }
+
+        return state
+    }
+
+    // --- FakeGitHub ---------------------------------------------------------------
+
+    issues(): any[] {
+        var response = http.get(url: "${self.github()}/repos/e2e/monorepo/issues", query: {state: "all", per_page: "100"}, headers: {Authorization: "Bearer token-drogon"}, timeout: 10s)
+
+        if (!response.ok) {
+            fail("GET /repos/e2e/monorepo/issues: HTTP ${response.status}: ${response.body}")
+        }
+
+        return json.parse(response.body)
+    }
+
+    // --- The remote's main ------------------------------------------------------------
+
+    git(args: string[], cwd: string): string -> Shell.must_run(["git", ...args], {cwd: cwd, timeout: "60s"}).stdout.trim()
+
+    main_sha(): string -> self.git(["--git-dir", self.bare(), "rev-parse", "refs/heads/main"], self.repo_root())
+
+    move_main(sha: string): bool {
+        self.git(["--git-dir", self.bare(), "update-ref", "refs/heads/main", sha], self.repo_root())
+
+        return true
+    }
+
+    net7_profile(): any -> {os: "linux", os_version: "any", architecture: "x64", runtime: "Microsoft.NETCore.App 7.0", sdk: "7.0.100", build_tool: "dotnet", requires_desktop: false, dependencies: []}
+
+    // EX-06: commit C, child of main, where extract-orders-audit requires the
+    // profile linux-dotnet7-x64, listed in the index (dracarys.json), pushed to
+    // the main of the bare repository.
+    push_incompatible_profile(root: string): string {
+        var work = fs.join(root, "monorepo")
+
+        self.git(["clone", "--quiet", "--branch", "main", self.bare(), work], root)
+        fs.write(fs.join(work, "profiles", "linux-dotnet7-x64.json"), "${json.stringify(self.net7_profile())}\n")
+
+        // Only what the index lists enters the catalog: the new profile goes into it.
+        var index_file = fs.join(work, "dracarys.json")
+        var index = json.parse(fs.read(index_file))
+
+        index["profiles"]["linux-dotnet7-x64"] = "profiles/linux-dotnet7-x64.json"
+        fs.write(index_file, "${json.stringify(index)}\n")
+
+        var path = fs.join(work, "automations", "extract-orders-audit", "dracarys.json")
+        var manifest = json.parse(fs.read(path)) with {profile: "linux-dotnet7-x64"}
+
+        fs.write(path, "${json.stringify(manifest)}\n")
+        self.git(["add", "--all"], work)
+        self.git(["-c", "user.name=Dracarys E2E", "-c", "user.email=e2e@dracarys.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "--no-verify", "--message", "test: extract-orders-audit requires the .NET 7 runtime (EX-06)"], work)
+        self.git(["push", "--quiet", "origin", "HEAD:refs/heads/main"], work)
+
+        return self.git(["rev-parse", "HEAD"], work)
+    }
+}
+
+test execution_e2e {
+    describe ex_01_a_console_automation_runs_on_demand_through_the_gateway {
+        var fixture = ExecutionE2e.fixture()
+
+        ExecutionE2e.ready()
+        ExecutionE2e.configure(ExecutionE2e.policy())
+        ExecutionE2e.require_catalog(fixture.a.sha, "A")
+        ExecutionE2e.target_reset()
+
+        var accepted = ExecutionE2e.request("extract-orders", "2026-12-03", "e2e-ex-01-${uuid.v7()}")
+        var id = accepted.body.id
+
+        are_equal(accepted.status, 202)
+        are_equal(accepted.location, "/v1/executions/${id}")
+
+        // F05-CA11: an idle drogon takes the command out of pending within 5 s.
+        var posted = time.now()
+
+        ExecutionE2e.wait_status(id, ["running", "succeeded", "failed"], 30)
+        less_than_or_equal(time.diff(time.now(), posted), 5)
+
+        var execution = ExecutionE2e.wait_terminal(id)
+
+        are_equal(execution.id, id)
+        are_equal(execution.automation_id, "extract-orders")
+        are_equal(execution.origin, "manual")
+        are_equal(execution.status, "succeeded")
+        are_equal(execution.executed_version, fixture.a.sha)
+        are_equal(execution.attempts, 1)
+        are_equal(execution.result.exit_code, 0)
+        are_equal(execution.result.data, ExecutionE2e.data_of("2026-12-03"))
+        // started_at is the start of the first attempt, after the build.
+        greater_than_or_equal(time.compare(execution.started_at, execution.created_at), 0)
+        greater_than_or_equal(time.compare(execution.finished_at, execution.started_at), 0)
+
+        // The command in Drogon's SQLite, and the automation started once.
+        var dump = ExecutionE2e.db([id])
+        var row = ExecutionE2e.command_of(dump, id)
+
+        are_equal({origin: row.origin, status: row.status, attempts: row.attempts, executed_version: row.executed_version, failure_class: row.failure_class}, {origin: "manual", status: "succeeded", attempts: 1, executed_version: fixture.a.sha, failure_class: null})
+        are_equal(ExecutionE2e.attempts_of(dump, id), [{number: 1, outcome: "succeeded", failure_code: null}])
+        are_equal(ExecutionE2e.attempt_row(dump, id, 1).exit_code, 0)
+        are_equal(ExecutionE2e.target_state().requests, 1)
+    }
+
+    describe ex_05_only_the_enabled_automation_is_taken_and_the_other_stays_pending {
+        ExecutionE2e.ready()
+        ExecutionE2e.configure(ExecutionE2e.policy())
+        ExecutionE2e.target_reset()
+
+        // B: a pending command of extract-orders-audit, as the API of an instance
+        // that serves it would write it. This instance's API refuses it.
+        var b = uuid.v7()
+        var inserted = ExecutionE2e.insert_pending(b, "extract-orders-audit")
+
+        are_equal(inserted.enabled, ["extract-orders"])
+        are_equal(ExecutionE2e.command_of(inserted, b).status, "pending")
+
+        var refused = ExecutionE2e.request("extract-orders-audit", "2026-12-03", "e2e-ex-05-${uuid.v7()}")
+
+        are_equal(refused.status, 409)
+        are_equal(refused.body.code, "AUTOMATION_DISABLED")
+
+        // A, written after B, is taken; B stays in the queue.
+        var a = ExecutionE2e.submit("extract-orders", "2026-12-03")
+        var done = ExecutionE2e.wait_terminal(a)
+
+        are_equal(done.status, "succeeded")
+
+        // Two more idle iterations of the loop (2 s each) after A.
+        time.sleep(5s)
+
+        var dump = ExecutionE2e.db([a, b])
+        var row = ExecutionE2e.command_of(dump, b)
+
+        are_equal({status: row.status, attempts: row.attempts, started_at: row.started_at, reserved_until: row.reserved_until, executed_version: row.executed_version}, {status: "pending", attempts: 0, started_at: null, reserved_until: null, executed_version: null})
+        are_equal(ExecutionE2e.attempts_of(dump, b), [])
+
+        var pending = ExecutionE2e.get(b)
+
+        are_equal(pending.status, "pending")
+        are_equal(pending.attempts, 0)
+        is_null(pending.get("started_at"))
+    }
+
+    describe ex_08_two_timeouts_end_the_command_failed_after_two_attempts {
+        ExecutionE2e.ready()
+        ExecutionE2e.configure(ExecutionE2e.policy())
+        ExecutionE2e.target_reset()
+        ExecutionE2e.target_mode("persistent-timeout")
+
+        var id = ExecutionE2e.submit("extract-orders", "2026-12-03")
+        var execution = ExecutionE2e.wait_terminal(id)
+
+        are_equal(execution.status, "failed")
+        are_equal(execution.attempts, 2)
+        are_equal(execution.result.failure.code, "TIMEOUT")
+        is_true(execution.result.failure.message.contains("DROGON_ATTEMPT_TIMEOUT"))
+        not_null(execution.finished_at)
+
+        var dump = ExecutionE2e.wait_classified(id, 30)
+
+        are_equal(ExecutionE2e.attempts_of(dump, id), [{number: 1, outcome: "failed", failure_code: "TIMEOUT"}, {number: 2, outcome: "failed", failure_code: "TIMEOUT"}])
+        are_equal(ExecutionE2e.command_of(dump, id).failure_class, "transient")
+
+        // Each attempt reached the application once and was cut by the timeout.
+        are_equal(ExecutionE2e.target_state().requests, 2)
+
+        ExecutionE2e.target_reset()
+    }
+
+    describe ex_10_an_unavailable_application_is_a_transient_failure_without_an_issue {
+        ExecutionE2e.ready()
+        ExecutionE2e.configure(ExecutionE2e.policy())
+        ExecutionE2e.target_reset()
+        ExecutionE2e.target_mode("unavailable")
+
+        var before = ExecutionE2e.issues()
+        var id = ExecutionE2e.submit("extract-orders", "2026-12-03")
+        var execution = ExecutionE2e.wait_terminal(id)
+
+        are_equal(execution.status, "failed")
+        are_equal(execution.attempts, 2)
+        are_equal(execution.result.exit_code, 3)
+        are_equal(execution.result.failure.code, "APPLICATION_UNAVAILABLE")
+
+        var dump = ExecutionE2e.wait_classified(id, 30)
+
+        are_equal(ExecutionE2e.attempts_of(dump, id), [{number: 1, outcome: "failed", failure_code: "APPLICATION_UNAVAILABLE"}, {number: 2, outcome: "failed", failure_code: "APPLICATION_UNAVAILABLE"}])
+        are_equal(ExecutionE2e.command_of(dump, id).failure_class, "transient")
+        are_equal(ExecutionE2e.target_state().requests, 2)
+
+        // No issue for this execution in the FakeGitHub.
+        var after = ExecutionE2e.issues()
+
+        are_equal(after.size(), before.size())
+        are_equal(after.filter((issue) -> "${issue.title} ${issue.body}".contains(id)), [])
+    }
+
+    describe in_02_before_the_fix_a_fails_with_the_changed_layout {
+        var fixture = ExecutionE2e.fixture()
+
+        ExecutionE2e.ready()
+        ExecutionE2e.configure(ExecutionE2e.policy())
+        ExecutionE2e.require_catalog(fixture.a.sha, "A")
+        ExecutionE2e.target_reset()
+        ExecutionE2e.target_layout("changed")
+
+        var accepted = ExecutionE2e.request("extract-orders", "2026-12-03", ExecutionE2e.in_02_key())
+
+        are_equal(accepted.status, 202)
+
+        var id = accepted.body.id
+        var execution = ExecutionE2e.wait_terminal(id)
+
+        are_equal(execution.status, "failed")
+        are_equal(execution.executed_version, fixture.a.sha)
+        are_equal(execution.attempts, 1)
+        are_equal(execution.result.exit_code, 2)
+        are_equal(execution.result.failure.code, "ELEMENT_NOT_FOUND")
+
+        var dump = ExecutionE2e.wait_classified(id, 30)
+
+        are_equal(ExecutionE2e.attempts_of(dump, id), [{number: 1, outcome: "failed", failure_code: "ELEMENT_NOT_FOUND"}])
+        are_equal(ExecutionE2e.command_of(dump, id).failure_class, "fixable")
+
+        // Phase 07: the fixable failure gets its issue in the FakeGitHub.
+        var with_issue = ExecutionE2e.wait_issue_url(id, 60)
+        var issues = ExecutionE2e.issues().filter((issue) -> "${issue.body}".contains("execution_id: ${id}"))
+
+        are_equal(issues.map((issue) -> issue.html_url), [with_issue.result.issue_url])
+
+        ExecutionE2e.target_reset()
+    }
+
+    describe ex_07_with_limit_1_the_second_command_starts_after_the_first {
+        ExecutionE2e.ready()
+        ExecutionE2e.configure(ExecutionE2e.barrier_policy())
+        ExecutionE2e.target_reset()
+        ExecutionE2e.target_mode("controlled-slow")
+
+        var first = ExecutionE2e.submit("extract-orders", "2026-12-03")
+
+        ExecutionE2e.wait_barrier(300)
+
+        var second = ExecutionE2e.submit("extract-orders", "2026-12-02")
+
+        // The first is held by the barrier, and the second waits for the only slot.
+        var held = {running: 1, statuses: ["running", "pending"]}
+
+        are_equal(ExecutionE2e.sample([first, second], 4), [held, held, held, held])
+        are_equal(ExecutionE2e.get(first).status, "running")
+        are_equal(ExecutionE2e.get(second).status, "pending")
+
+        ExecutionE2e.release()
+
+        var watched = ExecutionE2e.watch([first, second], 300)
+
+        less_than_or_equal(watched.max_running, 1)
+
+        var one = ExecutionE2e.get(first)
+        var two = ExecutionE2e.get(second)
+
+        are_equal([one.status, one.attempts, two.status, two.attempts], ["succeeded", 1, "succeeded", 1])
+        are_equal(one.result.data, ExecutionE2e.data_of("2026-12-03"))
+        are_equal(two.result.data, ExecutionE2e.data_of("2026-12-02"))
+
+        // The second was reserved, and its attempt began, after the first ended.
+        greater_than_or_equal(time.compare(two.started_at, one.finished_at), 0)
+        greater_than_or_equal(time.compare(ExecutionE2e.attempt_row(watched.dump, second, 1).started_at, ExecutionE2e.attempt_row(watched.dump, first, 1).ended_at), 0)
+
+        ExecutionE2e.target_reset()
+    }
+
+    describe mo_03_the_held_execution_ends_on_a_and_the_new_one_runs_on_b {
+        var fixture = ExecutionE2e.fixture()
+
+        ExecutionE2e.ready()
+        ExecutionE2e.configure(ExecutionE2e.barrier_policy())
+        ExecutionE2e.require_catalog(fixture.a.sha, "A")
+        are_equal(ExecutionE2e.main_sha(), fixture.a.sha)
+        ExecutionE2e.target_reset()
+        ExecutionE2e.target_mode("controlled-slow")
+
+        var held = ExecutionE2e.submit("extract-orders", "2026-12-03")
+
+        ExecutionE2e.wait_barrier(300)
+
+        var during = ExecutionE2e.get(held)
+
+        are_equal([during.status, during.executed_version], ["running", fixture.a.sha])
+
+        // The remote's main receives B; raven-sync makes it available, and drogon
+        // loads its catalog while the execution on A is held.
+        ExecutionE2e.move_main(fixture.b.sha)
+        ExecutionE2e.wait_catalog(fixture.b.sha, 60)
+
+        var later = ExecutionE2e.submit("extract-orders", "2026-12-02")
+        var still = ExecutionE2e.get(held)
+
+        are_equal([still.status, still.executed_version], ["running", fixture.a.sha])
+
+        ExecutionE2e.release()
+        ExecutionE2e.watch([held, later], 300)
+
+        var on_a = ExecutionE2e.get(held)
+        var on_b = ExecutionE2e.get(later)
+
+        are_equal({status: on_a.status, attempts: on_a.attempts, executed_version: on_a.executed_version, data: on_a.result.data}, {status: "succeeded", attempts: 1, executed_version: fixture.a.sha, data: ExecutionE2e.data_of("2026-12-03")})
+        are_equal({status: on_b.status, attempts: on_b.attempts, executed_version: on_b.executed_version, data: on_b.result.data}, {status: "succeeded", attempts: 1, executed_version: fixture.b.sha, data: ExecutionE2e.data_of("2026-12-02")})
+
+        ExecutionE2e.target_reset()
+    }
+
+    describe in_02_after_the_fix_b_runs_and_the_earlier_execution_keeps_a {
+        var fixture = ExecutionE2e.fixture()
+
+        ExecutionE2e.ready()
+
+        // The drogon of MO-03 stays (attempt timeout of 30 s, no role here).
+        ExecutionE2e.configure(ExecutionE2e.barrier_policy())
+
+        // The execution that failed on A, given back by its Idempotency-Key.
+        var replay = ExecutionE2e.request("extract-orders", "2026-12-03", ExecutionE2e.in_02_key())
+
+        are_equal(replay.status, 202)
+
+        var earlier_id = replay.body.id
+        var earlier = ExecutionE2e.get(earlier_id)
+
+        are_equal([earlier.status, earlier.executed_version, earlier.result?.failure?.code], ["failed", fixture.a.sha, "ELEMENT_NOT_FOUND"])
+
+        // B, the fix, is integrated into main, and raven-sync makes it available.
+        if (ExecutionE2e.main_sha() != fixture.b.sha) {
+            ExecutionE2e.move_main(fixture.b.sha)
+        }
+
+        ExecutionE2e.wait_catalog(fixture.b.sha, 60)
+        ExecutionE2e.target_reset()
+        ExecutionE2e.target_layout("changed")
+
+        var id = ExecutionE2e.submit("extract-orders", "2026-12-03")
+        var execution = ExecutionE2e.wait_terminal(id)
+
+        are_not_equal(id, earlier_id)
+        are_equal(execution.status, "succeeded")
+        are_equal(execution.executed_version, fixture.b.sha)
+        are_equal(execution.attempts, 1)
+        are_equal(execution.result.data, ExecutionE2e.data_of("2026-12-03"))
+
+        // The earlier execution keeps its version and its result.
+        are_equal(ExecutionE2e.get(earlier_id), earlier)
+
+        ExecutionE2e.target_reset()
+    }
+
+    describe ex_06_a_profile_with_a_missing_runtime_does_not_start_the_automation {
+        ExecutionE2e.ready()
+
+        var base = ExecutionE2e.main_sha()
+
+        ExecutionE2e.wait_catalog(base, 60)
+
+        var root = TestSupport.temp_dir("e2e-execution-ex-06")
+        var c = ExecutionE2e.push_incompatible_profile(root)
+
+        are_equal(ExecutionE2e.git(["--git-dir", ExecutionE2e.bare(), "rev-parse", "${c}^"], root), base)
+
+        ExecutionE2e.wait_catalog(c, 60)
+        ExecutionE2e.configure(ExecutionE2e.ex_06_policy())
+        ExecutionE2e.target_reset()
+
+        var id = ExecutionE2e.submit("extract-orders-audit", "2026-12-03")
+        var execution = ExecutionE2e.wait_terminal(id)
+
+        are_equal(execution.status, "failed")
+        are_equal(execution.attempts, 0)
+        is_null(execution.get("started_at"))
+        are_equal(execution.executed_version, c)
+        are_equal(execution.result.failure.code, "PROFILE_INCOMPATIBLE")
+        are_equal(execution.result.failure.message, "runtime Microsoft.NETCore.App 7.0 not installed")
+
+        // The automation did not start: no attempt and no request to the application.
+        var dump = ExecutionE2e.wait_classified(id, 30)
+
+        are_equal(ExecutionE2e.attempts_of(dump, id), [])
+        are_equal(ExecutionE2e.command_of(dump, id).failure_class, "no_action")
+        are_equal(ExecutionE2e.target_state().requests, 0)
+
+        TestSupport.discard("e2e-execution-ex-06")
+    }
+}

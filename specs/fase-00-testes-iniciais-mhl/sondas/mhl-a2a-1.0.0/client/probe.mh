@@ -1,0 +1,46 @@
+/// Probe of the official mhl.a2a package against a typed skill served by mhl serve a2a.
+extension a2a Raven {
+    url: env("PROBE_URL")
+    headers: {
+        "Authorization": "Bearer " + env("PROBE_TOKEN", sensitive: true)
+    }
+    poll_interval: 1s
+    poll_timeout: 20s
+}
+
+workflow Probe {
+    step TextSend {
+        try {
+            var r = Raven.send("Register")
+            log("1 text send: ${r}")
+        } catch (e) {
+            log("1 text send error: ${e}")
+        }
+    }
+
+    step JsonText {
+        try {
+            var r = Raven.send(json.stringify({skill: "Register", input: {notification_id: "n-1", issue_number: 42}}))
+            log("2 json text send: ${r}")
+        } catch (e) {
+            log("2 json text send error: ${e}")
+        }
+    }
+
+    step UnknownTask {
+        try {
+            var r = Raven.get_task("00000000-0000-0000-0000-000000000000")
+            log("3 get_task: ${r}")
+        } catch (e) {
+            log("3 get_task error: ${e}")
+        }
+    }
+
+    step Card {
+        try {
+            log("4 card skills: ${Raven.agent_card()?.skills?.map((s) -> s.id) ?? []}")
+        } catch (e) {
+            log("4 card error: ${e}")
+        }
+    }
+}

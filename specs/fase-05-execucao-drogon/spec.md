@@ -24,28 +24,31 @@ EX-01, EX-05, EX-06, EX-07, EX-08, EX-10 e MO-03. O IN-02 é coberto pela parte 
 ## Entregas
 | ID | Entrega | Caminho |
 |---|---|---|
-| F05-E01 | Catálogo: lê os manifestos e os perfis da versão disponível, grava `automation` e `profile` e marca `catalog` | `src/agents/common/automations.mh` |
-| F05-E02 | Versões: fixa o SHA (refs do Raven ou candidata) e materializa em `work/<command>/` | `src/agents/drogon/versions.mh` |
-| F05-E03 | Execução: reserva atômica, compatibilidade do perfil, compilação, tentativas, timeout e resultado gravado com a reserva conferida | `src/agents/drogon/execution.mh` |
-| F05-E04 | Triagem: classificação da falha (`transient`, `fixable` ou `no_action`) pelas listas de configuração | `src/agents/drogon/triage.mh` |
+| F05-E01 | Catálogo: lê o índice `dracarys.json` da versão disponível e os manifestos e os perfis que ele lista, grava `automation` e `profile` e marca `catalog` | `src/agents/common/automations.mh` |
+| F05-E02 | Versões: fixa o SHA (refs do Raven ou candidata) e materializa em `work/<command>/` | `src/agents/drogon/lib/versions.mh` |
+| F05-E03 | Execução: reserva atômica, compatibilidade do perfil, compilação, tentativas, timeout e resultado gravado com a reserva conferida | `src/agents/drogon/lib/execution.mh` |
+| F05-E04 | Triagem: classificação da falha (`transient`, `fixable` ou `no_action`) pelas listas de configuração | `src/agents/drogon/lib/triage.mh` |
 | F05-E05 | Loop contínuo do Drogon e processo de execução por comando, com recuperação de comandos órfãos por prazo de reserva | `src/agents/drogon/drogon.mh`, `src/agents/drogon/worker.mh` |
 | F05-E06 | Imagem de desenvolvimento do Dracarys (versão 1 do Dockerfile) | `src/deployment/docker/Dockerfile` |
 | F05-E07 | Stack E2E: gateway nginx, api, drogon, raven-sync, FakeGitHub, FakeTargetApp e serviços `validate-*` | `src/tests/e2e/compose.test.yml`, `src/tests/e2e/nginx.conf` |
 | F05-E08 | Cenários EX e MO-03 no E2E | `src/tests/e2e/execution.test.mh` |
 
 ## Tarefas
-- [ ] **F05-T01** Escrever o catálogo:
-  - lê `automations/*/dracarys.json` e `profiles/*.json` do commit em `refs/dracarys/available`;
+- [x] **F05-T01** Escrever o catálogo:
+  - lê o índice `dracarys.json` da raiz do commit em `refs/dracarys/available` e só os manifestos e os perfis que ele lista, nos caminhos que ele dá; a automação pode ficar em qualquer pasta, e a pasta do manifesto é a pasta da automação;
+  - confere que o id do índice é igual ao `id` do manifesto; um manifesto ou um perfil ausente ou inválido deixa de fora só aquela automação ou aquele perfil;
   - marca `enabled` conforme `DROGON_ENABLED_AUTOMATIONS` e `DROGON_ENABLED_PROFILES`;
   - grava tudo e atualiza a linha `catalog` com o commit e a data;
-  - recarrega quando o commit disponível muda. (F05-E01)
-- [ ] **F05-T02** Escrever a reserva atômica: um único `UPDATE command SET status='running', started_at=coalesce(...), reserved_until=?3 WHERE id IN (SELECT id … status='pending' AND automation_id IN (SELECT value FROM json_each(?1)) ORDER BY created_at LIMIT max(0, ?2 - (SELECT count(*) FROM command WHERE status='running' AND reserved_until > ?4))) RETURNING *`. O limite `DROGON_MAX_CONCURRENT` é global e contado no banco, e o SQLite serializa a instrução, mesmo com processos de execução gravando ao mesmo tempo. O prazo cobre a compilação e todas as tentativas com carência, mais uma folga. Comandos de automações não habilitadas nunca são tocados. (F05-E03)
-- [ ] **F05-T03** Escrever a fixação da versão:
-  - comando `manual` ou `scheduled`: o SHA de `refs/dracarys/available` no momento da reserva;
+  - recarrega quando o commit disponível muda. Um commit sem índice, ou com o índice inválido, não carrega catálogo: o Drogon mantém o anterior e registra o erro uma vez. (F05-E01)
+
+  Revista em 2026-12-06 com o índice do monorepo (decisão do usuário): antes, o catálogo lia `automations/*/dracarys.json` e `profiles/*.json`.
+- [x] **F05-T02** Escrever a reserva atômica: um único `UPDATE command SET status='running', reserved_until=?3 WHERE id IN (SELECT id … status='pending' AND automation_id IN (SELECT value FROM json_each(?1)) ORDER BY created_at LIMIT max(0, ?2 - (SELECT count(*) FROM command WHERE status='running' AND reserved_until > ?4))) RETURNING *`. O limite `DROGON_MAX_CONCURRENT` é global e contado no banco, e o SQLite serializa a instrução, mesmo com processos de execução gravando ao mesmo tempo. O prazo cobre a compilação e todas as tentativas com carência, mais uma folga. Comandos de automações não habilitadas nunca são tocados. (F05-E03)
+- [x] **F05-T03** Escrever a fixação da versão:
+  - comando `manual`: o SHA de `refs/dracarys/available` no início do processo de execução, logo depois da reserva (decisão do usuário de 2026-12-06);
   - comando `validation`: `candidates/<candidate_version_id>.tar`.
 
-  Sem versão disponível, o comando volta para `pending` (complemento de MO-05). A materialização em `DRACARYS_DATA_DIR/work/<command>/source` usa `git archive` com `tar`, ou a extração do tar da candidata. `executed_version` recebe o SHA completo ou o id da candidata. (F05-E02)
-- [ ] **F05-T04** Escrever a compatibilidade do perfil:
+  Sem versão disponível, o comando volta para `pending` (complemento de MO-05). A materialização em `DRACARYS_DATA_DIR/work/<command>/source` usa `git archive -o <arquivo>.tar` do índice, da pasta da automação que o índice aponta e dos perfis listados, e a extração do arquivo com o `bsdtar`, ou só a extração, no caso do tar da candidata, que traz o próprio índice (revisto em 2026-12-06 com o índice do monorepo). O `bsdtar` é o `tar` no Windows (decisão do usuário de 2026-12-06). `executed_version` recebe o SHA completo ou o id da candidata. (F05-E02)
+- [x] **F05-T04** Escrever a compatibilidade do perfil:
   - SO por `os.platform()`;
   - arquitetura por `os.arch()` e pelo perfil;
   - runtime instalado por `dotnet --list-runtimes`;
@@ -53,8 +56,8 @@ EX-01, EX-05, EX-06, EX-07, EX-08, EX-10 e MO-03. O IN-02 é coberto pela parte 
   - desktop exigido apenas no Windows com sessão interativa.
 
   Um perfil incompatível encerra o comando como `failed`, com `failure.code = PROFILE_INCOMPATIBLE` e a mensagem do requisito ausente, sem iniciar a automação (EX-06). (F05-E03)
-- [ ] **F05-T05** Escrever a compilação: `dotnet build` (ou `publish`) do projeto do manifesto, fora do timeout da tentativa, limitada por `DROGON_BUILD_TIMEOUT`. Uma falha de compilação vira `failure.code = BUILD_FAILED`. (F05-E03)
-- [ ] **F05-T06** Escrever a execução de um comando, no processo de execução, com `cmd.exec` pelo `Shell` e `on_timeout: "result"` (F00-T06, revisto com o MHL 3.1.0). (F05-E03)
+- [x] **F05-T05** Escrever a compilação: `dotnet build` (ou `publish`) do projeto do manifesto, fora do timeout da tentativa, limitada por `DROGON_BUILD_TIMEOUT`. Uma falha de compilação vira `failure.code = BUILD_FAILED`. (F05-E03)
+- [x] **F05-T06** Escrever a execução de um comando, no processo de execução, com `cmd.exec` pelo `Shell` e `on_timeout: "result"` (F00-T06, revisto com o MHL 3.1.0). (F05-E03)
   - O `Shell` passa `env_remove:` com a lista de credenciais: nem o processo de execução nem a automação recebem as credenciais do Drogon.
   - No Linux, cada tentativa roda `timeout -k <DROGON_TIMEOUT_GRACE> <DROGON_ATTEMPT_TIMEOUT> dotnet <dll> --dracarys-parameters <file> --dracarys-result <file>`. O GNU `timeout` encerra o grupo de processos e sai com 124, ou com 137 quando o processo ignora o SIGTERM e é morto após o `-k`. O GNU `timeout` não aceita `ms`: a duração vai em segundos com fração (`500ms` → `0.5s`); `timeout 500ms` sai com 125 (F00-T06).
   - A saída 124 ou 137 vira `TIMEOUT`.
@@ -64,13 +67,13 @@ EX-01, EX-05, EX-06, EX-07, EX-08, EX-10 e MO-03. O IN-02 é coberto pela parte 
   - Uma falha com código em `DROGON_RETRY_FAILURES` volta para uma nova tentativa, até `DROGON_MAX_ATTEMPTS` (a tentativa inicial conta). O status continua não terminal entre as tentativas.
   - O status final é `succeeded` ou `failed`, com `result` no formato do OpenAPI e `finished_at`.
   - Cada gravação confere a reserva: `WHERE id = ? AND status = 'running' AND reserved_until = <o prazo recebido>`. Um processo que perdeu a reserva (comando recuperado como órfão) não altera o comando e registra o descarte no log.
-- [ ] **F05-T07** Escrever a triagem:
+- [x] **F05-T07** Escrever a triagem:
   - um código em `DROGON_ISSUE_FAILURES` vira `fixable`, marcado para a Fase 07;
   - um código em `DROGON_RETRY_FAILURES` que esgotou as tentativas vira `transient`;
   - os demais viram `no_action`.
 
   A classificação fica em `command.failure_class`. (F05-E04)
-- [ ] **F05-T08** Escrever o Drogon contínuo (decisão do usuário de 2026-12-06). (F05-E05)
+- [x] **F05-T08** Escrever o Drogon contínuo (decisão do usuário de 2026-12-06). (F05-E05)
   - **`drogon.mh`.** É um `loop workflow` sem `max` e sem `--resume`, como os demais agentes.
     - Valida a configuração (`require_valid`), aplica o esquema e ativa o WAL na partida.
     - Cada iteração:
@@ -89,14 +92,14 @@ EX-01, EX-05, EX-06, EX-07, EX-08, EX-10 e MO-03. O IN-02 é coberto pela parte 
     - Não roda `require_valid`, que exige os tokens. Valida só as variáveis que usa.
     - A vaga se libera quando ele grava o status terminal.
   - **E2E.** O Drogon roda como serviço contínuo, e o teste só envia comandos e consulta resultados.
-- [ ] **F05-T09** Escrever a primeira versão do Dockerfile, ainda sem empacotamento:
+- [x] **F05-T09** Escrever a primeira versão do Dockerfile, ainda sem empacotamento:
   - estágio de build da API com o SDK 11;
-  - estágio final com o runtime ASP.NET Core 11, o SDK de `DRACARYS_DOTNET_SDK_VERSION`, os runtimes de `DRACARYS_DOTNET_RUNTIMES`, git, `coreutils` (`timeout`), `tzdata` (para o `CRON_TZ` do `supercronic`), `mhl` 3.1.0 e a extensão SQLite em bundle (de `src/deployment/extensions.pin.json`, ao lado do binário do `mhl`);
+  - estágio final com o runtime ASP.NET Core 11, o SDK de `DRACARYS_DOTNET_SDK_VERSION`, os runtimes de `DRACARYS_DOTNET_RUNTIMES`, git, `bsdtar` (`libarchive-tools`), `coreutils` (`timeout`), `tzdata` (os fusos do sistema que as automações .NET leem), `mhl` 3.1.0 e a extensão SQLite em bundle (de `src/deployment/extensions.pin.json`, ao lado do binário do `mhl`);
   - `.dockerignore` excluindo `.mhl/`, `bin/` e `obj/`;
   - usuário não-root.
 
   A imagem do E2E usa `--platform linux/amd64` para casar com `linux-dotnet8-x64`, ou o perfil `linux-dotnet8-arm64` em execução nativa. (F05-E06)
-- [ ] **F05-T10** Escrever o `compose.test.yml`:
+- [x] **F05-T10** Escrever o `compose.test.yml`:
   - `nginx` como gateway externo, fora da imagem;
   - `api`, `drogon`, `raven-sync`, `fake-github` e `fake-target-app`;
   - `validate-drogon` e `validate-raven` com `service_completed_successfully`;
@@ -105,8 +108,8 @@ EX-01, EX-05, EX-06, EX-07, EX-08, EX-10 e MO-03. O IN-02 é coberto pela parte 
   - variáveis da fixture: limite 1, máximo de 2 tentativas, timeout de 2 s, `retry: [TIMEOUT, APPLICATION_UNAVAILABLE]` e `open_issue: [ELEMENT_NOT_FOUND]`.
 
   O construtor do monorepo roda em um serviço de preparação. (F05-E07)
-- [ ] **F05-T11** Escrever os cenários E2E EX-01, EX-05, EX-06, EX-07 (com `controlled-slow` e as duas datas), EX-08 (`persistent-timeout`), EX-10 (`unavailable`) e MO-03 (A retido pela barreira enquanto o Raven sincroniza B). Escrever também a parte de reexecução do IN-02: integrar B à `main` do repositório de teste, sincronizar e executar de novo. (F05-E08)
-- [ ] **F05-T12** Fechar na `solucao.md` os pontos "evidências a capturar" e "falhas elegíveis para retentativa", ou deixá-los registrados como decisão provisória.
+- [x] **F05-T11** Escrever os cenários E2E EX-01, EX-05, EX-06, EX-07 (com `controlled-slow` e as duas datas), EX-08 (`persistent-timeout`), EX-10 (`unavailable`) e MO-03 (A retido pela barreira enquanto o Raven sincroniza B). Escrever também a parte de reexecução do IN-02: integrar B à `main` do repositório de teste, sincronizar e executar de novo. (F05-E08)
+- [x] **F05-T12** Fechar na `solucao.md` os pontos "evidências a capturar" e "falhas elegíveis para retentativa", ou deixá-los registrados como decisão provisória.
 
 ## Resultado esperado
 Pelo gateway, Operações solicita uma execução, o Drogon executa a automação na versão fixada e a API devolve o resultado da mesma execução. O processamento respeita habilitação, perfil, simultaneidade, timeout e tentativas, e a falha recebe uma classificação.
@@ -156,7 +159,7 @@ Pelo gateway, Operações solicita uma execução, o Drogon executa a automaçã
 - **F05-CA11 (latência)**
   - Dado o Drogon ocioso,
   - quando Operações envia `POST /v1/executions`,
-  - então o comando sai de `pending` em até 5 s, sem esperar um disparo do agendador.
+  - então o comando sai de `pending` em até 5 s.
 
 ## Verificação
 ```sh
@@ -167,7 +170,7 @@ mhl test src/tests/e2e/execution.test.mh
 
 ## Fora do escopo e pendências
 - A abertura de issue e a notificação ao Raven ficam na Fase 07.
-- O agendamento fica na Fase 06.
+- O agendamento saiu do escopo em 2026-12-06 (Fase 06 removida): um horário vem de um agendador externo que chama a API.
 - A execução de candidatas fica na Fase 08.
 - EX-02 (Windows Forms) fica na Fase 11.
 - O IN-02 completo, com o PR integrado, depende da Fase 08.

@@ -1,0 +1,576 @@
+// Automations: the copy of the monorepo kept by the Three-Eyed Raven, the
+// automation contract and Drogon's catalog (F05-E01).
+//
+// - Monorepo: the local copy is DRACARYS_DATA_DIR/monorepo, a clone kept by the
+//   Raven's sync loop (raven/lib/sync-tools.mh), and the version available for
+//   execution is refs/dracarys/available in it. Only the Raven writes to the
+//   copy; Drogon and the other agents read objects and refs (git ls-tree,
+//   cat-file and archive), which a concurrent fetch or pull does not disturb.
+// - AutomationContract: the pure rules of the index (dracarys.json at the root
+//   of the monorepo), of the manifest and of the profile, as
+//   src/tests/test-monorepo/AUTOMATION-CONTRACT.md fixes them. The index maps
+//   each automation id to the path of its manifest, a dracarys.json whose folder
+//   is the automation folder, anywhere in the monorepo, and each profile id to
+//   the path of its file. An index, a manifest or a profile with a missing
+//   field, an unknown field or a value outside the contract is rejected.
+// - Catalog: reads the index of a commit and the files it lists, without a
+//   working tree, and records them in Drogon's tables profile and automation,
+//   with the enablement of DROGON_ENABLED_AUTOMATIONS and
+//   DROGON_ENABLED_PROFILES, and the commit in the catalog row. Only what the
+//   index lists enters the catalog. A commit without a valid index has no
+//   catalog: nothing is recorded, and the previous catalog stays. A listed file
+//   that is missing or rejected is left out of the catalog and its problem goes
+//   to the log. An automation is enabled when it is listed in
+//   DROGON_ENABLED_AUTOMATIONS and its profile is in the catalog and listed in
+//   DROGON_ENABLED_PROFILES.
+// - The rows are written one statement at a time, by upsert, and the catalog row
+//   last: the API never sees the tables empty, and a process that ends in the
+//   middle leaves the old commit in catalog, so the next load starts over.
+import {Git, Repository} from "git.mh"
+import {Shell} from "shell.mh"
+import {Sqlite} from "db.mh"
+
+/// A file of a commit: its path in the monorepo and its text.
+export type CatalogFile = { path: string, text: string }
+
+/// What a commit has for the catalog: the text of its index (null when the
+/// commit has none) and the files the index lists that the commit has.
+export type CatalogSource = { index?: string, files: CatalogFile[] }
+
+/// The catalog of a commit, ready to be recorded: whether it can be recorded
+/// (false when the commit has no valid index), the rows of profile and of
+/// automation, and the problems of what was left out.
+export type CatalogPlan = { commit: string, loadable: bool, profiles: any[], automations: any[], problems: string[] }
+
+/// Where an automation is in a version, from the version's index: the path of
+/// its manifest, its folder and the paths of the listed profiles (id → path);
+/// or, when ok is false, the failure code and its message.
+export type AutomationLocation = { ok: bool, code: string, message: string, manifest: string, folder: string, profiles: any }
+
+export tool Monorepo {
+    // The local copy, inside the instance's data directory.
+    copy_dir(data_dir: string): string -> fs.join(data_dir, "monorepo")
+
+    available_ref(): string -> "refs/dracarys/available"
+
+    // missing: the path does not exist; valid: a directory with .git; corrupt: it
+    // exists without .git (an empty directory included), or a file is in its place.
+    copy_state(path: string): string {
+        if (!fs.exists(path)) {
+            return "missing"
+        }
+
+        if (!dir.exists(path)) {
+            return "corrupt"
+        }
+
+        if (fs.exists(fs.join(path, ".git"))) {
+            return "valid"
+        }
+
+        return "corrupt"
+    }
+
+    // The full SHA of refs/dracarys/available, or null when the copy is not valid
+    // or the ref does not exist. Without .git, git is not called: it would find a
+    // repository above the copy.
+    available_version(path: string): string {
+        if (self.copy_state(path) != "valid") {
+            return null
+        }
+
+        var argv = Git.local_argv(["rev-parse", "--verify", "--quiet", "${self.available_ref()}^{commit}"])
+        var result = Shell.try_run(argv, Git.shell_options({dir: path}, path))
+
+        if (result.exit_code == 0) {
+            var sha = result.stdout.trim()
+
+            Git.require_sha(sha)
+
+            return sha
+        }
+
+        if (result.exit_code == 1 && result.stderr.trim().is_empty()) {
+            return null
+        }
+
+        fail(Git.failure_message("rev-parse", result))
+    }
+
+    // The copy as a repository for local reads. The commands' timeout is the
+    // default of Shell, 60s, as in available_version.
+    repository(path: string): Repository -> {dir: path}
+}
+
+export tool AutomationContract {
+    // The index of the monorepo, at its root.
+    index_file(): string -> "dracarys.json"
+
+    index_fields(): string[] -> ["automations", "profiles"]
+
+    manifest_fields(): string[] -> ["id", "kind", "profile", "project", "arguments", "result"]
+
+    profile_fields(): string[] -> ["os", "os_version", "architecture", "runtime", "sdk", "build_tool", "requires_desktop", "dependencies"]
+
+    // An automation id: lowercase letters, digits and hyphens.
+    is_automation_id(text: string): bool -> text.matches("[a-z0-9][a-z0-9-]*")
+
+    // A profile id is its key in the index; it goes into messages.
+    is_profile_id(text: string): bool -> text.matches("[A-Za-z0-9][A-Za-z0-9._-]*")
+
+    // A manifest path of the index: a dracarys.json inside a folder of the
+    // monorepo, never the index itself.
+    is_manifest_path(path: any): bool {
+        if (!is_string(path)) {
+            return false
+        }
+
+        return self.is_inner_path(path) && path.ends_with("/dracarys.json")
+    }
+
+    // A profile path of the index: a .json file inside the monorepo.
+    is_profile_path(path: any): bool {
+        if (!is_string(path)) {
+            return false
+        }
+
+        return self.is_inner_path(path) && path.ends_with(".json")
+    }
+
+    // The automation folder: the folder of its manifest.
+    manifest_folder(path: string): string -> path.split("/")[..^1].join("/")
+
+    // The value of a JSON text, or null when the text is not JSON.
+    parse(text: string): any {
+        try {
+            return json.parse(text)
+        } catch (e) {
+            return null
+        }
+    }
+
+    // The problems of the index as a whole. With any of them, the version has no
+    // catalog.
+    index_problems(value: any): string[] {
+        if (!is_object(value)) {
+            return ["not a JSON object"]
+        }
+
+        var found = self.field_problems(value, self.index_fields())
+
+        if (!found.is_empty()) {
+            return found
+        }
+
+        if (!is_object(value.automations)) {
+            found = found.append("automations must be an object of automation ids and manifest paths")
+        }
+
+        if (!is_object(value.profiles)) {
+            found = found.append("profiles must be an object of profile ids and profile paths")
+        }
+
+        return found
+    }
+
+    // The problem of a version's index, prefixed with its name, or "" when the
+    // index is valid. The text is null when the version has no index.
+    index_problem(text: string, version: string): string {
+        if (text == null) {
+            return "${self.index_file()} is not in version ${version}"
+        }
+
+        var found = self.index_problems(self.parse(text))
+
+        return if (found.is_empty()) "" else "${self.index_file()}: ${found.join("; ")}"
+    }
+
+    // The problems of an automation entry of the index: its id and its path.
+    automation_entry_problems(id: string, path: any): string[] {
+        var found = []
+
+        if (!self.is_automation_id(id)) {
+            found = found.append("the id must have lowercase letters, digits and hyphens")
+        }
+
+        if (!self.is_manifest_path(path)) {
+            found = found.append("the path must be a dracarys.json file inside a folder of the monorepo, relative, with / as separator")
+        }
+
+        return found
+    }
+
+    // The problems of a profile entry of the index: its id and its path.
+    profile_entry_problems(id: string, path: any): string[] {
+        var found = []
+
+        if (!self.is_profile_id(id)) {
+            found = found.append("the id must have letters, digits, dots, underscores and hyphens")
+        }
+
+        if (!self.is_profile_path(path)) {
+            found = found.append("the path must be a .json file inside the monorepo, relative, with / as separator")
+        }
+
+        return found
+    }
+
+    // The valid profile entries of a valid index: id → path.
+    profile_paths(index: any): any {
+        var paths = {}
+
+        for (var id in index.profiles.keys()) {
+            var path = index.profiles.get(id)
+
+            if (self.profile_entry_problems(id, path).is_empty()) {
+                paths[id] = path
+            }
+        }
+
+        return paths
+    }
+
+    // Pure rule: where the automation is in a version, from the text of the
+    // version's index (null when it has none). A version without a valid index
+    // and an invalid entry are INVALID_MANIFEST; an automation that the index
+    // does not list is AUTOMATION_UNKNOWN.
+    locate(text: string, automation: string, version: string): AutomationLocation {
+        var none = {ok: false, code: "INVALID_MANIFEST", message: "", manifest: "", folder: "", profiles: {}}
+        var problem = self.index_problem(text, version)
+
+        if (!problem.is_empty()) {
+            return none with { message: problem }
+        }
+
+        var index = json.parse(text)
+        var manifest = index.automations.get(automation)
+
+        if (manifest == null) {
+            return none with { code: "AUTOMATION_UNKNOWN", message: "automation ${automation} is not in version ${version}" }
+        }
+
+        var found = self.automation_entry_problems(automation, manifest)
+
+        if (!found.is_empty()) {
+            return none with { message: "${self.index_file()}: automation ${automation}: ${found.join("; ")}" }
+        }
+
+        return {ok: true, code: "", message: "", manifest: manifest, folder: self.manifest_folder(manifest), profiles: self.profile_paths(index)}
+    }
+
+    // The problems of a manifest that the index lists under the id.
+    manifest_problems(id: string, value: any): string[] {
+        if (!is_object(value)) {
+            return ["not a JSON object"]
+        }
+
+        var found = self.field_problems(value, self.manifest_fields())
+
+        if (!found.is_empty()) {
+            return found
+        }
+
+        if (!is_string(value.id) || value.id != id) {
+            found = found.append("id must be the automation id listed in dracarys.json")
+        }
+
+        if (!["console", "winforms"].contains(value.kind)) {
+            found = found.append("kind must be console or winforms")
+        }
+
+        if (!is_string(value.profile) || !self.is_profile_id(value.profile)) {
+            found = found.append("profile must be a profile identifier")
+        }
+
+        if (!is_string(value.project) || !self.is_inner_path(value.project)) {
+            found = found.append("project must be a relative path inside the automation folder, with / as separator")
+        }
+
+        if (!is_array(value.arguments) || !value.arguments.all((item) -> is_string(item))) {
+            found = found.append("arguments must be an array of strings")
+        }
+
+        if (value.result != "file") {
+            found = found.append("result must be file")
+        }
+
+        return found
+    }
+
+    // The problems of a profile that the index lists.
+    profile_problems(value: any): string[] {
+        if (!is_object(value)) {
+            return ["not a JSON object"]
+        }
+
+        var found = self.field_problems(value, self.profile_fields())
+
+        if (!found.is_empty()) {
+            return found
+        }
+
+        if (!["linux", "windows"].contains(value.os)) {
+            found = found.append("os must be linux or windows")
+        }
+
+        if (!is_string(value.os_version) || value.os_version.trim().is_empty()) {
+            found = found.append("os_version must be a non-empty string")
+        }
+
+        if (!["x64", "x86", "arm64"].contains(value.architecture)) {
+            found = found.append("architecture must be x64, x86 or arm64")
+        }
+
+        if (!is_string(value.runtime) || !value.runtime.matches("[A-Za-z.][A-Za-z0-9.]* [0-9]+\\.[0-9]+")) {
+            found = found.append("runtime must be a framework name and its major.minor version")
+        }
+
+        if (!is_string(value.sdk) || !value.sdk.matches("[0-9]+\\.[0-9]+\\.[0-9]+")) {
+            found = found.append("sdk must be a version major.minor.patch")
+        }
+
+        if (!["dotnet", "msbuild"].contains(value.build_tool)) {
+            found = found.append("build_tool must be dotnet or msbuild")
+        }
+
+        if (!is_bool(value.requires_desktop)) {
+            found = found.append("requires_desktop must be a boolean")
+        }
+
+        if (!is_array(value.dependencies) || !value.dependencies.all((item) -> is_string(item))) {
+            found = found.append("dependencies must be an array of strings")
+        }
+
+        return found
+    }
+
+    // Missing and unknown fields, in this order.
+    field_problems(value: any, fields: string[]): string[] {
+        var keys = value.keys()
+        var missing = fields.filter((field) -> !keys.contains(field)).map((field) -> "missing field ${field}")
+        var unknown = keys.filter((key) -> !fields.contains(key)).map((key) -> "unknown field ${key}")
+
+        return [...missing, ...unknown]
+    }
+
+    // A relative path with / as separator, without empty, "." or ".." segments.
+    is_inner_path(path: string): bool {
+        if (path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains(":")) {
+            return false
+        }
+
+        return !path.split("/").any((segment) -> segment.is_empty() || segment == "." || segment == "..")
+    }
+}
+
+export tool Catalog {
+    // The index of the commit and the files it lists that the commit has, read
+    // from the copy without a working tree. Nothing else of the commit is read.
+    read(copy: string, sha: string): CatalogSource {
+        var repo = Monorepo.repository(copy)
+        var index_file = AutomationContract.index_file()
+
+        if (!Git.files(repo, sha, [index_file]).contains(index_file)) {
+            return {index: null, files: []}
+        }
+
+        var index = Git.blob(repo, sha, index_file)
+        var listed = self.listed_paths(AutomationContract.parse(index))
+        var present = if (listed.is_empty()) [] else Git.files(repo, sha, listed).filter((path) -> listed.contains(path))
+
+        return {index: index, files: present.map((path) -> {path: path, text: Git.blob(repo, sha, path)})}
+    }
+
+    // The valid paths that an index lists, each once; none when the index is
+    // invalid.
+    listed_paths(index: any): string[] {
+        if (!AutomationContract.index_problems(index).is_empty()) {
+            return []
+        }
+
+        var manifests = index.automations.values().filter((path) -> AutomationContract.is_manifest_path(path))
+        var profiles = index.profiles.values().filter((path) -> AutomationContract.is_profile_path(path))
+
+        return [...manifests, ...profiles].unique()
+    }
+
+    // The text of a listed file, or null when the commit does not have it.
+    text_of(files: CatalogFile[], path: string): string -> files.find((file) -> file.path == path)?.text
+
+    // Pure rule: the rows of the commit's catalog from its index, the files the
+    // index lists and the enablement lists. A commit without a valid index is
+    // refused whole. An entry or a listed file with a problem is left out and
+    // goes to problems, as does an enabled id that is not in the catalog.
+    plan(sha: string, source: CatalogSource, enabled_automations: string[], enabled_profiles: string[]): CatalogPlan {
+        var index_problem = AutomationContract.index_problem(source?.index, sha)
+
+        if (!index_problem.is_empty()) {
+            return self.refused(sha, index_problem)
+        }
+
+        var index = json.parse(source.index)
+        var problems = []
+        var profiles = []
+        var automations = []
+
+        for (var id in index.profiles.keys()) {
+            var entry = self.profile_entry(id, index.profiles.get(id), source.files)
+
+            if (entry.problem.is_empty()) {
+                profiles = profiles.append(self.profile_row(id, entry.value, enabled_profiles.contains(id)))
+            } else {
+                problems = problems.append(entry.problem)
+            }
+        }
+
+        var profile_ids = profiles.map((row) -> row.id)
+        var enabled_profile_ids = profiles.filter((row) -> row.enabled).map((row) -> row.id)
+
+        for (var id in index.automations.keys()) {
+            var path = index.automations.get(id)
+            var entry = self.automation_entry(id, path, source.files)
+
+            if (entry.problem.is_empty()) {
+                var manifest = entry.value
+
+                if (!profile_ids.contains(manifest.profile)) {
+                    problems = problems.append("${path}: profile ${manifest.profile} is not in the catalog")
+                }
+
+                automations = automations.append(self.automation_row(sha, AutomationContract.manifest_folder(path), manifest, enabled_automations.contains(id) && enabled_profile_ids.contains(manifest.profile)))
+            } else {
+                problems = problems.append(entry.problem)
+            }
+        }
+
+        var automation_ids = automations.map((row) -> row.id)
+        var unknown_automations = enabled_automations.filter((id) -> !automation_ids.contains(id)).map((id) -> "DROGON_ENABLED_AUTOMATIONS: ${id} is not in the catalog")
+        var unknown_profiles = enabled_profiles.filter((id) -> !profile_ids.contains(id)).map((id) -> "DROGON_ENABLED_PROFILES: ${id} is not in the catalog")
+
+        return {commit: sha, loadable: true, profiles: profiles, automations: automations, problems: [...problems, ...unknown_automations, ...unknown_profiles]}
+    }
+
+    // The plan of a commit without a valid index: nothing to record.
+    refused(sha: string, problem: string): CatalogPlan -> {commit: sha, loadable: false, profiles: [], automations: [], problems: [problem]}
+
+    // A profile entry of the index: its definition, or the problem that leaves
+    // it out ("" when there is none).
+    profile_entry(id: string, path: any, files: CatalogFile[]): any {
+        var found = AutomationContract.profile_entry_problems(id, path)
+
+        if (!found.is_empty()) {
+            return {problem: "${AutomationContract.index_file()}: profile ${id}: ${found.join("; ")}", value: null}
+        }
+
+        var text = self.text_of(files, path)
+
+        if (text == null) {
+            return {problem: "${path}: listed in ${AutomationContract.index_file()} but not in the commit", value: null}
+        }
+
+        var value = AutomationContract.parse(text)
+        var problems = AutomationContract.profile_problems(value)
+
+        if (!problems.is_empty()) {
+            return {problem: "${path}: ${problems.join("; ")}", value: null}
+        }
+
+        return {problem: "", value: value}
+    }
+
+    // An automation entry of the index: its manifest, or the problem that leaves
+    // it out ("" when there is none).
+    automation_entry(id: string, path: any, files: CatalogFile[]): any {
+        var found = AutomationContract.automation_entry_problems(id, path)
+
+        if (!found.is_empty()) {
+            return {problem: "${AutomationContract.index_file()}: automation ${id}: ${found.join("; ")}", value: null}
+        }
+
+        var text = self.text_of(files, path)
+
+        if (text == null) {
+            return {problem: "${path}: listed in ${AutomationContract.index_file()} but not in the commit", value: null}
+        }
+
+        var value = AutomationContract.parse(text)
+        var problems = AutomationContract.manifest_problems(id, value)
+
+        if (!problems.is_empty()) {
+            return {problem: "${path}: ${problems.join("; ")}", value: null}
+        }
+
+        return {problem: "", value: value}
+    }
+
+    profile_row(id: string, value: any, enabled: bool): any -> {
+        id: id,
+        os: value.os,
+        os_version: value.os_version,
+        architecture: value.architecture,
+        runtime: value.runtime,
+        build_tool: value.build_tool,
+        requires_desktop: value.requires_desktop,
+        definition: value,
+        enabled: enabled
+    }
+
+    // path is the automation folder, the folder of its manifest.
+    automation_row(sha: string, folder: string, manifest: any, enabled: bool): any -> {
+        id: manifest.id,
+        profile_id: manifest.profile,
+        kind: manifest.kind,
+        path: folder,
+        manifest: manifest,
+        enabled: enabled,
+        source_version: sha
+    }
+
+    // Records the plan: upserts the rows, deletes those of other commits and, last,
+    // the catalog row with the commit and the date.
+    store(plan: CatalogPlan, now: string): bool {
+        for (var row in plan.profiles) {
+            Sqlite.exec("INSERT INTO profile (id, os, os_version, architecture, runtime, build_tool, requires_desktop, definition, enabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO UPDATE SET os = excluded.os, os_version = excluded.os_version, architecture = excluded.architecture, runtime = excluded.runtime, build_tool = excluded.build_tool, requires_desktop = excluded.requires_desktop, definition = excluded.definition, enabled = excluded.enabled", row.id, row.os, row.os_version, row.architecture, row.runtime, row.build_tool, row.requires_desktop, row.definition, row.enabled)
+        }
+
+        for (var row in plan.automations) {
+            Sqlite.exec("INSERT INTO automation (id, profile_id, kind, path, manifest, enabled, source_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO UPDATE SET profile_id = excluded.profile_id, kind = excluded.kind, path = excluded.path, manifest = excluded.manifest, enabled = excluded.enabled, source_version = excluded.source_version", row.id, row.profile_id, row.kind, row.path, row.manifest, row.enabled, row.source_version)
+        }
+
+        Sqlite.exec("DELETE FROM automation WHERE id NOT IN (SELECT value FROM json_each(?1))", plan.automations.map((row) -> row.id))
+        Sqlite.exec("DELETE FROM profile WHERE id NOT IN (SELECT value FROM json_each(?1))", plan.profiles.map((row) -> row.id))
+        Sqlite.exec("INSERT INTO catalog (id, commit_sha, loaded_at) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET commit_sha = excluded.commit_sha, loaded_at = excluded.loaded_at", plan.commit, now)
+
+        return true
+    }
+
+    // Reads, plans and records the catalog of the commit. A refused plan (no
+    // valid index) records nothing, so the previous catalog stays. Returns the
+    // plan, whose problems the caller logs.
+    load(copy: string, sha: string, enabled_automations: string[], enabled_profiles: string[], now: string): CatalogPlan {
+        var plan = self.plan(sha, self.read(copy, sha), enabled_automations, enabled_profiles)
+
+        if (plan.loadable) {
+            self.store(plan, now)
+        }
+
+        return plan
+    }
+
+    // The commit of the loaded catalog, or "" before the first load.
+    commit(): string -> Sqlite.queryValue("SELECT commit_sha FROM catalog WHERE id = 1") ?? ""
+
+    // The ids of the enabled automations, the filter of the reservation.
+    enabled_automations(): string[] -> Sqlite.query("SELECT id FROM automation WHERE enabled = 1 ORDER BY id").map((row) -> row.id)
+
+    // The definition of a profile of the catalog, or null.
+    profile(id: string): any -> Sqlite.queryValue("SELECT definition FROM profile WHERE id = ?1", id)
+
+    // The log line of a load.
+    describe(plan: CatalogPlan): string {
+        var enabled = plan.automations.filter((row) -> row.enabled).map((row) -> row.id)
+        var list = if (enabled.is_empty()) "none" else enabled.join(", ")
+
+        return "catalog loaded from ${plan.commit}: ${plan.automations.size()} automation(s), ${plan.profiles.size()} profile(s); enabled: ${list}"
+    }
+}

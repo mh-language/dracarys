@@ -1,0 +1,14 @@
+/// Typed skill: like the Raven's RegisterIssue, it needs a typed input.
+workflow Register {
+    input notification_id: string
+    input issue_number: number
+
+    var answer = {status: ""}
+
+    step Answer {
+        time.sleep(3s)
+        answer = {status: "registered", issue: issue_number}
+    }
+
+    output: answer
+}

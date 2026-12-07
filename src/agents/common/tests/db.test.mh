@@ -1,0 +1,323 @@
+// Tests of common/db.mh (F01-T05, F01-T10). The unit cases use Drogon's test
+// file (Db.open_test(Agent.Drogon)) and switch to other agents' to check the
+// switch; the process cases run tests/fixtures/db-open.mh with DROGON_DB and
+// RAVEN_DB pointing to temporary files.
+import {Db, Agent, Sqlite} from "../db.mh"
+import {TestSupport} from "../../tests/support.mh"
+
+/// A workflow of an agent, run by Name.run inside a test: its Db.open goes to
+/// the agent's test file.
+workflow DbTestWorkflow {
+    step Write {
+        Db.open(Agent.Raven)
+        Sqlite.execScript("CREATE TABLE IF NOT EXISTS db_test_workflow (id INTEGER PRIMARY KEY);")
+    }
+}
+
+test db {
+    describe schema_applied_twice_does_not_fail {
+        Db.open_test(Agent.Drogon)
+
+        var schema_dir = TestSupport.temp_dir("db-schema")
+        var file = fs.join(schema_dir, "schema.sql")
+
+        fs.write(file, """
+            CREATE TABLE IF NOT EXISTS db_test_item (
+                id     INTEGER PRIMARY KEY,
+                name   TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                data   JSON
+            );
+            CREATE INDEX IF NOT EXISTS db_test_item_status ON db_test_item (status);
+        """)
+
+        Sqlite.execScript("DROP TABLE IF EXISTS db_test_item;")
+        Db.apply_schema(file)
+        Db.apply_schema(file)
+
+        var objects = Db.objects()
+
+        includes(objects, {type: "table", name: "db_test_item"})
+        includes(objects, {type: "index", name: "db_test_item_status"})
+
+        Sqlite.execScript("DROP TABLE IF EXISTS db_test_item;")
+        TestSupport.discard("db-schema")
+    }
+
+    describe schema_with_error_rolls_everything_back {
+        Db.open_test(Agent.Drogon)
+
+        var message = ""
+
+        try {
+            Sqlite.execScript("CREATE TABLE db_test_partial (id INTEGER); CREATE TABLE db_test_partial (id INTEGER);")
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("already exists"))
+        is_false(Db.objects().any((object) -> object.name == "db_test_partial"))
+    }
+
+    describe wal_stays_enabled {
+        Db.open_test(Agent.Drogon)
+
+        are_equal(Db.enable_wal(), "wal")
+        are_equal(Db.enable_wal(), "wal")
+        are_equal(Db.journal_mode(), "wal")
+    }
+
+    describe now_is_utc_iso_8601_with_z {
+        is_true(Db.now().matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z"))
+    }
+
+    describe list_goes_in_through_json_each_and_comes_back_as_object {
+        Db.open_test(Agent.Drogon)
+        Sqlite.execScript("""
+            DROP TABLE IF EXISTS db_test_list;
+            CREATE TABLE db_test_list (id INTEGER PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', data JSON);
+        """)
+
+        Sqlite.exec("INSERT INTO db_test_list (name, data) VALUES (?1, ?2)", "a", {list: [1, 2]})
+        Sqlite.exec("INSERT INTO db_test_list (name, data) VALUES (?1, ?2)", "b", null)
+        Sqlite.exec("INSERT INTO db_test_list (name, data) VALUES (?1, ?2)", "c", Db.json_list(["x"]))
+
+        var filter = Db.in_list("name", 1)
+        var chosen = Sqlite.query("SELECT name FROM db_test_list WHERE ${filter} ORDER BY name", ["a", "c"])
+        var none = Sqlite.query("SELECT name FROM db_test_list WHERE ${filter}", [])
+        var rows = Sqlite.query("SELECT name, data FROM db_test_list ORDER BY name")
+
+        are_equal(chosen, [{name: "a"}, {name: "c"}])
+        are_equal(none, [])
+        are_equal(rows[0].data, {list: [1, 2]})
+        are_equal(Db.list(rows[0].data.list), [1, 2])
+        are_equal(Db.list(rows[1].data), [])
+        are_equal(Db.list(rows[2].data), ["x"])
+
+        Sqlite.execScript("DROP TABLE IF EXISTS db_test_list;")
+    }
+
+    describe update_returning_reserves_each_item_once {
+        Db.open_test(Agent.Drogon)
+        Sqlite.execScript("""
+            DROP TABLE IF EXISTS db_test_queue;
+            CREATE TABLE db_test_queue (id INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending');
+            INSERT INTO db_test_queue (id) VALUES (1), (2), (3);
+        """)
+
+        var reservation = "UPDATE db_test_queue SET status = 'reserved' WHERE id IN (SELECT id FROM db_test_queue WHERE status = 'pending' ORDER BY id LIMIT ?1) RETURNING id"
+
+        are_equal(Sqlite.query(reservation, 2).size(), 2)
+        are_equal(Sqlite.query(reservation, 2).size(), 1)
+        are_equal(Sqlite.query(reservation, 2).size(), 0)
+
+        Sqlite.execScript("DROP TABLE IF EXISTS db_test_queue;")
+    }
+
+    describe list_normalizes_text_and_null_columns {
+        are_equal(Db.list(null), [])
+        are_equal(Db.list(""), [])
+        are_equal(Db.list("[1, 2]"), [1, 2])
+        are_equal(Db.list(["a"]), ["a"])
+        are_equal(Db.json_list([]), "[]")
+
+        var message = ""
+
+        try {
+            Db.list("{\"a\": 1}")
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("JSON list expected"))
+    }
+
+    describe in_list_only_accepts_valid_column_and_parameter {
+        are_equal(Db.in_list("automation_id", 1), "automation_id IN (SELECT value FROM json_each(?1))")
+        are_equal(Db.in_list("c.automation_id", 3), "c.automation_id IN (SELECT value FROM json_each(?3))")
+
+        var column = ""
+
+        try {
+            Db.in_list("id) OR (1=1", 1)
+        } catch (e) {
+            column = "${e}"
+        }
+
+        is_true(column.contains("invalid column"))
+
+        var parameter = ""
+
+        try {
+            Db.in_list("id", 0)
+        } catch (e) {
+            parameter = "${e}"
+        }
+
+        is_true(parameter.contains("invalid parameter"))
+    }
+
+    describe resolve_is_the_rule_of_the_path {
+        are_equal(Db.resolve("DROGON_DB", false, " /var/lib/dracarys/drogon.db "), "/var/lib/dracarys/drogon.db")
+        are_equal(Db.resolve("RAVEN_DB", true, ""), Db.test_file(Agent.Raven))
+        are_equal(Db.resolve("RAVEN_DB", true, "/ignored/in/test/mode.db"), Db.test_file(Agent.Raven))
+
+        var not_opened = ""
+
+        try {
+            Db.resolve("", false, "/var/lib/dracarys/drogon.db")
+        } catch (e) {
+            not_opened = "${e}"
+        }
+
+        is_true(not_opened.contains("database not opened: call Db.open(Agent.<agent>) before using Sqlite"))
+
+        var missing = ""
+
+        try {
+            Db.resolve("GENDRY_DB", false, "  ")
+        } catch (e) {
+            missing = "${e}"
+        }
+
+        is_true(missing.contains("GENDRY_DB: missing"))
+
+        var unknown = ""
+
+        try {
+            Db.resolve("OTHER_DB", true, "")
+        } catch (e) {
+            unknown = "${e}"
+        }
+
+        is_true(unknown.contains("not a database variable: OTHER_DB"))
+    }
+
+    describe each_agent_has_its_variable {
+        are_equal(Db.variable(Agent.Drogon), "DROGON_DB")
+        are_equal(Db.variable(Agent.Raven), "RAVEN_DB")
+        are_equal(Db.variable(Agent.Gendry), "GENDRY_DB")
+        are_equal(Db.variable(Agent.Samwell), "SAMWELL_DB")
+
+        for (var agent in Agent.values()) {
+            are_equal(Db.agent_of(Db.variable(agent)), agent)
+        }
+    }
+
+    describe each_agent_has_its_test_file {
+        are_equal(Db.test_file(Agent.Drogon), fs.join(os.cwd(), ".mhl", "test-tmp", "db", "drogon.db"))
+        are_equal(Db.test_file(Agent.Raven), fs.join(os.cwd(), ".mhl", "test-tmp", "db", "raven.db"))
+        are_equal(Db.test_file(Agent.Gendry), fs.join(os.cwd(), ".mhl", "test-tmp", "db", "gendry.db"))
+        are_equal(Db.test_file(Agent.Samwell), fs.join(os.cwd(), ".mhl", "test-tmp", "db", "samwell.db"))
+    }
+
+    describe test_mode_switches_open_to_the_agent_test_file {
+        Db.open_test(Agent.Drogon)
+
+        are_equal(Db.path(), Db.test_file(Agent.Drogon))
+        is_true(Db.open(Agent.Samwell))
+        are_equal(Db.path(), Db.test_file(Agent.Samwell))
+        is_true(Db.open(Agent.Drogon))
+        are_equal(Db.path(), Db.test_file(Agent.Drogon))
+    }
+
+    describe a_workflow_run_inside_a_test_uses_the_test_file {
+        Db.open_test(Agent.Drogon)
+
+        var result = DbTestWorkflow.run()
+
+        are_equal(result.state, "completed")
+        are_equal(Db.path(), Db.test_file(Agent.Raven))
+        includes(Db.objects(), {type: "table", name: "db_test_workflow"})
+
+        Sqlite.execScript("DROP TABLE IF EXISTS db_test_workflow;")
+        Db.open(Agent.Drogon)
+
+        is_false(Db.objects().any((object) -> object.name == "db_test_workflow"))
+    }
+
+    describe switching_agents_switches_the_database {
+        Db.open_test(Agent.Drogon)
+        Sqlite.execScript("DROP TABLE IF EXISTS db_test_switch; CREATE TABLE db_test_switch (id INTEGER PRIMARY KEY);")
+        Sqlite.exec("INSERT INTO db_test_switch (id) VALUES (?1)", 1)
+
+        Db.open(Agent.Raven)
+        Sqlite.execScript("DROP TABLE IF EXISTS db_test_switch;")
+
+        is_false(Db.objects().any((object) -> object.name == "db_test_switch"))
+
+        Db.open(Agent.Drogon)
+
+        are_equal(Sqlite.query("SELECT count(*) AS n FROM db_test_switch")[0].n, 1)
+
+        Sqlite.execScript("DROP TABLE IF EXISTS db_test_switch;")
+    }
+
+    describe process_opens_the_database_of_drogon_db {
+        var root = TestSupport.agents_root()
+        var state = TestSupport.temp_dir("db-process")
+        var db = fs.join(state, "data", "drogon.db")
+        var result = TestSupport.run_mhl(fs.join(root, "tests", "fixtures", "db-open.mh"), ["DROGON_DB=${db}"], state)
+
+        are_equal(result.exit_code, 0)
+        is_true(fs.exists(db))
+
+        TestSupport.discard("db-process")
+    }
+
+    describe process_without_drogon_db_fails {
+        var root = TestSupport.agents_root()
+        var state = TestSupport.temp_dir("db-process")
+        var result = TestSupport.run_mhl(fs.join(root, "tests", "fixtures", "db-open.mh"), ["DROGON_DB="], state)
+
+        are_equal(result.exit_code, 1)
+        is_true(result.stderr.contains("DROGON_DB: missing"))
+
+        TestSupport.discard("db-process")
+    }
+
+    describe process_without_open_fails_before_using_the_database {
+        var root = TestSupport.agents_root()
+        var state = TestSupport.temp_dir("db-process")
+        var db = fs.join(state, "data", "drogon.db")
+        var result = TestSupport.run_mhl(fs.join(root, "tests", "fixtures", "db-open.mh"), ["DROGON_DB=${db}", "DRACARYS_TEST_SCENARIO=no_open"], state)
+
+        are_equal(result.exit_code, 1)
+        is_true(result.stderr.contains("database not opened"))
+        is_false(fs.exists(db))
+
+        TestSupport.discard("db-process")
+    }
+
+    describe process_switches_between_the_agents_databases {
+        var root = TestSupport.agents_root()
+        var state = TestSupport.temp_dir("db-process")
+        var drogon = fs.join(state, "data", "drogon.db")
+        var raven = fs.join(state, "data", "raven.db")
+        var result = TestSupport.run_mhl(fs.join(root, "tests", "fixtures", "db-open.mh"), ["DROGON_DB=${drogon}", "RAVEN_DB=${raven}", "DRACARYS_TEST_SCENARIO=switch"], state)
+        var lines = result.stdout.split("\n")
+
+        are_equal(result.exit_code, 0)
+        are_equal(result.stderr, "")
+        is_true(fs.exists(drogon))
+        is_true(fs.exists(raven))
+        includes(lines, "raven: [{\"name\":\"raven_fixture\",\"type\":\"table\"}]")
+        includes(lines, "drogon: [{\"name\":\"fixture\",\"type\":\"table\"}]")
+
+        TestSupport.discard("db-process")
+    }
+
+    describe process_switch_to_an_agent_without_its_variable_fails {
+        var root = TestSupport.agents_root()
+        var state = TestSupport.temp_dir("db-process")
+        var drogon = fs.join(state, "data", "drogon.db")
+        var result = TestSupport.run_mhl(fs.join(root, "tests", "fixtures", "db-open.mh"), ["DROGON_DB=${drogon}", "RAVEN_DB=", "DRACARYS_TEST_SCENARIO=switch"], state)
+
+        are_equal(result.exit_code, 1)
+        is_true(result.stderr.contains("RAVEN_DB: missing"))
+        is_false(result.stderr.contains(drogon))
+        is_true(fs.exists(drogon))
+
+        TestSupport.discard("db-process")
+    }
+}

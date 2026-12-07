@@ -37,14 +37,14 @@ The accepted formats:
 
 ## Masking of credentials in the log
 
-The MHL 3.1.0 runtime masks, as `[REDACTED]`, a value read from the environment in every later output and error, and keeps only a reference or a mask of it in checkpoints. A value is masked in two ways:
+The MHL 3.2.0 runtime masks, as `[REDACTED]`, a value read from the environment in every later output and error, and keeps only a reference or a mask of it in checkpoints. A value is masked in two ways:
 
 - **Automatic rule.** For `env("NAME")` when both conditions hold:
   - **Name.** Contains `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PASSPHRASE` or `CREDENTIAL`, or contains `KEY` together with `API`, `ACCESS`, `PRIVATE`, `SECRET`, `CLIENT`, `ENCRYPT` or `SIGNING`.
   - **Value.** Has 6 or more characters and is not a number nor `true`, `false`, `yes`, `no`, `null` or `none`.
-- **Explicit mark.** `env("NAME", sensitive: true)` masks the value whatever the name and the length.
+- **Explicit mark.** `env("NAME", sensitive: true)` masks the value whatever the name and the length, except a blank value, which is never masked. A short value is masked wherever its text appears, so a credential of 1 to 5 characters garbles the later output.
 
-`env("NAME", "default")`, with a default, does not mask the default. Dracarys reads every variable declared as sensitive with `sensitive: true` (`Config.env_value`), without a default, in `Config.require_valid` and in `Config.read`. A blank value is not marked: it counts as missing, and masking a space would hide every space of the startup message.
+`env("NAME", "default")`, with a default, does not mask the default. Dracarys reads every variable declared as sensitive with `sensitive: true` (`Config.env_value`), without a default, in `Config.require_valid` and in `Config.read`. A blank value counts as missing.
 
 The credentials whose name Dracarys defines still end in `_TOKEN`. The suffix stays as the naming rule and as a second net, since the automatic rule masks it by name too. `CommonVariables.credential` refuses any other suffix, and the tests of the `validate.mh` files check that every sensitive variable ends in `_TOKEN` and is in `CommonVariables.credential_names()`.
 
@@ -75,10 +75,8 @@ The section "Outside the `validate.mh` declarations" stays **out of the comparis
 | Name | Required | Type and format | Unit | Default | Example | Sensitive |
 |---|---|---|---|---|---|---|
 | `DROGON_DB` | yes | Absolute path of Drogon's SQLite, the same database that the API reads and writes. | — | — | `/var/lib/dracarys/drogon.db` | no |
-| `DROGON_ENABLED_AUTOMATIONS` | yes | List of automation ids that the instance runs. | — | — | `extract-orders,extract-orders-audit` | no |
-| `DROGON_ENABLED_PROFILES` | yes | List of execution profile ids that the instance serves. | — | — | `linux-dotnet8-x64` | no |
-| `DROGON_SCHEDULER_ENABLED` | no | Boolean. With `false`, a trigger scheduled by the operating system does not write a command. | — | `false` | `true` | no |
-| `DROGON_TIME_ZONE` | yes | IANA time zone of the local date and time of the scheduled triggers (`schedule_key` and `{local_date}`). Use the same `CRON_TZ` as the crontab. | — | — | `America/Sao_Paulo` | no |
+| `DROGON_ENABLED_AUTOMATIONS` | yes | List of automation ids that the instance runs, as the monorepo index (`dracarys.json`) lists them. | — | — | `extract-orders,extract-orders-audit` | no |
+| `DROGON_ENABLED_PROFILES` | yes | List of execution profile ids that the instance serves, as the monorepo index (`dracarys.json`) lists them. | — | — | `linux-dotnet8-x64` | no |
 | `DROGON_MAX_ATTEMPTS` | yes | Integer ≥ 1, counting the initial attempt. | attempts per command | — | `2` | no |
 | `DROGON_MAX_CONCURRENT` | yes | Integer ≥ 1. Global limit of the instance, added up across overlapping cycles. | running commands | — | `1` | no |
 | `DROGON_ATTEMPT_TIMEOUT` | yes | Duration of each attempt, applied by `timeout -k`. | `ms`, `s`, `m` or `h` | — | `2s` | no |
@@ -89,8 +87,9 @@ The section "Outside the `validate.mh` declarations" stays **out of the comparis
 | `DROGON_GITHUB_TOKEN` | yes | Drogon's GitHub credential: opens issues. | — | — | `ghp_…` | yes |
 | `DROGON_RAVEN_URL` | yes | `https://` or `http://` URL of the Raven's A2A server for Drogon. | — | — | `http://raven-a2a-drogon:8710` | no |
 | `DROGON_RAVEN_TOKEN` | yes | Drogon's credential on the `raven-a2a-drogon` server: the same value as the `MHL_SERVE_TOKEN` of that service. | — | — | `…` | yes |
+| `DROGON_HTTP_TIMEOUT` | yes | Duration of each HTTP call of Drogon's main loop: the GitHub REST API (search and creation of the fix issue) and the Raven's A2A server (`message/send` and `tasks/get`). | `ms`, `s`, `m` or `h` | — | `30s` | no |
 
-Scheduling belongs to the operating system: the `supercronic` crontab of the `drogon-scheduler` service, or the Task Scheduler, runs `drogon/enqueue.mh`, which only writes the scheduled command, and the continuous Drogon runs it. That is why there is no `DROGON_SCHEDULE`. The Drogon loop waits a fixed 2 s when it has nothing to do, so there is no `DROGON_INTERVAL` either.
+Drogon does not schedule runs: it runs only the commands that the API writes, from `POST /v1/executions` and from the validations. A run at a set time comes from an external scheduler, such as cron or the Windows Task Scheduler, that calls `POST /v1/executions` through the gateway. That is why there is no `DROGON_SCHEDULE` and no scheduler variable. The Drogon loop waits a fixed 2 s when it has nothing to do, so there is no `DROGON_INTERVAL` either.
 
 ## Three-Eyed Raven
 
@@ -192,4 +191,5 @@ Only for tests. Never define them in production.
 | `DRACARYS_TEST_TIMEOUT` | `tests/fixtures/shell-timeout.mh` | duration | Timeout of the `Shell` process test (F01-CA06). |
 | `DRACARYS_TEST_SCENARIO` | `tests/fixtures/db-open.mh` | `no_open` or `switch` | Chooses the scenario of the `Db` process test: without `Db.open`, or switching from Drogon's database to the Raven's and back. |
 | `DRACARYS_TEST_AGENT` | `tests/fixtures/schema-apply.mh` | `Drogon`, `Raven`, `Gendry` or `Samwell` | Chooses the schema of the F01-CA05 process test. |
-| `DRACARYS_MAX_CYCLES` | `raven/sync.mh` (`SyncLoop`) | integer ≥ 1 | Ends the loop with `break`, and exit code 0, after that many iterations. Missing: the loop does not end. Invalid: the startup fails, like the other variables. |
+| `DRACARYS_MAX_CYCLES` | `raven/sync.mh` (`SyncLoop`) and `drogon/drogon.mh` (`DrogonLoop`) | integer ≥ 1 | Ends the loop with `break`, and exit code 0, after that many iterations. Missing: the loop does not end. Invalid: the startup fails, like the other variables. |
+| `DRACARYS_TEST_PLATFORM` | `drogon/lib/execution.mh` (`WorkerSettings`), validated also by `drogon/drogon.mh` | `linux`, `windows` or `darwin` | Replaces `os.platform()` in the profile check and in the choice of the attempt timeout, so that the Linux path (GNU `timeout`) runs on a development host with fake `dotnet` and `timeout` first in `PATH`. Missing or empty: the host's platform. Invalid: the startup fails, like the other variables. |

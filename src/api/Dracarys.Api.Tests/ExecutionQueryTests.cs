@@ -53,7 +53,7 @@ public sealed class ExecutionQueryTests : IDisposable
         {
             ["id"] = "6c3e1a52-7d3b-4c55-a3bb-1e8f0c2b9d10",
             ["automation_id"] = "extract-orders",
-            ["origin"] = "scheduled",
+            ["origin"] = "manual",
             ["status"] = "running",
             ["created_at"] = "2026-12-03T13:00:00Z",
             ["started_at"] = "2026-12-03T13:00:02Z",
@@ -64,7 +64,7 @@ public sealed class ExecutionQueryTests : IDisposable
         using var response = await host.Get("/v1/executions/6c3e1a52-7d3b-4c55-a3bb-1e8f0c2b9d10");
         var execution = await Responses.AssertExecution(response);
 
-        Assert.Equal("scheduled", execution.GetProperty("origin").GetString());
+        Assert.Equal("manual", execution.GetProperty("origin").GetString());
         Assert.Equal("2026-12-03T13:00:02Z", execution.GetProperty("started_at").GetString());
         Assert.False(execution.TryGetProperty("finished_at", out _));
         Assert.False(execution.TryGetProperty("result", out _));

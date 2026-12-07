@@ -1,0 +1,54 @@
+// Triage: the classification of a failed command (F05-E04, F05-T07), step 5 of
+// "Passo a passo do Drogon" in doc/solucao.md. It runs in Drogon's main loop,
+// after the execution process has written the terminal status.
+//
+// - A failure code in DROGON_ISSUE_FAILURES is fixable: a change in the target
+//   application asks for a fix of the automation, and Phase 07 opens the issue
+//   for the fixable commands without one.
+// - A code in DROGON_RETRY_FAILURES is transient: the command is failed, so its
+//   attempts are over (the execution process retries these codes while attempts
+//   are left).
+// - Any other code is no_action.
+// - A validation command (origin validation) is always no_action: it runs a
+//   candidate for Gendry, which reads the result itself, and never opens an issue.
+// - The classification goes to command.failure_class, once: a classified command
+//   is not classified again, even when the lists change.
+import {Sqlite} from "../../common/db.mh"
+
+export tool Triage {
+    // Pure rule: the class of a failure code.
+    classify(code: string, origin: string, issue_failures: string[], retry_failures: string[]): string {
+        if (origin == "validation") {
+            return "no_action"
+        }
+
+        if (issue_failures.contains(code)) {
+            return "fixable"
+        }
+
+        if (retry_failures.contains(code)) {
+            return "transient"
+        }
+
+        return "no_action"
+    }
+
+    // The failed commands not classified yet, with their failure code.
+    pending(): any[] -> Sqlite.query("SELECT id, origin, json_extract(result, '$.failure.code') AS code FROM command WHERE status = 'failed' AND failure_class IS NULL ORDER BY finished_at, id")
+
+    // Classifies every failed command not classified yet. Returns the classified
+    // commands with their class.
+    apply(issue_failures: string[], retry_failures: string[]): any[] {
+        var classified = []
+
+        for (var row in self.pending()) {
+            var failure_class = self.classify(row?.code ?? "", row.origin, issue_failures, retry_failures)
+
+            if (Sqlite.exec("UPDATE command SET failure_class = ?2 WHERE id = ?1 AND status = 'failed' AND failure_class IS NULL", row.id, failure_class) == 1) {
+                classified = classified.append({id: row.id, code: row?.code ?? "", failure_class: failure_class})
+            }
+        }
+
+        return classified
+    }
+}

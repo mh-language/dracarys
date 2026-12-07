@@ -10,13 +10,14 @@ import {Shell} from "../../agents/common/shell.mh"
 import {TestSupport} from "../../agents/tests/support.mh"
 
 tool BuildFixture {
-    // A minimal source tree at <root>/source: version A of Selectors.cs, a
-    // manifest, a profile and a document, plus the builder and generated output,
-    // which stay out of commit A.
+    // A minimal source tree at <root>/source: version A of Selectors.cs, the
+    // index, a manifest, a profile and a document, plus the builder and
+    // generated output, which stay out of commit A.
     source(root: string): string {
         var source = fs.join(root, "source")
 
         FixtureDocument.write_version_a(source)
+        fs.write(fs.join(source, "dracarys.json"), self.index())
         fs.write(fs.join(source, "automations", "extract-orders", "dracarys.json"), "{\"id\": \"extract-orders\"}\n")
         fs.write(fs.join(source, "profiles", "linux-dotnet8-x64.json"), "{\"os\": \"linux\"}\n")
         fs.write(fs.join(source, "AUTOMATION-CONTRACT.md"), "# Automation contract\n")
@@ -34,8 +35,20 @@ tool BuildFixture {
         return source
     }
 
+    // The index of source(), pretty-printed as the real one.
+    index(): string -> """
+{
+  "automations": {
+    "extract-orders": "automations/extract-orders/dracarys.json"
+  },
+  "profiles": {
+    "linux-dotnet8-x64": "profiles/linux-dotnet8-x64.json"
+  }
+}
+""" + "\n"
+
     // The files of commit A built from source().
-    expected_a(): string[] -> ["AUTOMATION-CONTRACT.md", "automations/extract-orders/Selectors.cs", "automations/extract-orders/dracarys.json", "profiles/linux-dotnet8-x64.json"]
+    expected_a(): string[] -> ["AUTOMATION-CONTRACT.md", "automations/extract-orders/Selectors.cs", "automations/extract-orders/dracarys.json", "dracarys.json", "profiles/linux-dotnet8-x64.json"]
 
     // The files that two-eligible adds.
     two_eligible_files(): string[] -> [
@@ -212,6 +225,16 @@ test build {
         are_equal(BuildFixture.show(target, "fixture-b", FixturePatch.file()), FixtureDocument.selectors_b())
         are_not_equal(BuildFixture.fixture(target).a.sha, BuildFixture.fixture(standard).a.sha)
 
+        are_equal(BuildFixture.show(standard, "main", "dracarys.json"), BuildFixture.index())
+        are_equal(json.parse(BuildFixture.show(target, "main", "dracarys.json")), {
+            automations: {
+                "extract-orders": "automations/extract-orders/dracarys.json",
+                "legacy-invoices": "automations/legacy-invoices/dracarys.json",
+                "legacy-shipments": "automations/legacy-shipments/dracarys.json"
+            },
+            profiles: {"linux-dotnet8-x64": "profiles/linux-dotnet8-x64.json"}
+        })
+        are_equal(BuildFixture.show(target, "fixture-b", "dracarys.json"), BuildFixture.show(target, "main", "dracarys.json"))
         are_equal(invoices, {id: "legacy-invoices", kind: "console", profile: "windows-dotnet-framework-48-x86", project: "legacy-invoices.csproj", arguments: arguments, result: "file"})
         are_equal(shipments, {id: "legacy-shipments", kind: "console", profile: "windows-dotnet-framework-48-x86", project: "legacy-shipments.csproj", arguments: arguments, result: "file"})
 
@@ -249,6 +272,7 @@ test build {
         is_true(BuildFixture.show(target, "main", library[1]).contains("<Reference Include=\"System.Runtime.Remoting\" />"))
         is_true(BuildFixture.show(target, "main", library[0]).contains("using System.Runtime.Remoting.Channels.Tcp;"))
         are_equal(BuildFixture.show(target, "main", shipments), BuildFixture.show(eligible, "main", shipments))
+        are_equal(BuildFixture.show(target, "main", "dracarys.json"), BuildFixture.show(eligible, "main", "dracarys.json"))
         are_equal(BuildFixture.show(target, "fixture-b", FixturePatch.file()), FixtureDocument.selectors_b())
 
         TestSupport.discard("test-monorepo")
@@ -263,6 +287,34 @@ test build {
         are_equal(result.step, "Prepare")
         is_true(result.error.contains("variant: expected standard, two-eligible, incompatible-dependency, got winforms-convertible"))
         is_false(fs.exists(target))
+
+        TestSupport.discard("test-monorepo")
+    }
+
+    describe a_variant_needs_a_valid_index_in_the_source {
+        var root = TestSupport.temp_dir("test-monorepo")
+        var source = BuildFixture.source(root)
+        var target = fs.join(root, "monorepo.git")
+
+        fs.delete(fs.join(source, "dracarys.json"))
+
+        var missing = BuildTestMonorepo.run(inputs: {target: target, source: source, variant: "two-eligible"})
+
+        are_equal([missing.state, missing.step], ["failed", "Prepare"])
+        is_true(missing.error.contains("source: dracarys.json not found in ${source}; the variant two-eligible lists its automations in it"))
+        is_false(fs.exists(target))
+        are_equal(BuildTestMonorepo.run(inputs: {target: target, source: source}).state, "completed")
+
+        fs.write(fs.join(source, "dracarys.json"), "{\"automations\": []}\n")
+
+        var invalid = BuildTestMonorepo.run(inputs: {target: target, source: source, variant: "two-eligible"})
+
+        are_equal([invalid.state, invalid.step], ["failed", "CommitA"])
+        is_true(invalid.error.contains("source: dracarys.json must have the objects automations and profiles"))
+
+        fs.write(fs.join(source, "dracarys.json"), "not json\n")
+
+        is_true(BuildTestMonorepo.run(inputs: {target: target, source: source, variant: "two-eligible"}).error.contains("source: dracarys.json is not JSON"))
 
         TestSupport.discard("test-monorepo")
     }
@@ -373,6 +425,7 @@ test build {
             are_equal(result.state, "completed")
             are_equal(BuildFixture.show(target, "main", FixturePatch.file()), FixtureDocument.selectors_a())
             are_equal(BuildFixture.show(target, "fixture-b", FixturePatch.file()), FixtureDocument.selectors_b())
+            is_true(files.contains("dracarys.json"))
             is_false(files.contains("build.mh"))
             is_false(files.contains("build.test.mh"))
             is_false(files.any((path) -> path.contains("/bin/") || path.contains("/obj/")))

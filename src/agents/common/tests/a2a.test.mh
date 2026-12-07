@@ -1,0 +1,165 @@
+// Tests of common/a2a.mh (F07-T04): the envelopes and the pure rule interpret,
+// one describe per outcome, with the answers of mhl serve a2a seen in Phase 00
+// (F00-T10). The exchange with a real server (send, tasks/get, 401, -32602, a
+// failed task, -32001 after a restart) is in raven/tests/notifications.test.mh.
+import {A2a, A2aTarget, A2aResponse, A2aOutcomeKind} from "../a2a.mh"
+
+tool A2aFixture {
+    ok(body: any): A2aResponse -> {status: 200, body: json.stringify(body), error: ""}
+
+    task(id: string, state: string): any -> {jsonrpc: "2.0", id: "r1", result: {id: id, contextId: id, kind: "task", status: {state: state, timestamp: "2026-12-06T10:00:00Z"}}}
+
+    completed(id: string, text: string): any -> {jsonrpc: "2.0", id: "r1", result: {id: id, contextId: id, kind: "task", status: {state: "completed"}, artifacts: [{artifactId: "result", name: "result", parts: [{kind: "text", text: text}]}]}}
+
+    failed(id: string, state: string, text: string): any -> {jsonrpc: "2.0", id: "r1", result: {id: id, kind: "task", status: {state: state, message: {role: "agent", parts: [{kind: "text", text: text}]}}}}
+
+    error(code: number, message: string): any -> {jsonrpc: "2.0", id: "r1", error: {code: code, message: message}}
+
+    // The kind, the task and the reason of an outcome, as text.
+    view(response: A2aResponse): any {
+        var outcome = A2a.interpret(response)
+
+        return {kind: "${outcome.kind}", task: outcome.task, response: outcome.response, reason: outcome.reason}
+    }
+
+    absent(): A2aTarget -> {url: "http://127.0.0.1:9/", credential: "DRACARYS_TEST_ABSENT_K9Q2_TOKEN", timeout: "2s"}
+}
+
+test a2a {
+    describe message_send_carries_the_skill_and_the_input_with_the_notification_id {
+        var envelope = A2a.send_envelope("RegisterIssue", {monorepo: "o/r", issue_number: 7, execution_id: "e1"}, "n-1")
+        var message = envelope.params.message
+
+        are_equal([envelope.jsonrpc, envelope.method], ["2.0", "message/send"])
+        are_equal(message.role, "user")
+        are_equal(message.parts, [{kind: "text", text: "RegisterIssue"}])
+        are_equal(message.metadata, {skill: "RegisterIssue", input: {monorepo: "o/r", issue_number: 7, execution_id: "e1", notification_id: "n-1"}})
+        is_false(message.messageId.is_empty())
+
+        // The server does not deduplicate by them: they are new on every call.
+        var again = A2a.send_envelope("RegisterIssue", {monorepo: "o/r"}, "n-1")
+
+        are_not_equal(again.params.message.messageId, message.messageId)
+        are_not_equal(again.id, envelope.id)
+    }
+
+    describe tasks_get_carries_the_task_id {
+        var envelope = A2a.get_envelope("task-1")
+
+        are_equal([envelope.jsonrpc, envelope.method, envelope.params], ["2.0", "tasks/get", {id: "task-1"}])
+    }
+
+    describe an_invalid_skill_an_empty_notification_id_and_an_empty_task_are_refused {
+        var messages = []
+
+        try {
+            A2a.send_envelope("Register Issue", {}, "n-1")
+        } catch (e) {
+            messages = messages.append("${e}".contains("A2A: invalid skill name"))
+        }
+
+        try {
+            A2a.send_envelope("RegisterIssue", {}, " ")
+        } catch (e) {
+            messages = messages.append("${e}".contains("A2A: the notification id is empty"))
+        }
+
+        try {
+            A2a.get_envelope("")
+        } catch (e) {
+            messages = messages.append("${e}".contains("A2A: the task id is empty"))
+        }
+
+        are_equal(messages, [true, true, true])
+    }
+
+    describe a_completed_task_gives_the_skill_output {
+        var view = A2aFixture.view(A2aFixture.ok(A2aFixture.completed("t1", "{\n  \"status\": \"registered\"\n}")))
+
+        are_equal(view, {kind: "Completed", task: "t1", response: {status: "registered"}, reason: "completed"})
+    }
+
+    describe a_completed_task_without_an_object_is_unexpected {
+        are_equal(A2aFixture.view(A2aFixture.ok(A2aFixture.completed("t1", "registered"))).kind, "Unexpected")
+        are_equal(A2aFixture.view(A2aFixture.ok(A2aFixture.completed("t1", "[1]"))).kind, "Unexpected")
+        are_equal(A2aFixture.view(A2aFixture.ok(A2aFixture.task("t1", "completed"))).reason, "the result of the completed task is not a JSON object")
+    }
+
+    describe a_submitted_or_working_task_is_asked_about_again {
+        are_equal(A2aFixture.view(A2aFixture.ok(A2aFixture.task("t2", "submitted"))), {kind: "InProgress", task: "t2", response: null, reason: "submitted"})
+        are_equal(A2aFixture.view(A2aFixture.ok(A2aFixture.task("t3", "working"))), {kind: "InProgress", task: "t3", response: null, reason: "working"})
+    }
+
+    describe http_401_is_a_configuration_error_of_the_token {
+        are_equal(A2aFixture.view({status: 401, body: "unauthorized", error: ""}), {kind: "Unauthorized", task: "", response: null, reason: "HTTP 401: the server refused the token"})
+    }
+
+    describe json_rpc_32602_is_a_final_refusal {
+        var view = A2aFixture.view(A2aFixture.ok(A2aFixture.error(-32602, "unknown skill \"Missing\"")))
+
+        are_equal(view, {kind: "Refused", task: "", response: null, reason: "JSON-RPC -32602: unknown skill \"Missing\""})
+    }
+
+    describe a_failed_or_rejected_task_is_a_final_refusal_with_the_reason {
+        var failed = A2aFixture.view(A2aFixture.ok(A2aFixture.failed("t4", "failed", "input \"issue_number\": \"x\" is not a valid number")))
+        var rejected = A2aFixture.view(A2aFixture.ok(A2aFixture.failed("t5", "rejected", "")))
+
+        are_equal(failed, {kind: "Refused", task: "t4", response: null, reason: "task failed: input \"issue_number\": \"x\" is not a valid number"})
+        are_equal(rejected, {kind: "Refused", task: "t5", response: null, reason: "task rejected: the task rejected"})
+    }
+
+    describe json_rpc_32001_is_an_unknown_task_to_resend {
+        are_equal(A2aFixture.view(A2aFixture.ok(A2aFixture.error(-32001, "task \"t9\" not found"))), {kind: "UnknownTask", task: "", response: null, reason: "JSON-RPC -32001: task \"t9\" not found"})
+    }
+
+    describe a_transport_failure_is_an_outcome_not_an_exception {
+        are_equal(A2aFixture.view({status: 0, body: "", error: "dial tcp 127.0.0.1:9: connection refused"}), {kind: "Transport", task: "", response: null, reason: "dial tcp 127.0.0.1:9: connection refused"})
+    }
+
+    describe any_other_answer_is_unexpected {
+        are_equal(A2aFixture.view({status: 500, body: "boom", error: ""}).reason, "HTTP 500: boom")
+        are_equal(A2aFixture.view({status: 200, body: "not json", error: ""}).reason, "the response is not a JSON-RPC object")
+        are_equal(A2aFixture.view({status: 200, body: "[1]", error: ""}).kind, "Unexpected")
+        are_equal(A2aFixture.view(A2aFixture.ok({jsonrpc: "2.0", id: "r1"})).reason, "the response has neither result nor error")
+        are_equal(A2aFixture.view(A2aFixture.ok(A2aFixture.error(-32603, "internal"))).reason, "JSON-RPC -32603: internal")
+        are_equal(A2aFixture.view(A2aFixture.ok(A2aFixture.task("t6", "canceled"))), {kind: "Unexpected", task: "t6", response: null, reason: "task in state canceled"})
+        are_equal(A2aFixture.view(A2aFixture.ok({jsonrpc: "2.0", id: "r1", result: {id: "t7"}})).reason, "task in state unknown")
+    }
+
+    // The exchange returns a transport failure as a value, without the token.
+    describe an_unreachable_server_comes_back_as_a_transport_error_without_the_token {
+        var token = "tok_k9q2_a2a_never_shown"
+        var response = A2a.exchange("http://127.0.0.1:9/", token, "2s", A2a.get_envelope("t1"))
+
+        are_equal(response.status, 0)
+        is_false(response.error.is_empty())
+        is_false(response.error.contains(token))
+        are_equal("${A2a.interpret(response).kind}", "Transport")
+    }
+
+    // The token is read at the point of use: a missing one stops the call
+    // before any request, citing the variable.
+    describe a_missing_token_fails_citing_the_variable {
+        var messages = []
+
+        try {
+            A2a.send(A2aFixture.absent(), "RegisterIssue", {}, "n-1")
+        } catch (e) {
+            messages = messages.append("${e}")
+        }
+
+        try {
+            A2a.get_task(A2aFixture.absent() with { credential: "" }, "t1")
+        } catch (e) {
+            messages = messages.append("${e}")
+        }
+
+        are_equal(messages.size(), 2)
+        is_true(messages[0].contains("DRACARYS_TEST_ABSENT_K9Q2_TOKEN: missing"))
+        is_true(messages[1].contains("A2A: the target has no credential variable"))
+    }
+
+    describe the_outcome_kinds_are_the_seven_of_the_spec {
+        are_equal(A2aOutcomeKind.values().map((kind) -> "${kind}"), ["Completed", "InProgress", "Unauthorized", "Refused", "UnknownTask", "Transport", "Unexpected"])
+    }
+}

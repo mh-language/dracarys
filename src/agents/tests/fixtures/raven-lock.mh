@@ -1,0 +1,61 @@
+// Fixture of the E2E of F07-CA07. It runs inside the raven-a2a-drogon service,
+// which carries RAVEN_DB, in the background:
+//
+//     docker compose -f src/tests/e2e/compose.test.yml exec -d raven-a2a-drogon \
+//         mhl run /opt/dracarys/agents/tests/fixtures/raven-lock.mh \
+//         --env-file /dev/null --state-dir /tmp/raven-lock-state --input marker=/tmp/raven-lock
+//
+// It opens a write transaction on the Three-Eyed Raven's database (BEGIN
+// IMMEDIATE), as another writer would, and then writes <marker>.held: every
+// other writer of the file meets SQLITE_BUSY ("database is locked") after its
+// busy timeout. It keeps the transaction until <marker>.release exists, or for
+// at most max_seconds, then rolls it back, writing nothing, and removes both
+// files. Only for tests.
+import {Db, Agent, Sqlite} from "../../common/db.mh"
+
+tool RavenDbLockFiles {
+    held(marker: string): string -> "${marker}.held"
+
+    release(marker: string): string -> "${marker}.release"
+
+    // Removes the file when it exists.
+    discard(path: string): bool {
+        if (fs.exists(path)) {
+            fs.delete(path)
+        }
+
+        return true
+    }
+
+    // Waits, every 200 ms, until the release file exists or max_seconds have
+    // passed. Returns whether it was released.
+    wait_release(marker: string, max_seconds: number): bool {
+        var started = time.now()
+
+        while (!fs.exists(self.release(marker)) && time.diff(time.now(), started) < max_seconds) {
+            time.sleep(200ms)
+        }
+
+        return fs.exists(self.release(marker))
+    }
+}
+
+/// Holds a write lock on the Raven's database until <marker>.release exists (E2E only).
+workflow RavenDbLock {
+    input marker: string = "/tmp/raven-lock"
+    input max_seconds: number = 180
+
+    step Hold {
+        RavenDbLockFiles.discard(RavenDbLockFiles.release(marker))
+        Db.open(Agent.Raven)
+        Sqlite.exec("BEGIN IMMEDIATE")
+        fs.write(RavenDbLockFiles.held(marker), "held")
+
+        var released = RavenDbLockFiles.wait_release(marker, max_seconds)
+
+        Sqlite.exec("ROLLBACK")
+        RavenDbLockFiles.discard(RavenDbLockFiles.held(marker))
+        RavenDbLockFiles.discard(RavenDbLockFiles.release(marker))
+        log("raven lock: ${if (released) "released" else "expired"}")
+    }
+}

@@ -1,0 +1,222 @@
+// Tests of drogon/lib/issues.mh (F07-T02, F07-T03): the model of the fix issue
+// (the format of issue #42 of doc/fixtures-de-teste.md), the reading of its
+// Failure data block, the single write of the issue in the command and the
+// RegisterIssue delivery, in Drogon's test database. The search and the creation
+// on GitHub run against the FakeGitHub in src/tests/e2e/issues.test.mh.
+import {Sqlite} from "../../common/db.mh"
+import {Deliveries} from "../../common/deliveries.mh"
+import {IssueTemplate, DrogonIssues} from "../lib/issues.mh"
+import {DrogonSupport} from "../../tests/drogon-support.mh"
+
+tool IssueFixture {
+    id(): string -> "cd1d4754-e57a-4162-8f4a-d9ab2df7f107"
+
+    sha(): string -> "0123456789abcdef0123456789abcdef01234567"
+
+    // A command as the triage leaves it: failed, fixable, without an issue.
+    command(id: string, finished_at: string): any -> DrogonSupport.manual(id, "extract-orders", "2026-12-06T10:00:00Z") with {
+        status: "failed",
+        attempts: 1,
+        started_at: "2026-12-06T10:00:01Z",
+        reserved_until: "2026-12-06T10:05:00Z",
+        finished_at: finished_at,
+        executed_version: self.sha(),
+        failure_class: "fixable",
+        result: {summary: "The orders table was not found", exit_code: 2, failure: {code: "ELEMENT_NOT_FOUND", message: "Version A looks for orders; the application returns orders-v2"}}
+    }
+
+    success(id: string, finished_at: string): any -> DrogonSupport.manual(id, "extract-orders", "2026-12-05T10:00:00Z") with {
+        status: "succeeded",
+        attempts: 1,
+        finished_at: finished_at,
+        executed_version: self.sha(),
+        result: {summary: "2 orders extracted", exit_code: 0, data: {order_ids: ["P-1001", "P-1002"], total_amount_cents: 20000}}
+    }
+
+    issue(number: number): any -> {number: number, html_url: "http://fake-github:8080/e2e/monorepo/issues/${number}", title: "t", body: "b", state: "open", labels: ["dracarys:fix"]}
+
+    // The body of issue #42 of doc/fixtures-de-teste.md, as written there.
+    issue_42(): string -> """
+        ## Failure data
+
+        ```yaml
+        automation_id: extract-orders
+        execution_id: cd1d4754-e57a-4162-8f4a-d9ab2df7f107
+        executed_version: A
+        failure_code: ELEMENT_NOT_FOUND
+        ```
+
+        ## How to reproduce
+
+        Run `extract-orders` with `reference_date` set to `2026-12-03` and select `changed-layout` in the test application.
+
+        ## Observed result
+
+        Version A looks for `orders`. The application returns `orders-v2` and the automation exits with code 2.
+
+        ## Expected result
+
+        The automation extracts P-1001 and P-1002 in order, with a total amount of 20000 cents. The original layout is still accepted.
+        """
+
+    // The level-2 headings of a body, in order.
+    headings(body: string): string[] -> body.split("\n").map((line) -> line.trim()).filter((line) -> line.starts_with("## "))
+
+    stored(id: string): any -> Sqlite.queryRow("SELECT issue_number, json_extract(result, '$.issue_url') AS issue_url, json_extract(result, '$.failure.code') AS code FROM command WHERE id = ?1", id)
+}
+
+test drogon_issues {
+    describe the_title_names_the_automation_and_the_failure_code {
+        are_equal(IssueTemplate.title(IssueFixture.command(IssueFixture.id(), "2026-12-06T10:01:00Z")), "extract-orders fails with ELEMENT_NOT_FOUND")
+        are_equal(IssueTemplate.label(), "dracarys:fix")
+    }
+
+    describe the_body_has_the_four_sections_of_issue_42_and_the_failure_data {
+        var command = IssueFixture.command(IssueFixture.id(), "2026-12-06T10:01:00Z")
+        var body = IssueTemplate.body(command, null, "")
+
+        are_equal(IssueFixture.headings(body), IssueFixture.headings(IssueFixture.issue_42()))
+        is_true(body.starts_with("## Failure data\n\n```yaml\nautomation_id: extract-orders\nexecution_id: ${IssueFixture.id()}\nexecuted_version: ${IssueFixture.sha()}\nfailure_code: ELEMENT_NOT_FOUND\n```\n\n## How to reproduce\n\n"))
+        are_equal(IssueTemplate.parse(body), {automation_id: "extract-orders", execution_id: IssueFixture.id(), executed_version: IssueFixture.sha(), failure_code: "ELEMENT_NOT_FOUND"})
+    }
+
+    describe the_reproduction_carries_the_version_and_the_parameters {
+        var text = IssueTemplate.reproduce(IssueFixture.command(IssueFixture.id(), "x"))
+
+        are_equal(text, "Run `extract-orders` at version `${IssueFixture.sha()}` with these parameters:\n\n```json\n{\"reference_date\":\"2026-12-03\"}\n```")
+    }
+
+    describe the_observed_result_has_the_failure_the_exit_code_and_the_output {
+        var command = IssueFixture.command(IssueFixture.id(), "x")
+        var text = IssueTemplate.observed(command, "attempt 1: exit 2; stdout: ; stderr: orders not found\n")
+
+        is_true(text.starts_with("The orders table was not found\n\nThe automation failed with `ELEMENT_NOT_FOUND` with exit code 2 after 1 attempt(s): Version A looks for orders; the application returns orders-v2"))
+        is_true(text.ends_with("Output of the last attempt:\n\n```text\nattempt 1: exit 2; stdout: ; stderr: orders not found\n```"))
+
+        var silent = IssueTemplate.observed(command with { result: {summary: "s", failure: {code: "INTERRUPTED", message: "m"}} }, " ")
+
+        is_true(silent.contains("failed with `INTERRUPTED` without an exit code"))
+        is_true(silent.ends_with("No output was recorded for the last attempt."))
+    }
+
+    describe the_expected_result_is_the_last_success_or_a_default_text {
+        var command = IssueFixture.command(IssueFixture.id(), "x")
+        var last = IssueFixture.success("0190f0aa-0000-7000-8000-00000000000a", "2026-12-05T10:01:00Z")
+
+        are_equal(IssueTemplate.expected(command, null), "No successful execution of `extract-orders` is recorded on this instance. The automation is expected to finish with exit code 0 and a result with a summary, without a failure.")
+        are_equal(IssueTemplate.expected(command, last), "The last successful execution of `extract-orders` on this instance, `0190f0aa-0000-7000-8000-00000000000a` at version `${IssueFixture.sha()}`, finished at 2026-12-05T10:01:00Z with: 2 orders extracted\n\n```json\n{\"order_ids\":[\"P-1001\",\"P-1002\"],\"total_amount_cents\":20000}\n```")
+    }
+
+    describe a_value_that_is_not_an_identifier_is_a_quoted_yaml_scalar {
+        are_equal(IssueTemplate.scalar("extract-orders"), "extract-orders")
+        are_equal(IssueTemplate.scalar(42), "42")
+        are_equal(IssueTemplate.scalar(null), "\"\"")
+        are_equal(IssueTemplate.scalar("a: b # c"), "\"a: b # c\"")
+        are_equal(IssueTemplate.scalar(""), "\"\"")
+
+        var command = IssueFixture.command(IssueFixture.id(), "x") with { executed_version: null, result: {failure: {code: "WEIRD: \"code\""}} }
+        var data = IssueTemplate.parse(IssueTemplate.body(command, null, ""))
+
+        are_equal(data, {automation_id: "extract-orders", execution_id: IssueFixture.id(), executed_version: "", failure_code: "WEIRD: \"code\""})
+    }
+
+    // Output with fences does not close the blocks of the body.
+    describe backticks_in_the_output_get_a_longer_fence {
+        are_equal(IssueTemplate.block("text", "a ``` b"), "````text\na ``` b\n````")
+        are_equal(IssueTemplate.code("a`b"), "`a'b`")
+
+        var body = IssueTemplate.body(IssueFixture.command(IssueFixture.id(), "x"), null, "```yaml\nexecution_id: other\n```\n## Failure data\n")
+
+        are_equal(IssueTemplate.parse(body).execution_id, IssueFixture.id())
+        is_true(body.contains("Output of the last attempt:\n\n````text\n```yaml\nexecution_id: other\n```\n## Failure data\n````\n\n## Expected result\n\n"))
+    }
+
+    describe the_failure_data_of_issue_42_is_read_back {
+        are_equal(IssueTemplate.parse(IssueFixture.issue_42()), {automation_id: "extract-orders", execution_id: IssueFixture.id(), executed_version: "A", failure_code: "ELEMENT_NOT_FOUND"})
+        is_true(IssueTemplate.is_for(IssueFixture.issue_42(), IssueFixture.id()))
+        is_false(IssueTemplate.is_for(IssueFixture.issue_42(), "0190f0aa-0000-7000-8000-0000000000ff"))
+    }
+
+    describe a_body_without_the_block_names_no_execution {
+        are_equal(IssueTemplate.parse("no sections"), {})
+        are_equal(IssueTemplate.parse("## Failure data\n\nexecution_id: x\n\n## Other\n```yaml\nexecution_id: y\n```"), {})
+        is_false(IssueTemplate.is_for("", ""))
+        is_false(IssueTemplate.is_for("## Failure data\n```yaml\nautomation_id: a\n```", ""))
+    }
+
+    describe the_output_of_the_last_attempt_comes_from_its_marker {
+        var log_text = "attempt 1: exit 2; stdout: one\ncommand c: attempt 1 failed with TIMEOUT; trying again\nattempt 2: exit 2; stdout: two\nfinal line\n"
+
+        are_equal(DrogonIssues.attempt_output(log_text, 2), "attempt 2: exit 2; stdout: two\nfinal line")
+        are_equal(DrogonIssues.attempt_output(log_text, 3), "")
+        are_equal(DrogonIssues.attempt_output(log_text, 0), "")
+        are_equal(DrogonIssues.attempt_output("", 1), "")
+
+        var long = "attempt 1: exit 0; ${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) -> "0123456789".replace("0", "x")).join("")}"
+
+        are_equal(DrogonIssues.attempt_output(long, 1), long)
+    }
+
+    describe the_pending_ones_are_the_fixable_failures_without_an_issue {
+        DrogonSupport.reset()
+        DrogonSupport.insert(IssueFixture.command("c1", "2026-12-06T10:02:00Z"))
+        DrogonSupport.insert(IssueFixture.command("c2", "2026-12-06T10:01:00Z"))
+        DrogonSupport.insert(IssueFixture.command("c3", "2026-12-06T10:03:00Z") with { failure_class: "transient" })
+        DrogonSupport.insert(IssueFixture.command("c4", "2026-12-06T10:04:00Z") with { failure_class: "no_action" })
+        DrogonSupport.insert(IssueFixture.command("c5", "2026-12-06T10:05:00Z") with { issue_number: 9 })
+        DrogonSupport.insert(IssueFixture.command("c6", "2026-12-06T10:06:00Z") with { failure_class: null })
+
+        are_equal(DrogonIssues.pending().map((row) -> row.id), ["c2", "c1"])
+        are_equal(DrogonIssues.pending()[0].result.failure.code, "ELEMENT_NOT_FOUND")
+    }
+
+    describe the_issue_is_written_in_the_command_once {
+        DrogonSupport.reset()
+        DrogonSupport.insert(IssueFixture.command("c1", "2026-12-06T10:02:00Z"))
+
+        is_true(DrogonIssues.record("c1", IssueFixture.issue(7)))
+        is_false(DrogonIssues.record("c1", IssueFixture.issue(8)))
+        are_equal(IssueFixture.stored("c1"), {issue_number: 7, issue_url: "http://fake-github:8080/e2e/monorepo/issues/7", code: "ELEMENT_NOT_FOUND"})
+        are_equal(DrogonIssues.pending(), [])
+    }
+
+    describe a_command_that_is_not_a_fixable_failure_gets_no_issue {
+        DrogonSupport.reset()
+        DrogonSupport.insert(IssueFixture.command("c1", "2026-12-06T10:02:00Z") with { failure_class: "transient" })
+        DrogonSupport.insert(IssueFixture.success("c2", "2026-12-06T10:02:00Z"))
+
+        is_false(DrogonIssues.record("c1", IssueFixture.issue(7)))
+        is_false(DrogonIssues.record("c2", IssueFixture.issue(7)))
+        is_false(DrogonIssues.record("missing", IssueFixture.issue(7)))
+        are_equal(Sqlite.queryValue("SELECT count(*) FROM command WHERE issue_number IS NOT NULL"), 0)
+    }
+
+    describe the_last_success_is_the_latest_manual_one_of_the_automation {
+        DrogonSupport.reset()
+        DrogonSupport.insert(IssueFixture.success("s1", "2026-12-05T10:00:00Z"))
+        DrogonSupport.insert(IssueFixture.success("s2", "2026-12-05T11:00:00Z"))
+        DrogonSupport.insert(IssueFixture.success("s3", "2026-12-05T12:00:00Z") with { automation_id: "extract-orders-audit" })
+        DrogonSupport.insert(DrogonSupport.validation("s4", "extract-orders", "cand-1", "linux-test", "2026-12-05T10:00:00Z") with { status: "succeeded", attempts: 1, finished_at: "2026-12-05T13:00:00Z", result: {summary: "ok", exit_code: 0} })
+
+        are_equal(DrogonIssues.last_success("extract-orders").id, "s2")
+        is_null(DrogonIssues.last_success("other"))
+    }
+
+    describe one_register_issue_delivery_is_recorded_per_command_with_an_issue {
+        DrogonSupport.reset()
+        DrogonSupport.insert(IssueFixture.command("c1", "2026-12-06T10:02:00Z") with { issue_number: 7 })
+        DrogonSupport.insert(IssueFixture.command("c2", "2026-12-06T10:01:00Z") with { issue_number: 8 })
+        DrogonSupport.insert(IssueFixture.command("c3", "2026-12-06T10:03:00Z"))
+        DrogonSupport.insert(IssueFixture.command("c4", "2026-12-06T10:04:00Z") with { failure_class: "transient" })
+
+        var notices = DrogonIssues.notify("e2e/monorepo", "2026-12-06T10:05:00Z")
+
+        are_equal(notices.map((notice) -> [notice.execution_id, notice.issue_number]), [["c2", 8], ["c1", 7]])
+        are_equal(Deliveries.find(notices[0].notification_id).payload, {monorepo: "e2e/monorepo", issue_number: 8, execution_id: "c2"})
+        are_equal(Deliveries.find(notices[0].notification_id).status, "pending")
+
+        // Again: every command with an issue already has its delivery.
+        are_equal(DrogonIssues.notify("e2e/monorepo", "2026-12-06T10:06:00Z"), [])
+        are_equal(Sqlite.queryValue("SELECT count(*) FROM delivery"), 2)
+    }
+}

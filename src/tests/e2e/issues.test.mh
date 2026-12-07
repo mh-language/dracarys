@@ -1,0 +1,535 @@
+// E2E scenarios of the fix issues and of the A2A notifications (F07-T09,
+// F07-E07): EX-09 of doc/cenarios-de-teste.md and the criteria F07-CA01,
+// F07-CA02, F07-CA03, F07-CA05, F07-CA06 and F07-CA07, plus the GitHub client against
+// the FakeGitHub (F07-T01). Run from the repository root, on a fresh stack:
+//
+//     docker compose -f src/tests/e2e/compose.test.yml down -v
+//     docker compose -f src/tests/e2e/compose.test.yml up -d --build
+//     mhl test src/tests/e2e/issues.test.mh
+//     docker compose -f src/tests/e2e/compose.test.yml down -v
+//
+// - The remote's main stays at A (prepare-monorepo): changed-layout makes
+//   extract-orders fail with ELEMENT_NOT_FOUND, which the test policy puts in
+//   DROGON_ISSUE_FAILURES (open_issue). The helpers of the execution scenarios
+//   (ExecutionE2e, execution.test.mh) send the commands through the gateway and
+//   read Drogon's database through tests/fixtures/drogon-commands.mh.
+// - The Raven's side is read inside raven-a2a-drogon by
+//   tests/fixtures/raven-notifications.mh; the test calls that server directly
+//   on 127.0.0.1:RAVEN_A2A_DROGON_PORT with the stack's token and with a wrong one.
+// - F07-CA02: killing Drogon between two HTTP calls cannot be timed. The test
+//   blocks the creation of issues (a 503 fault on POST /repos/{owner}/{repo}/issues
+//   of the FakeGitHub) until the failure is classified, kills drogon, clears the
+//   fault and runs tests/fixtures/drogon-issue.mh in a one-off container of the
+//   drogon service: Drogon's own code (DrogonLoop.issue_of) creates the issue and
+//   stops before writing it in the command, the state of a Drogon killed at that
+//   point. Then drogon starts again, finds the issue and writes it, without
+//   opening another one.
+// - F07-CA04 (the restart of the server after it accepted the task) is proven by
+//   the process test drogon/tests/notifications.test.mh, with a real mhl serve
+//   a2a restarted between two runs of the loop.
+// - F07-CA07: tests/fixtures/raven-lock.mh, started in the background inside
+//   raven-a2a-drogon, holds a write transaction on the Raven's database until
+//   the test writes /tmp/raven-lock.release there. The test waits for the
+//   retry line of the delivery in drogon's log before it releases the lock, so
+//   nothing depends on timing. While the lock is held, nothing else of the test
+//   reads the Raven's database (raven-notifications.mh applies the schema, a
+//   write). It runs last: the sync of raven-sync fails while the lock is held.
+import {A2a, A2aOutcome} from "../../agents/common/a2a.mh"
+import {Shell} from "../../agents/common/shell.mh"
+import {ExecutionE2e} from "execution.test.mh"
+
+tool IssuesE2e {
+    raven_url(): string -> "http://127.0.0.1:${env("RAVEN_A2A_DROGON_PORT", "18710")}/"
+
+    // The MHL_SERVE_TOKEN of raven-a2a-drogon in compose.test.yml (a test double).
+    raven_token(): string -> "token-raven-a2a-drogon"
+
+    // --- The Raven's database, read by tests/fixtures/raven-notifications.mh ----
+
+    raven(): any {
+        var result = ExecutionE2e.compose(["exec", "-T", "raven-a2a-drogon", "mhl", "run", "/opt/dracarys/agents/tests/fixtures/raven-notifications.mh", "--env-file", "/dev/null", "--state-dir", "/tmp/raven-notifications"])
+        var lines = "${result.stdout}\n${result.stderr}".split("\n").filter((line) -> line.contains("raven: {"))
+
+        if (lines.is_empty()) {
+            fail("raven-notifications.mh printed no dump: ${result.stdout} ${result.stderr}")
+        }
+
+        return json.parse(lines[0].split("raven: ")[1..].join("raven: "))
+    }
+
+    links_of(dump: any, id: string): any[] -> dump.links.filter((row) -> row.execution_id == id)
+
+    // Waits until the Raven has a link for the execution.
+    wait_link(id: string, limit: number): any {
+        var started = time.now()
+        var dump = self.raven()
+
+        while (self.links_of(dump, id).is_empty() && time.diff(time.now(), started) < limit) {
+            time.sleep(1s)
+            dump = self.raven()
+        }
+
+        if (self.links_of(dump, id).is_empty()) {
+            fail("the Raven has no link for execution ${id} after ${limit} s: ${json.stringify(dump)}")
+        }
+
+        return dump
+    }
+
+    // Waits until every delivery of the command is terminal.
+    wait_delivered(id: string, limit: number): any {
+        var started = time.now()
+        var dump = ExecutionE2e.db([id])
+
+        while (!self.delivered(dump) && time.diff(time.now(), started) < limit) {
+            time.sleep(1s)
+            dump = ExecutionE2e.db([id])
+        }
+
+        if (!self.delivered(dump)) {
+            fail("the delivery of execution ${id} is not terminal after ${limit} s: ${json.stringify(dump.deliveries)}")
+        }
+
+        return dump
+    }
+
+    delivered(dump: any): bool -> !dump.deliveries.is_empty() && dump.deliveries.all((row) -> row.status == "terminal")
+
+    // --- The FakeGitHub ---------------------------------------------------------
+
+    // The issues (open and closed) whose Failure data names the execution.
+    issues_of(id: string): any[] -> ExecutionE2e.issues().filter((issue) -> "${issue.body}".contains("\nexecution_id: ${id}\n"))
+
+    label_names(issue: any): string[] -> issue.labels.map((label) -> if (is_string(label)) label else label.name)
+
+    faults(): any[] -> json.parse(http.get(url: "${ExecutionE2e.github()}/_control/faults", timeout: 10s, raise_for_status: true).body).faults
+
+    add_fault(target: string, count: number, status: number): any {
+        var response = http.post(url: "${ExecutionE2e.github()}/_control/faults", body: {target: target, count: count, status: status}, timeout: 10s)
+
+        if (response.status != 201) {
+            fail("POST /_control/faults: HTTP ${response.status}: ${response.body}")
+        }
+
+        return json.parse(response.body)
+    }
+
+    clear_faults(): bool {
+        http.delete(url: "${ExecutionE2e.github()}/_control/faults", timeout: 10s, raise_for_status: true)
+
+        return true
+    }
+
+    // Waits until the fault of the target was used at least once.
+    wait_fault_used(target: string, count: number, limit: number): bool {
+        var started = time.now()
+
+        while (self.remaining(target) >= count && time.diff(time.now(), started) < limit) {
+            time.sleep(500ms)
+        }
+
+        return self.remaining(target) < count
+    }
+
+    remaining(target: string): number {
+        var fault = self.faults().find((item) -> item.target == target)
+
+        return if (fault == null) 0 else fault.remaining
+    }
+
+    // --- Fixtures in the drogon service ----------------------------------------
+
+    // tests/fixtures/github-issues.mh, with a wrong token in E2E_WRONG_TOKEN.
+    github_probe(wrong: string): any {
+        var result = ExecutionE2e.compose(["exec", "-T", "-e", "E2E_WRONG_TOKEN=${wrong}", "drogon", "mhl", "run", "/opt/dracarys/agents/tests/fixtures/github-issues.mh", "--env-file", "/dev/null", "--state-dir", "/tmp/github-issues"])
+        var lines = "${result.stdout}\n${result.stderr}".split("\n").filter((line) -> line.contains("github: {"))
+
+        if (lines.is_empty()) {
+            fail("github-issues.mh printed nothing: ${result.stdout} ${result.stderr}")
+        }
+
+        return json.parse(lines[0].split("github: ")[1..].join("github: "))
+    }
+
+    // tests/fixtures/drogon-issue.mh in a one-off container of the drogon service.
+    issue_without_record(id: string): any {
+        var result = ExecutionE2e.compose(["run", "--rm", "--no-deps", "-T", "drogon", "mhl", "run", "/opt/dracarys/agents/tests/fixtures/drogon-issue.mh", "--env-file", "/dev/null", "--state-dir", "/tmp/drogon-issue", "--input", "command=${id}"])
+        var lines = "${result.stdout}\n${result.stderr}".split("\n").filter((line) -> line.contains("issue: {"))
+
+        if (lines.is_empty()) {
+            fail("drogon-issue.mh printed nothing: ${result.stdout} ${result.stderr}")
+        }
+
+        return json.parse(lines[0].split("issue: ")[1..].join("issue: "))
+    }
+
+    // Drogon's database while drogon is stopped: drogon-commands.mh in a one-off container.
+    db_offline(id: string): any -> ExecutionE2e.parse_dump(ExecutionE2e.compose(["run", "--rm", "--no-deps", "-T", "drogon", "mhl", "run", "/opt/dracarys/agents/tests/fixtures/drogon-commands.mh", "--env-file", "/dev/null", "--state-dir", "/tmp/drogon-commands", "--input", "ids=${id}"]))
+
+    // The log of the drogon service since it started (docker compose logs).
+    drogon_log(): string {
+        var result = ExecutionE2e.compose(["logs", "--no-color", "drogon"])
+
+        return "${result.stdout}\n${result.stderr}"
+    }
+
+    // --- raven-a2a-drogon, called directly ---------------------------------------
+
+    send(token: string, input: any, notification_id: string): A2aOutcome -> A2a.interpret(A2a.exchange(self.raven_url(), token, "10s", A2a.send_envelope("RegisterIssue", input, notification_id)))
+
+    // Asks about the task every 500 ms, for at most 30 s, while it is in progress.
+    settle(token: string, sent: A2aOutcome): A2aOutcome {
+        var outcome = sent
+        var waited = 0
+
+        while ("${outcome.kind}" == "InProgress" && waited < 60) {
+            time.sleep(500ms)
+            outcome = A2a.interpret(A2a.exchange(self.raven_url(), token, "10s", A2a.get_envelope(sent.task)))
+            waited = waited + 1
+        }
+
+        return outcome
+    }
+
+    // --- The Raven's database locked by tests/fixtures/raven-lock.mh ---------------
+
+    lock_marker(): string -> "/tmp/raven-lock"
+
+    // The exit code of a command inside raven-a2a-drogon.
+    in_raven(argv: string[]): number -> Shell.try_run(["docker", "compose", "-f", ExecutionE2e.compose_file(), "exec", "-T", "raven-a2a-drogon", ...argv], {cwd: ExecutionE2e.repo_root(), timeout: "60s"}).exit_code
+
+    is_locked(): bool -> self.in_raven(["test", "-f", "${self.lock_marker()}.held"]) == 0
+
+    // Starts raven-lock.mh in the background and waits up to 30 s for the lock.
+    lock_raven(): bool {
+        ExecutionE2e.compose(["exec", "-d", "raven-a2a-drogon", "mhl", "run", "/opt/dracarys/agents/tests/fixtures/raven-lock.mh", "--env-file", "/dev/null", "--state-dir", "/tmp/raven-lock-state", "--input", "marker=${self.lock_marker()}"])
+
+        var started = time.now()
+
+        while (!self.is_locked() && time.diff(time.now(), started) < 30) {
+            time.sleep(500ms)
+        }
+
+        if (!self.is_locked()) {
+            fail("raven-lock.mh did not lock the Raven's database within 30 s")
+        }
+
+        return true
+    }
+
+    // Asks raven-lock.mh to roll back and waits up to 30 s for it.
+    release_raven(): bool {
+        self.in_raven(["touch", "${self.lock_marker()}.release"])
+
+        var started = time.now()
+
+        while (self.is_locked() && time.diff(time.now(), started) < 30) {
+            time.sleep(500ms)
+        }
+
+        return !self.is_locked()
+    }
+
+    // Waits until the command has a delivery.
+    wait_recorded(id: string, limit: number): any {
+        var started = time.now()
+        var dump = ExecutionE2e.db([id])
+
+        while (dump.deliveries.is_empty() && time.diff(time.now(), started) < limit) {
+            time.sleep(1s)
+            dump = ExecutionE2e.db([id])
+        }
+
+        if (dump.deliveries.is_empty()) {
+            fail("execution ${id} has no delivery after ${limit} s")
+        }
+
+        return dump
+    }
+
+    // Waits until drogon's log has a line with the text. Returns the line.
+    wait_log_line(text: string, limit: number): string {
+        var started = time.now()
+        var line = self.log_line(text)
+
+        while (line.is_empty() && time.diff(time.now(), started) < limit) {
+            time.sleep(1s)
+            line = self.log_line(text)
+        }
+
+        if (line.is_empty()) {
+            fail("drogon's log has no line with ${json.stringify(text)} after ${limit} s")
+        }
+
+        return line
+    }
+
+    log_line(text: string): string -> self.drogon_log().split("\n").find((line) -> line.contains(text)) ?? ""
+
+    // A changed-layout execution of extract-orders on A, failed and fixable.
+    fixable_failure(): string {
+        var fixture = ExecutionE2e.fixture()
+
+        ExecutionE2e.ready()
+        ExecutionE2e.configure(ExecutionE2e.policy())
+        ExecutionE2e.require_catalog(fixture.a.sha, "A")
+        ExecutionE2e.target_reset()
+        ExecutionE2e.target_layout("changed")
+
+        var id = ExecutionE2e.submit("extract-orders", "2026-12-03")
+        var execution = ExecutionE2e.wait_terminal(id)
+
+        if (execution.status != "failed" || execution?.result?.failure?.code != "ELEMENT_NOT_FOUND") {
+            fail("execution ${id} did not fail with ELEMENT_NOT_FOUND: ${json.stringify(execution)}")
+        }
+
+        return id
+    }
+}
+
+test issues_e2e {
+    // F07-T01: the client against the FakeGitHub, with Drogon's environment.
+    describe the_github_client_creates_lists_labels_and_comments_issues {
+        ExecutionE2e.ready()
+
+        var wrong = "wrong-k9q2-github-token"
+        var probe = IssuesE2e.github_probe(wrong)
+        var number = probe.created.number
+
+        are_equal([probe.created.state, probe.created.labels], ["open", ["e2e:client"]])
+        is_true(probe.created.html_url.ends_with("/e2e/monorepo/issues/${number}"))
+        are_equal(probe.read, probe.created)
+        includes(probe.open, number)
+        is_false(probe.closed.contains(number))
+        are_equal(probe.added, ["e2e:client", "e2e:extra"])
+        are_equal([probe.removed, probe.removed_again], [true, false])
+        are_equal(probe.labels_after, ["e2e:client"])
+        are_equal(probe.comment.body, "A comment of the probe.")
+        are_equal(probe.comments.map((comment) -> comment.id), [probe.comment.id])
+
+        // The failures carry the method, the path, the code and the message, never the token.
+        is_true(probe.missing.contains("GitHub GET /repos/e2e/monorepo/issues/999999: HTTP 404"))
+        is_true(probe.wrong_token.contains("GitHub GET /repos/e2e/monorepo/issues: HTTP 401"))
+        is_false(probe.wrong_token.contains(wrong))
+        is_false(probe.wrong_token.contains("[REDACTED]"))
+        is_false(probe.wrong_token.contains("token-drogon"))
+    }
+
+    // EX-09, F07-CA01.
+    describe ex_09_a_changed_layout_failure_opens_one_standard_issue_and_the_raven_registers_it {
+        var fixture = ExecutionE2e.fixture()
+        var id = IssuesE2e.fixable_failure()
+        var execution = ExecutionE2e.wait_issue_url(id, 60)
+
+        // The result stays in Drogon's database, with the issue.
+        are_equal([execution.status, execution.attempts, execution.executed_version, execution.result.exit_code, execution.result.failure.code], ["failed", 1, fixture.a.sha, 2, "ELEMENT_NOT_FOUND"])
+
+        var dump = IssuesE2e.wait_delivered(id, 60)
+        var command = ExecutionE2e.command_of(dump, id)
+
+        are_equal(command.failure_class, "fixable")
+        are_equal(command.result.failure.code, "ELEMENT_NOT_FOUND")
+
+        // One issue in the FakeGitHub, with the standard body and the label.
+        var issues = IssuesE2e.issues_of(id)
+
+        are_equal(issues.size(), 1)
+
+        var issue = issues[0]
+
+        are_equal(issue.title, "extract-orders fails with ELEMENT_NOT_FOUND")
+        are_equal(issue.state, "open")
+        are_equal(IssuesE2e.label_names(issue), ["dracarys:fix"])
+        is_true(issue.body.starts_with("## Failure data\n\n```yaml\nautomation_id: extract-orders\nexecution_id: ${id}\nexecuted_version: ${fixture.a.sha}\nfailure_code: ELEMENT_NOT_FOUND\n```\n\n## How to reproduce\n\n"))
+        is_true(issue.body.contains("\"reference_date\":\"2026-12-03\""))
+        is_true(issue.body.contains("\n## Observed result\n\n"))
+        is_true(issue.body.contains("with exit code 2 after 1 attempt(s)"))
+        is_true(issue.body.contains("\n## Expected result\n\n"))
+        are_equal(execution.result.issue_url, issue.html_url)
+        are_equal(command.issue_number, issue.number)
+
+        // The RegisterIssue delivery ended with the answer, and the Raven has the link.
+        var delivery = dump.deliveries[0]
+
+        are_equal(dump.deliveries.size(), 1)
+        are_equal([delivery.operation, delivery.status, delivery.response, delivery.error], ["RegisterIssue", "terminal", {status: "registered"}, null])
+        are_equal(delivery.payload, {monorepo: "e2e/monorepo", issue_number: issue.number, execution_id: id})
+
+        var raven = IssuesE2e.wait_link(id, 60)
+
+        are_equal(IssuesE2e.links_of(raven, id).map((row) -> [row.monorepo, row.issue_number, row.notification_id]), [["e2e/monorepo", issue.number, delivery.notification_id]])
+        are_equal(raven.notifications.filter((row) -> row.notification_id == delivery.notification_id).map((row) -> [row.sender, row.operation, row.status, row.response]), [["drogon", "RegisterIssue", "registered", {status: "registered"}]])
+
+        ExecutionE2e.target_reset()
+    }
+
+    // F07-CA03: the same notification_id again gets the same answer, one link.
+    describe ca03_a_resent_notification_gets_the_same_answer_and_keeps_one_link {
+        ExecutionE2e.ready()
+
+        var raven = IssuesE2e.raven()
+        var link = raven.links[0]
+        var input = {monorepo: link.monorepo, issue_number: link.issue_number, execution_id: link.execution_id}
+        var token = IssuesE2e.raven_token()
+        var answers = [1, 2].map((n) -> IssuesE2e.settle(token, IssuesE2e.send(token, input, link.notification_id)))
+
+        are_equal(answers.map((outcome) -> ["${outcome.kind}", outcome.response]), [["Completed", {status: "registered"}], ["Completed", {status: "registered"}]])
+
+        var after = IssuesE2e.raven()
+
+        are_equal(IssuesE2e.links_of(after, link.execution_id).size(), 1)
+        are_equal(after.notifications.size(), raven.notifications.size())
+
+        // The same id with other data is refused, and the link stays.
+        var other = IssuesE2e.settle(token, IssuesE2e.send(token, input with { issue_number: link.issue_number + 100 }, link.notification_id))
+
+        are_equal("${other.kind}", "Refused")
+        is_true(other.reason.contains("was already received with other data"))
+        are_equal(IssuesE2e.links_of(IssuesE2e.raven(), link.execution_id).map((row) -> row.issue_number), [link.issue_number])
+    }
+
+    // F07-CA05: a wrong token is refused before the skill runs; nothing is recorded.
+    describe ca05_a_call_with_a_wrong_token_is_refused_and_records_nothing {
+        ExecutionE2e.ready()
+
+        var before = IssuesE2e.raven()
+        var input = {monorepo: "e2e/monorepo", issue_number: 4242, execution_id: "0190f0aa-0000-7000-8000-00000000ca05"}
+        var refused = IssuesE2e.send("wrong-token-k9q2", input, "0190f0aa-0000-7000-8000-00000000ca05")
+        var polled = A2a.interpret(A2a.exchange(IssuesE2e.raven_url(), "wrong-token-k9q2", "10s", A2a.get_envelope("any-task")))
+
+        are_equal(["${refused.kind}", "${polled.kind}"], ["Unauthorized", "Unauthorized"])
+
+        var after = IssuesE2e.raven()
+
+        are_equal(after, before)
+        are_equal(IssuesE2e.links_of(after, input.execution_id), [])
+    }
+
+    // F07-CA06 (EX-10): a transient failure gets no issue and no delivery.
+    describe ca06_a_transient_failure_opens_no_issue_and_records_no_delivery {
+        ExecutionE2e.ready()
+        ExecutionE2e.configure(ExecutionE2e.policy())
+        ExecutionE2e.target_reset()
+        ExecutionE2e.target_mode("unavailable")
+
+        var before = ExecutionE2e.issues().size()
+        var id = ExecutionE2e.submit("extract-orders", "2026-12-03")
+        var execution = ExecutionE2e.wait_terminal(id)
+
+        are_equal([execution.status, execution.result.failure.code], ["failed", "APPLICATION_UNAVAILABLE"])
+
+        var classified = ExecutionE2e.wait_classified(id, 30)
+
+        are_equal(ExecutionE2e.command_of(classified, id).failure_class, "transient")
+
+        // Two more iterations of the loop, at most 2 s apart.
+        time.sleep(5s)
+
+        var dump = ExecutionE2e.db([id])
+
+        are_equal(ExecutionE2e.command_of(dump, id).issue_number, null)
+        are_equal(dump.deliveries, [])
+        is_null(ExecutionE2e.get(id).result?.issue_url)
+        are_equal(ExecutionE2e.issues().size(), before)
+        are_equal(IssuesE2e.issues_of(id), [])
+
+        ExecutionE2e.target_reset()
+    }
+
+    // F07-CA02: Drogon killed after creating the issue and before writing its number.
+    describe ca02_a_restart_between_creating_and_recording_the_issue_keeps_one_issue {
+        var target = "POST /repos/{owner}/{repo}/issues"
+
+        ExecutionE2e.ready()
+        IssuesE2e.clear_faults()
+        IssuesE2e.add_fault(target, 1000, 503)
+
+        var id = IssuesE2e.fixable_failure()
+
+        are_equal(ExecutionE2e.command_of(ExecutionE2e.wait_classified(id, 30), id).failure_class, "fixable")
+        is_true(IssuesE2e.wait_fault_used(target, 1000, 30))
+
+        // drogon dies; the issue is created as it would have been, and not written.
+        ExecutionE2e.compose(["kill", "drogon"])
+        IssuesE2e.clear_faults()
+
+        var created = IssuesE2e.issue_without_record(id)
+        var stopped = IssuesE2e.db_offline(id)
+
+        is_true(created.created)
+        are_equal(ExecutionE2e.command_of(stopped, id).issue_number, null)
+        are_equal(stopped.deliveries, [])
+        are_equal(IssuesE2e.issues_of(id).map((issue) -> issue.number), [created.number])
+
+        // drogon starts again: it finds the issue and writes it, without opening another.
+        ExecutionE2e.compose(["start", "drogon"])
+
+        var execution = ExecutionE2e.wait_issue_url(id, 120)
+        var dump = IssuesE2e.wait_delivered(id, 60)
+
+        are_equal(execution.result.issue_url, created.html_url)
+        are_equal(ExecutionE2e.command_of(dump, id).issue_number, created.number)
+        are_equal(IssuesE2e.issues_of(id).map((issue) -> issue.number), [created.number])
+        var log_text = IssuesE2e.drogon_log()
+
+        is_true(log_text.contains("command ${id}: issue #${created.number} found open: ${created.html_url}"))
+
+        // No iteration of drogon failed during the suite, and no token reached its log.
+        is_false(log_text.contains("drogon iteration failed"))
+        is_false(log_text.contains("token-drogon"))
+        is_false(log_text.contains("token-raven-a2a-drogon"))
+        are_equal(IssuesE2e.links_of(IssuesE2e.wait_link(id, 60), id).map((row) -> row.issue_number), [created.number])
+
+        ExecutionE2e.target_reset()
+    }
+
+    // F07-CA07: the Raven's database locked by another writer. RegisterIssue
+    // answers retry, the delivery goes back to pending without becoming terminal,
+    // and once the lock is gone it is resent with the same notification_id and
+    // ends registered, with one notification and one link.
+    describe ca07_a_locked_raven_database_answers_retry_and_the_delivery_ends_registered {
+        ExecutionE2e.ready()
+        IssuesE2e.lock_raven()
+
+        var id = ""
+        var nid = ""
+        var line = ""
+        var during = {}
+        var error = ""
+
+        try {
+            id = IssuesE2e.fixable_failure()
+            nid = IssuesE2e.wait_recorded(id, 60).deliveries[0].notification_id
+            line = IssuesE2e.wait_log_line("delivery ${nid} (RegisterIssue): sent -> pending: retry: transient database failure: ", 60)
+            during = ExecutionE2e.db([id])
+        } catch (e) {
+            error = "${e}"
+        } finally {
+            IssuesE2e.release_raven()
+        }
+
+        are_equal(error, "")
+
+        // While the lock was held: the retry answer, and the delivery not terminal.
+        is_true(line.contains("database is locked"))
+        are_equal(during.deliveries.map((row) -> row.notification_id), [nid])
+        includes(["pending", "sent"], during.deliveries[0].status)
+
+        // The Raven recovers: the same notification_id ends registered, once.
+        var dump = IssuesE2e.wait_delivered(id, 60)
+        var delivery = dump.deliveries[0]
+
+        are_equal(dump.deliveries.size(), 1)
+        are_equal([delivery.notification_id, delivery.status, delivery.response, delivery.error], [nid, "terminal", {status: "registered"}, null])
+        greater_than_or_equal(delivery.attempts, 2)
+
+        var raven = IssuesE2e.wait_link(id, 60)
+
+        are_equal(IssuesE2e.links_of(raven, id).map((row) -> row.notification_id), [nid])
+        are_equal(raven.notifications.filter((row) -> row.notification_id == nid).map((row) -> [row.sender, row.status, row.response]), [["drogon", "registered", {status: "registered"}]])
+        are_equal(IssuesE2e.issues_of(id).size(), 1)
+        is_false(IssuesE2e.drogon_log().contains("delivery ${nid} (RegisterIssue): sent -> terminal: refused"))
+
+        ExecutionE2e.target_reset()
+    }
+}

@@ -1,0 +1,16 @@
+/// A skill that takes 70 s, sent with wait: true and a poll_timeout of 300 s.
+extension a2a Raven {
+    url: env("PROBE_URL")
+    headers: {
+        "Authorization": "Bearer " + env("PROBE_TOKEN", sensitive: true)
+    }
+    poll_timeout: 300s
+}
+
+workflow LongProbe {
+    step Wait {
+        var before = time.now()
+        var r = Raven.send(skill: "Slow", on_error: "result")
+        log("2 long skill: after ${time.diff(time.now(), before)}s kind=${r.kind} state=${r?.state} data=${r?.data} reason=${r?.reason} code=${r?.code} message=${r?.message}")
+    }
+}

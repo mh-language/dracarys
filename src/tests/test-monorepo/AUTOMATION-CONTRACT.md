@@ -1,14 +1,51 @@
 # Automation contract
 
 This contract binds Drogon to every automation of the monorepo: the reference
-automations of this test monorepo and the real ones. Each automation lives in
-its own folder, `automations/<id>/`, and references one execution profile,
-`profiles/<profile>.json`.
+automations of this test monorepo and the real ones. An index at the root of
+the monorepo, `dracarys.json`, lists the automations and the execution
+profiles. Each automation lives in its own folder, with its manifest, and
+references one execution profile. This test monorepo keeps each automation in
+`automations/<id>/dracarys.json` and each profile in `profiles/<profile>.json`,
+but the index may point anywhere in the monorepo.
 
 The names below are contract names. Their Portuguese counterparts are listed in
 `doc/glossario.md` of the Dracarys repository.
 
+## Index: `dracarys.json` at the root
+
+```json
+{
+  "automations": {
+    "extract-orders": "automations/extract-orders/dracarys.json",
+    "extract-orders-audit": "automations/extract-orders-audit/dracarys.json"
+  },
+  "profiles": {
+    "linux-dotnet8-x64": "profiles/linux-dotnet8-x64.json"
+  }
+}
+```
+
+The index has exactly these two fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `automations` | object | Each key is an automation id, matching `^[a-z0-9][a-z0-9-]*$`, and its value is the path of the automation's manifest. The path is relative to the root of the monorepo, with `/` as separator, inside it, and ends in `/dracarys.json`. The folder of the manifest is the automation folder, which may be anywhere in the monorepo. |
+| `profiles` | object | Each key is a profile id, matching `^[A-Za-z0-9][A-Za-z0-9._-]*$`, and its value is the path of the profile file: relative to the root, with `/` as separator, inside the monorepo, ending in `.json`. |
+
+- Only what the index lists enters Drogon's catalog. A manifest or a profile
+  that the index does not list is ignored.
+- A commit without the index, or whose index is not a JSON object with these
+  two objects, has no catalog: Drogon keeps the catalog of the previous commit
+  and logs the problem. Until a commit with a valid index arrives, the API
+  answers `503 CATALOG_UNAVAILABLE`.
+- An entry with an invalid id or path, a listed file that the commit does not
+  have, or a rejected manifest or profile leaves out only that automation or
+  that profile.
+
 ## Manifest: `automations/<id>/dracarys.json`
+
+The manifest is the file that the index lists for the automation; in this test
+monorepo, `automations/<id>/dracarys.json`.
 
 ```json
 {
@@ -25,10 +62,10 @@ The manifest has exactly these six fields:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `id` | string | Automation identifier, the `automation_id` of the API. It is equal to the folder name and matches `^[a-z0-9][a-z0-9-]*$`. |
+| `id` | string | Automation identifier, the `automation_id` of the API. It is equal to the key of the automation in the index. |
 | `kind` | `console` or `winforms` | `console`: a process without a user interface. `winforms`: a Windows Forms automation, which needs a desktop session. |
-| `profile` | string | Identifier of the execution profile, the name of a file `profiles/<profile>.json`. |
-| `project` | string | Path of the project that Drogon builds, relative to the automation folder, with `/` as separator, inside that folder. |
+| `profile` | string | Identifier of the execution profile: a key of `profiles` in the index. |
+| `project` | string | Path of the project that Drogon builds, relative to the automation folder (the folder of the manifest), with `/` as separator, inside that folder. |
 | `arguments` | array of strings | Arguments passed after the program. `{parameters}` and `{result}` are replaced by the paths of the parameters file and of the result file. Every other item is passed as is. |
 | `result` | `file` | How the result comes back. `file`: the automation writes the result file described below. No other value is defined. |
 
@@ -36,6 +73,9 @@ Drogon rejects a manifest with a missing field, an unknown field or a value
 outside this table.
 
 ## Profile: `profiles/<profile>.json`
+
+The profile is the file that the index lists for it; in this test monorepo,
+`profiles/<profile>.json`.
 
 ```json
 {
@@ -50,8 +90,8 @@ outside this table.
 }
 ```
 
-The profile identifier is the file name without `.json`. The profile has
-exactly these eight fields:
+The profile identifier is its key in the index, not the file name. The
+profile has exactly these eight fields:
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -151,7 +191,7 @@ the problem to the standard error and exits with `1`.
 ## Self-contained projects
 
 Each automation folder builds on its own, as Drogon materializes only the
-automation folder of a commit:
+index, the automation folder and the listed profiles of a commit:
 
 - The project imports nothing from the folders above it:
   `ImportDirectoryBuildProps`, `ImportDirectoryBuildTargets` and

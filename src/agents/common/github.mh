@@ -1,0 +1,336 @@
+// GitHub: the REST API of the monorepo on GitHub, the part of the issues
+// (F07-E01): create, list by label and state, read, labels and comments.
+//
+// - The base URL comes from GITHUB_API_URL and the repository from
+//   DRACARYS_MONOREPO (owner/repo); the caller builds a GitHubRepository from
+//   them.
+// - The token is read at the point of use, inside this tool, with
+//   env(<credential>, sensitive: true) (Config.env_value): GitHubRepository
+//   carries only the NAME of the variable, never the value. The token goes in
+//   the Authorization header only: never in the URL, in argv, in a message or in
+//   a workflow var.
+// - The timeout of each call comes from env: the variable named in
+//   timeout_variable, or timeout when it is empty; with neither, 60s
+//   (Shell.timeout_from, the rule of the commands).
+// - A non-2xx status fails with the method, the path, the HTTP status and the
+//   message of GitHub's error body (message and the codes of errors); a
+//   transport failure (the exception of http.*) fails with the method, the path
+//   and the error. Neither carries the token.
+// - A list follows the pages (per_page=100) until a page comes back short, with
+//   at most 50 pages. GitHub's issue list also returns pull requests: they are
+//   left out.
+import {Config} from "config.mh"
+import {Shell} from "shell.mh"
+
+/// A repository reached through the REST API. api_url is GITHUB_API_URL;
+/// repository is owner/repo; credential is the NAME of the variable with the
+/// token, never the value. The timeout of each call comes from the variable named
+/// in timeout_variable and, when it is empty, from timeout.
+export type GitHubRepository = { api_url: string, repository: string, credential: string, timeout_variable?: string, timeout?: string }
+
+/// An issue as the agents read it. html_url is the page of the issue.
+export type GitHubIssue = { number: number, html_url: string, title: string, body: string, state: string, labels: string[] }
+
+/// A comment of an issue.
+export type GitHubComment = { id: number, body: string, user: string }
+
+/// What an HTTP call gave: status, body text and the parsed JSON (null when the
+/// body is not JSON). error is not empty on a transport failure.
+export type GitHubResponse = { status: number, body: string, json: any, error: string }
+
+export tool GitHub {
+    // POST /repos/{owner}/{repo}/issues with the labels. Returns the new issue.
+    create_issue(repo: GitHubRepository, title: string, body: string, labels: string[]): GitHubIssue {
+        var response = self.call(repo, "POST", "/issues", {}, {title: title, body: body, labels: labels})
+
+        return self.issue_of(response.json)
+    }
+
+    // GET /repos/{owner}/{repo}/issues?state=<state>&labels=<labels>, every page,
+    // without the pull requests. state is open, closed or all.
+    list_issues(repo: GitHubRepository, state: string, labels: string[]): GitHubIssue[] {
+        if (!["open", "closed", "all"].contains(state)) {
+            fail("GitHub: the state of an issue list must be open, closed or all")
+        }
+
+        var issues = []
+        var page = 1
+        var more = true
+
+        while (more) {
+            var items = self.call(repo, "GET", "/issues", self.list_query(state, labels, page), null).json
+
+            if (!is_array(items)) {
+                fail("GitHub GET ${self.path(repo, "/issues")}: the response is not a list")
+            }
+
+            issues = [...issues, ...items.filter((item) -> !self.is_pull_request(item)).map((item) -> self.issue_of(item))]
+            more = items.size() >= self.per_page() && page < self.max_pages()
+            page = page + 1
+        }
+
+        return issues
+    }
+
+    // GET /repos/{owner}/{repo}/issues/{number}.
+    get_issue(repo: GitHubRepository, number: number): GitHubIssue -> self.issue_of(self.call(repo, "GET", "/issues/${self.number_segment(number)}", {}, null).json)
+
+    // POST /repos/{owner}/{repo}/issues/{number}/labels: adds the labels (GitHub
+    // creates the missing ones). Returns the labels of the issue.
+    add_labels(repo: GitHubRepository, number: number, labels: string[]): string[] {
+        var items = self.call(repo, "POST", "/issues/${self.number_segment(number)}/labels", {}, {labels: labels}).json
+
+        return self.label_names(items)
+    }
+
+    // DELETE /repos/{owner}/{repo}/issues/{number}/labels/{label}. Returns false
+    // when the issue did not have the label (404), true when it was removed.
+    remove_label(repo: GitHubRepository, number: number, label: string): bool {
+        var path = "/issues/${self.number_segment(number)}/labels/${self.label_segment(label)}"
+        var response = self.request(repo, "DELETE", path, {}, null)
+
+        if (response.status == 404 && response.error.is_empty()) {
+            return false
+        }
+
+        self.check("DELETE", self.path(repo, path), response)
+
+        return true
+    }
+
+    // POST /repos/{owner}/{repo}/issues/{number}/comments. Returns the comment.
+    comment(repo: GitHubRepository, number: number, body: string): GitHubComment {
+        var json = self.call(repo, "POST", "/issues/${self.number_segment(number)}/comments", {}, {body: body}).json
+
+        return self.comment_of(json)
+    }
+
+    // GET /repos/{owner}/{repo}/issues/{number}/comments, every page.
+    comments(repo: GitHubRepository, number: number): GitHubComment[] {
+        var comments = []
+        var page = 1
+        var more = true
+
+        while (more) {
+            var items = self.call(repo, "GET", "/issues/${self.number_segment(number)}/comments", {per_page: "${self.per_page()}", page: "${page}"}, null).json
+
+            if (!is_array(items)) {
+                fail("GitHub GET ${self.path(repo, "/issues/${number}/comments")}: the response is not a list")
+            }
+
+            comments = [...comments, ...items.map((item) -> self.comment_of(item))]
+            more = items.size() >= self.per_page() && page < self.max_pages()
+            page = page + 1
+        }
+
+        return comments
+    }
+
+    // A call that must succeed: a non-2xx status or a transport failure fails.
+    call(repo: GitHubRepository, method: string, path: string, query: any, body: any): GitHubResponse {
+        var response = self.request(repo, method, path, query, body)
+
+        self.check(method, self.path(repo, path), response)
+
+        return response
+    }
+
+    // A call with the repository's token and timeout, read at the point of use.
+    request(repo: GitHubRepository, method: string, path: string, query: any, body: any): GitHubResponse {
+        var url = self.url(repo, path)
+        var timeout = Shell.timeout_from({timeout_variable: repo?.timeout_variable ?? "", timeout: repo?.timeout ?? ""})
+
+        return self.exchange(method, url, self.token(repo), timeout, query, body)
+    }
+
+    // The HTTP exchange. A transport failure comes back in error, with the method
+    // and the URL but never the token.
+    exchange(method: string, url: string, token: string, timeout: string, query: any, body: any): GitHubResponse {
+        try {
+            var r = self.send(method, url, token, timeout, query, body)
+
+            return {status: r.status, body: r.body ?? "", json: r.json, error: ""}
+        } catch (e) {
+            return {status: 0, body: "", json: null, error: Shell.summary("${e}")}
+        }
+    }
+
+    send(method: string, url: string, token: string, timeout: string, query: any, body: any): any {
+        var headers = self.headers()
+
+        if (method == "GET") {
+            return http.get(url: url, headers: headers, query: query, auth: {bearer: token}, timeout: timeout)
+        }
+
+        if (method == "POST") {
+            return http.post(url: url, headers: headers, query: query, body: body, auth: {bearer: token}, timeout: timeout)
+        }
+
+        if (method == "PATCH") {
+            return http.patch(url: url, headers: headers, query: query, body: body, auth: {bearer: token}, timeout: timeout)
+        }
+
+        if (method == "PUT") {
+            return http.put(url: url, headers: headers, query: query, body: body, auth: {bearer: token}, timeout: timeout)
+        }
+
+        if (method == "DELETE") {
+            return http.delete(url: url, headers: headers, query: query, auth: {bearer: token}, timeout: timeout)
+        }
+
+        fail("GitHub: unsupported method ${method}")
+    }
+
+    headers(): any -> {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "dracarys"}
+
+    // The token of the repository's credential, read with sensitive: true.
+    token(repo: GitHubRepository): string {
+        var name = repo?.credential ?? ""
+
+        if (name.is_empty()) {
+            fail("GitHub: the repository has no credential variable")
+        }
+
+        var value = Config.env_value(Config.credential(name)).trim()
+
+        if (value.is_empty()) {
+            fail("${name}: missing")
+        }
+
+        return value
+    }
+
+    // Fails on a transport failure or a non-2xx status.
+    check(method: string, path: string, response: GitHubResponse): bool {
+        if (!response.error.is_empty()) {
+            fail("GitHub ${method} ${path}: ${response.error}")
+        }
+
+        if (response.status < 200 || response.status > 299) {
+            fail("GitHub ${method} ${path}: HTTP ${response.status}: ${self.error_message(response)}")
+        }
+
+        return true
+    }
+
+    // The message of GitHub's error body ({message, errors: [{code, field}]}),
+    // or the end of the body when it is not that.
+    error_message(response: GitHubResponse): string {
+        var json = response.json
+
+        if (!is_object(json) || !is_string(json.get("message", null))) {
+            var text = Shell.summary(response.body)
+
+            return if (text.is_empty()) "no message" else text
+        }
+
+        var errors = json.get("errors", [])
+        var details = if (is_array(errors)) errors.map((item) -> self.error_detail(item)).filter((item) -> !item.is_empty()) else []
+
+        return if (details.is_empty()) json.message else "${json.message} (${details.join(", ")})"
+    }
+
+    error_detail(item: any): string {
+        if (!is_object(item)) {
+            return ""
+        }
+
+        var parts = [item.get("field", null), item.get("code", null), item.get("message", null)].filter((part) -> is_string(part) && !part.is_empty())
+
+        return parts.join(" ")
+    }
+
+    // {api_url}/repos/{owner}/{repo}{path}.
+    url(repo: GitHubRepository, path: string): string {
+        var base = repo.api_url.trim()
+
+        while (base.ends_with("/")) {
+            base = base.substring(0, base.size() - 1)
+        }
+
+        if (base.is_empty()) {
+            fail("GitHub: the API URL is empty")
+        }
+
+        return "${base}${self.path(repo, path)}"
+    }
+
+    // /repos/{owner}/{repo}{path}, with the repository checked.
+    path(repo: GitHubRepository, path: string): string {
+        if (!self.is_repository(repo.repository)) {
+            fail("GitHub: the repository must be owner/repo")
+        }
+
+        return "/repos/${repo.repository}${path}"
+    }
+
+    is_repository(text: string): bool -> text.matches("[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
+
+    list_query(state: string, labels: string[], page: number): any {
+        var query = {state: state, per_page: "${self.per_page()}", page: "${page}"}
+
+        if (!labels.is_empty()) {
+            query["labels"] = labels.join(",")
+        }
+
+        return query
+    }
+
+    per_page(): number -> 100
+
+    max_pages(): number -> 50
+
+    number_segment(number: number): string {
+        var text = "${number}"
+
+        if (!text.matches("[1-9][0-9]{0,9}")) {
+            fail("GitHub: an issue number must be a positive integer")
+        }
+
+        return text
+    }
+
+    // A label in a path: letters, digits and : . _ - (the Dracarys labels).
+    label_segment(label: string): string {
+        if (!label.matches("[A-Za-z0-9:._-]+")) {
+            fail("GitHub: label ${json.stringify(label)} cannot go in a path")
+        }
+
+        return label
+    }
+
+    // GitHub's issue list also returns pull requests, which carry pull_request.
+    is_pull_request(item: any): bool -> is_object(item) && item.get("pull_request", null) != null
+
+    issue_of(json: any): GitHubIssue {
+        if (!is_object(json) || !is_number(json.get("number", null))) {
+            fail("GitHub: the response is not an issue")
+        }
+
+        return {
+            number: json.number,
+            html_url: json.get("html_url", "") ?? "",
+            title: json.get("title", "") ?? "",
+            body: json.get("body", "") ?? "",
+            state: json.get("state", "") ?? "",
+            labels: self.label_names(json.get("labels", []))
+        }
+    }
+
+    // Label names of a list of labels: strings or objects with name.
+    label_names(items: any): string[] {
+        if (!is_array(items)) {
+            fail("GitHub: the labels are not a list")
+        }
+
+        return items.map((item) -> if (is_string(item)) item else "${item?.name ?? ""}").filter((name) -> !name.is_empty())
+    }
+
+    comment_of(json: any): GitHubComment {
+        if (!is_object(json) || !is_number(json.get("id", null))) {
+            fail("GitHub: the response is not a comment")
+        }
+
+        return {id: json.id, body: json.get("body", "") ?? "", user: json?.user?.login ?? ""}
+    }
+}

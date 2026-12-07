@@ -1,0 +1,17 @@
+/// Probe: does send() return before the task ends?
+extension a2a Raven {
+    url: env("PROBE_URL")
+    headers: {
+        "Authorization": "Bearer " + env("PROBE_TOKEN", sensitive: true)
+    }
+    poll_interval: 1s
+    poll_timeout: 20s
+}
+
+workflow Blocking {
+    step Send {
+        var before = time.now()
+        var r = Raven.send("Wait")
+        log("6 send returned after ${time.diff(time.now(), before)}s: state=${r.state} text=${r.text}")
+    }
+}

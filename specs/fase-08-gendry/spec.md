@@ -24,15 +24,15 @@ CO-01 a CO-10, MO-07, MO-08 e IN-01.
 ## Entregas
 | ID | Entrega | Caminho |
 |---|---|---|
-| F08-E01 | Leitura da issue: extrai o bloco YAML de "Dados da falha" e valida os campos obrigatórios | `src/agents/gendry/issue.mh` |
+| F08-E01 | Leitura da issue: extrai o bloco YAML de "Dados da falha" e valida os campos obrigatórios | `src/agents/gendry/lib/issue.mh` |
 | F08-E02 | Reservas por refs: criar, renovar, assumir por CAS, conferir a posse e liberar | `src/agents/common/reservations.mh` |
 | F08-E03 | Integração de IA: agentes CLI (claude, codex e copilot) e API (Anthropic e OpenAI), com patch em arquivo | `src/agents/common/ai.mh` |
-| F08-E04 | Fluxo de correção: branch, IA, verificações, candidata, validação, commit, push e pedido de PR | `src/agents/gendry/fix.mh` |
+| F08-E04 | Fluxo de correção: branch, IA, verificações, candidata, validação, commit, push e pedido de PR | `src/agents/gendry/lib/fix.mh` |
 | F08-E05 | Loop do Gendry | `src/agents/gendry/gendry.mh` |
 | F08-E06 | Cliente GitHub, partes de PR e refs de branch | `src/agents/common/github.mh` |
 | F08-E07 | Skill do Raven para o Gendry | `src/agents/raven/a2a-gendry/OpenPullRequest.mh` |
 | F08-E08 | Serviços `gendry` (duas instâncias para CO-02), `raven-a2a-gendry` e `fake-ai-provider` no E2E | `src/tests/e2e/compose.test.yml` |
-| F08-E09 | Testes MHL e cenários E2E | `src/agents/gendry/*.test.mh`, `src/tests/e2e/fix.test.mh` |
+| F08-E09 | Testes MHL e cenários E2E | `src/agents/gendry/tests/*.test.mh`, `src/tests/e2e/fix.test.mh` |
 
 ## Tarefas
 - [ ] **F08-T01** Escrever o leitor da issue:
@@ -67,7 +67,7 @@ CO-01 a CO-10, MO-07, MO-08 e IN-01.
   6. Clonar ou atualizar a cópia do Gendry e criar a branch `fix/<n>-<automation>` a partir de `GENDRY_BASE_BRANCH`.
   7. Chamar a IA.
   8. Conferir que houve alteração e rodar `dotnet build` do projeto.
-  9. Criar o commit local e exportar `candidates/<id>.tar` com `git archive`.
+  9. Criar o commit local e exportar `candidates/<id>.tar` com `git archive` do commit inteiro, que traz o índice `dracarys.json`: o Drogon acha a automação e o perfil da validação pelo índice da candidata.
   10. Chamar `POST /v1/internal/validations` com o perfil da automação e os parâmetros da issue e consultar até um estado terminal.
   11. Se a validação passar, conferir a posse da reserva, fazer push (com credential helper) e registrar a entrega `OpenPullRequest` com a issue, as branches, o commit e as evidências.
   12. Se a resposta for `opened`, atualizar a reserva para `in_review`, com o PR, aplicar `dracarys:in-review` e remover `dracarys:in-progress`.

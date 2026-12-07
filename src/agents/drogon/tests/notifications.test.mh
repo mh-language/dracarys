@@ -1,0 +1,382 @@
+// Process tests of step 5 of Drogon's loop (F07-T08): the RegisterIssue
+// delivery of a command with an issue, sent to a real raven-a2a-drogon server
+// (mhl serve a2a over raven/a2a-drogon, tests/raven-support.mh), and the gate of
+// the triage. Real mhl run processes of drogon.mh share Drogon's test database
+// (DROGON_DB) with the test, and the server writes to the Raven's test database
+// (RAVEN_DB). The GitHub API stays unreachable here (127.0.0.1:9): the opening
+// of the issue against the FakeGitHub is in src/tests/e2e/issues.test.mh.
+//
+// - F07-CA04: the server restarts after accepting the task; tasks/get answers
+//   -32001, the loop resends with the same notification_id and the delivery
+//   ends terminal, with one link.
+// - F07-CA05: a wrong token is refused (HTTP 401), nothing is recorded on the
+//   Raven, and the delivery is held until the next start of Drogon.
+// - F07-CA06: a transient failure opens no issue and records no delivery.
+// - F07-CA07: the Raven's database locked by another writer (RavenLock); the
+//   skill answers retry, the delivery goes from sent back to pending, without
+//   becoming terminal, and once the lock is gone it is resent with the same
+//   notification_id and ends registered, with one notification and one link.
+import {Db, Agent, Sqlite} from "../../common/db.mh"
+import {A2a} from "../../common/a2a.mh"
+import {RavenNotifications} from "../../raven/lib/notifications.mh"
+import {TestSupport} from "../../tests/support.mh"
+import {DrogonSupport} from "../../tests/drogon-support.mh"
+import {RavenServer, RavenLock} from "../../tests/raven-support.mh"
+import {Schemas} from "../../tests/schemas.mh"
+
+tool NotifyFixture {
+    port(): number -> 18792
+
+    // The DROGON_RAVEN_TOKEN of DrogonSupport.environment: the server's token.
+    token(): string -> "secret_k9q2_drogon_raven"
+
+    monorepo(): string -> "fixtures/automations"
+
+    sha(): string -> "0123456789abcdef0123456789abcdef01234567"
+
+    // A data directory, the two test databases emptied and the environment of
+    // drogon.mh, pointed at the server's port.
+    setup(name: string): any {
+        var data = TestSupport.temp_dir(name)
+
+        Schemas.recreate(Agent.Raven)
+        DrogonSupport.reset()
+
+        return {
+            data: data,
+            state: fs.join(data, "drogon-state"),
+            base: fs.join(data, "raven"),
+            environment: DrogonSupport.environment(data) with { DRACARYS_TEST_PLATFORM: "linux", DROGON_RAVEN_URL: RavenServer.url(self.port()) },
+            server: RavenServer.environment(self.token(), self.monorepo())
+        }
+    }
+
+    // A failed command as the execution process leaves it. failure_class null
+    // leaves it to the triage; issue > 0 gives it that issue already.
+    failed(id: string, code: string, failure_class: string, issue: number): number {
+        var row = DrogonSupport.manual(id, "extract-orders", "2026-12-06T10:00:00Z") with {
+            status: "failed",
+            attempts: 1,
+            started_at: "2026-12-06T10:00:01Z",
+            reserved_until: "2026-12-06T10:05:00Z",
+            finished_at: "2026-12-06T10:01:00Z",
+            executed_version: self.sha(),
+            failure_class: failure_class,
+            result: {summary: "s", exit_code: 2, failure: {code: code, message: "m"}}
+        }
+
+        if (issue > 0) {
+            row = row with { issue_number: issue, result: row.result with { issue_url: "http://fake-github.invalid/fixtures/automations/issues/${issue}" } }
+        }
+
+        return DrogonSupport.insert(row)
+    }
+
+    // cycles iterations of drogon.mh in the foreground; the output of the
+    // process. Fails when an iteration failed.
+    cycles(f: any, environment: any, cycles: number): string {
+        var result = DrogonSupport.run_loop(environment with { DRACARYS_MAX_CYCLES: "${cycles}" }, f.state)
+
+        var output = "${result.stdout}\n${result.stderr}"
+
+        if (result.exit_code != 0) {
+            fail("drogon.mh exited ${result.exit_code}: ${result.stderr}")
+        }
+
+        // An iteration that fails is logged and the loop goes on: here it is a failure.
+        if (output.contains("drogon iteration failed")) {
+            fail("an iteration of drogon.mh failed: ${output}")
+        }
+
+        return output
+    }
+
+    deliveries(): any[] {
+        Db.open_test(Agent.Drogon)
+
+        return Sqlite.query("SELECT notification_id, operation, payload, status, a2a_task, attempts, response, error FROM delivery ORDER BY created_at, notification_id")
+    }
+
+    links(): any[] {
+        Db.open_test(Agent.Raven)
+
+        var rows = RavenNotifications.links().map((row) -> {monorepo: row.monorepo, issue_number: row.issue_number, execution_id: row.execution_id, notification_id: row.notification_id})
+
+        Db.open_test(Agent.Drogon)
+
+        return rows
+    }
+
+    notifications(): any[] {
+        Db.open_test(Agent.Raven)
+
+        var rows = Sqlite.query("SELECT notification_id, status, response FROM notification ORDER BY received_at, notification_id")
+
+        Db.open_test(Agent.Drogon)
+
+        return rows
+    }
+
+    // The first row, or {} when there is none.
+    first(rows: any[]): any -> if (rows.is_empty()) {} else rows[0]
+
+    command(id: string): any -> Sqlite.queryRow("SELECT failure_class, issue_number, json_extract(result, '$.issue_url') AS issue_url FROM command WHERE id = ?1", id)
+
+    // The outcome of a task on the server, asked about every 200 ms for at most
+    // 15 s while it is in progress: the kind and the answer.
+    answer(task: string): any {
+        var get = () -> A2a.interpret(A2a.exchange(RavenServer.url(self.port()), self.token(), "10s", A2a.get_envelope(task)))
+        var outcome = get()
+        var waited = 0
+
+        while ("${outcome.kind}" == "InProgress" && waited < 75) {
+            time.sleep(200ms)
+            outcome = get()
+            waited = waited + 1
+        }
+
+        return {kind: "${outcome.kind}", response: outcome.response}
+    }
+
+    // No credential value reaches the output, in clear or masked.
+    leaks(output: string): string[] -> ["ghp_k9q2_drogon_process", self.token(), "secret_k9q2_wrong_token", "[REDACTED]"].filter((text) -> output.contains(text))
+}
+
+test drogon_notifications {
+    describe a_command_with_an_issue_is_notified_once_and_the_raven_registers_it {
+        var f = NotifyFixture.setup("drogon-notify-once")
+        var id = "0190f0aa-0000-7000-8000-0000000000c1"
+
+        NotifyFixture.failed(id, "ELEMENT_NOT_FOUND", "fixable", 7)
+        RavenServer.start(NotifyFixture.port(), f.server, f.base)
+
+        var output = ""
+        var again = ""
+        var error = ""
+
+        try {
+            output = NotifyFixture.cycles(f, f.environment, 4)
+            again = NotifyFixture.cycles(f, f.environment, 1)
+        } catch (e) {
+            error = "${e}"
+        } finally {
+            RavenServer.stop(NotifyFixture.port(), f.base)
+        }
+
+        are_equal(error, "")
+
+        var deliveries = NotifyFixture.deliveries()
+        var nid = NotifyFixture.first(deliveries)?.notification_id ?? ""
+
+        are_equal(deliveries.size(), 1)
+        are_equal(NotifyFixture.first(deliveries) with { notification_id: "", a2a_task: "" }, {notification_id: "", operation: "RegisterIssue", payload: {monorepo: "fixtures/automations", issue_number: 7, execution_id: id}, status: "terminal", a2a_task: "", attempts: 1, response: {status: "registered"}, error: null})
+        are_equal(NotifyFixture.links(), [{monorepo: "fixtures/automations", issue_number: 7, execution_id: id, notification_id: nid}])
+        is_true(output.contains("command ${id}: RegisterIssue for issue #7 recorded as delivery ${nid}"))
+        is_true(output.contains("delivery ${nid} (RegisterIssue): pending -> sent: submitted"))
+        is_true(output.contains("delivery ${nid} (RegisterIssue): sent -> terminal: {\"status\":\"registered\"}"))
+        is_true(output.contains("drogon started; deliveries held by HTTP 401 released: 0"))
+
+        // The next start records nothing again and sends nothing.
+        is_false(again.contains("recorded as delivery"))
+        is_false(again.contains("delivery ${nid}"))
+        are_equal(NotifyFixture.leaks("${output}\n${again}"), [])
+    }
+
+    // F07-CA04.
+    describe ca04_a_restarted_server_loses_the_task_and_the_delivery_is_resent_with_the_same_id {
+        var f = NotifyFixture.setup("drogon-notify-restart")
+        var id = "0190f0aa-0000-7000-8000-0000000000c2"
+
+        NotifyFixture.failed(id, "ELEMENT_NOT_FOUND", "fixable", 8)
+        RavenServer.start(NotifyFixture.port(), f.server, f.base)
+
+        var first = ""
+        var second = ""
+        var sent = []
+        var error = ""
+
+        try {
+            // One iteration: the delivery is recorded and sent; the server accepts the task.
+            first = NotifyFixture.cycles(f, f.environment, 1)
+            sent = NotifyFixture.deliveries()
+
+            RavenServer.restart(NotifyFixture.port(), f.server, f.base)
+            second = NotifyFixture.cycles(f, f.environment, 4)
+        } catch (e) {
+            error = "${e}"
+        } finally {
+            RavenServer.stop(NotifyFixture.port(), f.base)
+        }
+
+        are_equal(error, "")
+        are_equal(sent.map((row) -> [row.status, row.attempts]), [["sent", 1]])
+
+        var nid = NotifyFixture.first(sent)?.notification_id ?? ""
+        var deliveries = NotifyFixture.deliveries()
+
+        are_equal(deliveries.map((row) -> [row.notification_id, row.status, row.attempts, row.response, row.error]), [[nid, "terminal", 2, {status: "registered"}, null]])
+        are_not_equal(NotifyFixture.first(deliveries)?.a2a_task, NotifyFixture.first(sent)?.a2a_task)
+        is_true(second.contains("delivery ${nid} (RegisterIssue): sent -> sent: JSON-RPC -32001: "))
+        is_true(second.contains("; resent with the same notification_id: submitted"))
+        is_true(second.contains("delivery ${nid} (RegisterIssue): sent -> terminal: {\"status\":\"registered\"}"))
+        are_equal(NotifyFixture.notifications(), [{notification_id: nid, status: "registered", response: {status: "registered"}}])
+        are_equal(NotifyFixture.links(), [{monorepo: "fixtures/automations", issue_number: 8, execution_id: id, notification_id: nid}])
+        are_equal(NotifyFixture.leaks("${first}\n${second}"), [])
+    }
+
+    // F07-CA05: refused, nothing recorded, no automatic resend; the next start
+    // (with the fixed token) gives it one more try.
+    describe ca05_a_wrong_token_is_refused_records_nothing_and_holds_the_delivery {
+        var f = NotifyFixture.setup("drogon-notify-401")
+        var id = "0190f0aa-0000-7000-8000-0000000000c3"
+        var wrong = f.environment with { DROGON_RAVEN_TOKEN: "secret_k9q2_wrong_token" }
+
+        NotifyFixture.failed(id, "ELEMENT_NOT_FOUND", "fixable", 9)
+        RavenServer.start(NotifyFixture.port(), f.server, f.base)
+
+        var refused = ""
+        var held = []
+        var raven = []
+        var fixed = ""
+        var error = ""
+
+        try {
+            refused = NotifyFixture.cycles(f, wrong, 3)
+            held = NotifyFixture.deliveries()
+            raven = NotifyFixture.notifications()
+            fixed = NotifyFixture.cycles(f, f.environment, 5)
+        } catch (e) {
+            error = "${e}"
+        } finally {
+            RavenServer.stop(NotifyFixture.port(), f.base)
+        }
+
+        are_equal(error, "")
+
+        // Three iterations, one send: the 401 holds the delivery.
+        are_equal(held.map((row) -> [row.status, row.attempts, row.error]), [["pending", 1, "unauthorized: HTTP 401: the server refused the token"]])
+        are_equal(raven, [])
+        var nid = NotifyFixture.first(held)?.notification_id ?? ""
+
+        is_true(refused.contains("delivery ${nid} (RegisterIssue): pending -> pending: unauthorized: HTTP 401: the server refused the token"))
+
+        // The next start releases it, and the right token gets it registered.
+        is_true(fixed.contains("drogon started; deliveries held by HTTP 401 released: 1"))
+        are_equal(NotifyFixture.deliveries().map((row) -> [row.notification_id, row.status, row.attempts, row.response]), [[nid, "terminal", 2, {status: "registered"}]])
+        are_equal(NotifyFixture.links().size(), 1)
+        are_equal(NotifyFixture.leaks("${refused}\n${fixed}"), [])
+    }
+
+    // F07-CA06, and the attempt of a fixable one while GitHub is unreachable.
+    describe ca06_a_transient_failure_opens_no_issue_and_records_no_delivery {
+        var f = NotifyFixture.setup("drogon-notify-transient")
+        var transient = "0190f0aa-0000-7000-8000-0000000000c4"
+        var fixable = "0190f0aa-0000-7000-8000-0000000000c5"
+
+        NotifyFixture.failed(transient, "TIMEOUT", null, 0)
+        NotifyFixture.failed(fixable, "ELEMENT_NOT_FOUND", null, 0)
+
+        var output = NotifyFixture.cycles(f, f.environment, 2)
+
+        are_equal(NotifyFixture.command(transient), {failure_class: "transient", issue_number: null, issue_url: null})
+        is_false(output.contains("command ${transient}: the issue could not be opened"))
+
+        // The fixable one tries GitHub in each iteration and gets no issue yet.
+        are_equal(NotifyFixture.command(fixable), {failure_class: "fixable", issue_number: null, issue_url: null})
+        is_true(output.contains("command ${fixable}: the issue could not be opened: GitHub GET /repos/fixtures/automations/issues: "))
+        are_equal(NotifyFixture.deliveries(), [])
+        are_equal(NotifyFixture.leaks(output), [])
+    }
+
+    // F07-CA07.
+    describe ca07_a_locked_raven_answers_retry_and_the_delivery_is_resent_with_the_same_id {
+        var f = NotifyFixture.setup("drogon-notify-retry")
+        var id = "0190f0aa-0000-7000-8000-0000000000c7"
+
+        NotifyFixture.failed(id, "ELEMENT_NOT_FOUND", "fixable", 11)
+        RavenServer.start(NotifyFixture.port(), f.server, f.base)
+
+        var first = ""
+        var sent = []
+        var answer = {}
+        var waiting = ""
+        var held = []
+        var during = []
+        var after = ""
+        var error = ""
+
+        try {
+            RavenLock.hold()
+
+            // One iteration: the delivery is recorded and sent; the skill meets the lock.
+            first = NotifyFixture.cycles(f, f.environment, 1)
+            sent = NotifyFixture.deliveries()
+            answer = NotifyFixture.answer(NotifyFixture.first(sent)?.a2a_task ?? "")
+
+            // The next iteration reads the retry answer.
+            waiting = NotifyFixture.cycles(f, f.environment, 1)
+            held = NotifyFixture.deliveries()
+            during = NotifyFixture.notifications()
+
+            // The Raven recovers: the delivery is resent after its backoff.
+            RavenLock.release()
+            after = NotifyFixture.cycles(f, f.environment, 5)
+        } catch (e) {
+            error = "${e}"
+        } finally {
+            RavenLock.release()
+            RavenServer.stop(NotifyFixture.port(), f.base)
+        }
+
+        are_equal(error, "")
+        are_equal(sent.map((row) -> [row.status, row.attempts]), [["sent", 1]])
+
+        var nid = NotifyFixture.first(sent)?.notification_id ?? ""
+
+        // The task completed with the retry answer, not failed.
+        are_equal([answer?.kind, answer?.response?.status], ["Completed", "retry"])
+        is_true("${answer?.response?.reason ?? ""}".starts_with("transient database failure: "))
+        is_true("${answer?.response?.reason ?? ""}".contains("database is locked"))
+
+        // sent -> pending, without the task and without becoming terminal; nothing on the Raven.
+        are_equal(held.map((row) -> [row.notification_id, row.status, row.a2a_task, row.attempts, row.response]), [[nid, "pending", null, 1, null]])
+        are_equal(NotifyFixture.first(held)?.error, "retry: ${answer?.response?.reason ?? ""}")
+        are_equal(during, [])
+        is_true(first.contains("delivery ${nid} (RegisterIssue): pending -> sent: submitted"))
+        is_true(waiting.contains("delivery ${nid} (RegisterIssue): sent -> pending: retry: transient database failure: "))
+        is_false(waiting.contains("-> terminal"))
+
+        // Resent with the same notification_id: registered, one notification, one link.
+        are_equal(NotifyFixture.deliveries().map((row) -> [row.notification_id, row.status, row.attempts, row.response, row.error]), [[nid, "terminal", 2, {status: "registered"}, null]])
+        is_true(after.contains("delivery ${nid} (RegisterIssue): pending -> sent: submitted"))
+        is_true(after.contains("delivery ${nid} (RegisterIssue): sent -> terminal: {\"status\":\"registered\"}"))
+        are_equal(NotifyFixture.notifications(), [{notification_id: nid, status: "registered", response: {status: "registered"}}])
+        are_equal(NotifyFixture.links(), [{monorepo: "fixtures/automations", issue_number: 11, execution_id: id, notification_id: nid}])
+        are_equal(NotifyFixture.leaks("${first}\n${waiting}\n${after}"), [])
+    }
+
+    describe an_unreachable_raven_keeps_the_delivery_pending_for_a_later_iteration {
+        var f = NotifyFixture.setup("drogon-notify-unreachable")
+        var id = "0190f0aa-0000-7000-8000-0000000000c6"
+
+        NotifyFixture.failed(id, "ELEMENT_NOT_FOUND", "fixable", 10)
+
+        var output = NotifyFixture.cycles(f, f.environment with { DROGON_RAVEN_URL: "http://127.0.0.1:9/" }, 1)
+        var deliveries = NotifyFixture.deliveries()
+
+        are_equal(deliveries.map((row) -> [row.status, row.attempts, row.a2a_task]), [["pending", 1, null]])
+        var row = NotifyFixture.first(deliveries)
+
+        is_true("${row?.error ?? ""}".starts_with("transport: "))
+        is_true(output.contains("delivery ${row?.notification_id ?? "none"} (RegisterIssue): pending -> pending: transport: "))
+        are_equal(NotifyFixture.leaks(output), [])
+    }
+
+    // Only the main loop, which holds the credentials, opens issues and notifies.
+    describe the_execution_process_neither_opens_issues_nor_notifies {
+        var sources = ["drogon/worker.mh", "drogon/lib/execution.mh", "drogon/lib/versions.mh"].map((path) -> fs.read(DrogonSupport.agents_file(path)))
+        var forbidden = ["github.mh", "a2a.mh", "deliveries.mh", "issues.mh", "DROGON_GITHUB_TOKEN", "DROGON_RAVEN_TOKEN"]
+
+        are_equal(sources.map((text) -> forbidden.filter((name) -> text.contains(name))), [[], [], []])
+    }
+}

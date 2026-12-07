@@ -2,7 +2,7 @@
 
 ## Escopo
 
-O Dracarys executa automações .NET legadas mantidas em um monorepo no GitHub. Quando uma execução falha por mudança na aplicação-alvo, o Dracarys abre uma issue e prepara uma correção da automação para revisão da equipe. Também avalia diariamente quais automações .NET Framework podem ser migradas para .NET moderno e publica as migrações validadas no mesmo monorepo.
+O Dracarys executa automações .NET legadas mantidas em um monorepo no GitHub. Quando uma execução falha por mudança na aplicação-alvo, o Dracarys abre uma issue e prepara uma correção da automação para revisão da equipe. Também tenta, uma vez por dia, portar uma automação legada (.NET Framework ou .NET anterior ao destino) para o .NET moderno no Linux e entrega o porte em um pull request para a equipe validar.
 
 ### Agentes MHL
 
@@ -11,7 +11,7 @@ O Dracarys executa automações .NET legadas mantidas em um monorepo no GitHub. 
 | [Drogon](#passo-a-passo-do-drogon) | Executor | Executa as automações, registra os resultados, abre issues quando uma falha exige correção e comunica a abertura ao monitor. |
 | [Three-Eyed Raven](#passo-a-passo-do-three-eyed-raven) | Monitor | Sincroniza o monorepo, recebe as notificações dos agentes e é o único agente autorizado a abrir pull requests. |
 | [Gendry](#passo-a-passo-do-gendry) | Corretor | Investiga as falhas, valida e publica a candidata em uma branch e solicita ao monitor a abertura do pull request. |
-| [Samwell Tarly](#passo-a-passo-do-samwell-tarly) | Migrador | Processa uma automação .NET Framework por dia por monorepo, mantém o histórico de migração, publica as versões validadas e notifica o monitor. |
+| [Samwell Tarly](#passo-a-passo-do-samwell-tarly) | Migrador | Porta uma automação legada por dia por monorepo para o .NET moderno no Linux, mantém o histórico de migração, publica o porte em uma branch e solicita ao monitor a abertura do pull request. |
 
 ### Automações atendidas
 
@@ -24,11 +24,11 @@ As automações são aplicações .NET Console ou Windows Forms. Cada automaçã
 
 ### Incluído
 
-- **Execução.** Execução sob demanda pela API e por agendamento, com limites de tentativas, simultaneidade e timeout. O resultado fica no SQLite do Drogon e pode ser consultado pela API.
+- **Execução.** Execução sob demanda pela API, com limites de tentativas, simultaneidade e timeout. O resultado fica no SQLite do Drogon e pode ser consultado pela API.
 - **Sincronização do monorepo.** Clone e atualização da cópia local a partir da branch configurada, preservando a versão usada pelas execuções em andamento.
 - **Triagem de falhas.** Classificação da falha e abertura de issue padronizada quando a automação exige correção.
 - **Correção assistida por IA.** Reserva da issue, alteração por CLI ou API de IA, validação da versão candidata pelo Drogon e abertura de pull request pelo Three-Eyed Raven.
-- **Migração de automações legadas.** Um ciclo por dia por monorepo seleciona até uma automação .NET Framework, avalia suas dependências, tenta converter Windows Forms em Console quando aplicável e publica a versão validada. O histórico preserva os resultados de todos os ciclos com automação selecionada.
+- **Migração de automações legadas.** Um ciclo por dia por monorepo seleciona até uma automação em .NET Framework ou em um .NET anterior ao destino, avalia suas dependências e tenta portá-la para o .NET moderno no Linux, convertendo Windows Forms em Console. Quando a candidata compila e passa nas verificações no Linux, o Three-Eyed Raven abre um pull request para uma pessoa da equipe validar a migração. O histórico preserva os resultados de todos os ciclos com automação selecionada.
 - **Implantação.** Linux com Docker e Windows nativo, em EC2 e on-premises, a partir do mesmo pacote versionado.
 
 ### Fora do escopo
@@ -37,6 +37,7 @@ As automações são aplicações .NET Console ou Windows Forms. Cada automaçã
 - **Alteração das aplicações-alvo.** As correções e migrações se limitam ao código das automações no monorepo.
 - **Outros tipos de automação.** Automações .NET que não sejam Console ou Windows Forms.
 - **Licenças de terceiros.** O Windows e as aplicações de terceiros vêm da imagem homologada ou do ambiente de implantação.
+- **Agendamento.** O Dracarys não agenda execuções. Quem precisa de uma execução num horário usa um agendador externo que chama a API, como o cron ou o Agendador de Tarefas do Windows. [Sem agendamento](#decisões-de-implementação).
 
 ## Restrições da solução
 
@@ -51,7 +52,7 @@ As automações são aplicações .NET Console ou Windows Forms. Cada automaçã
 | Agentes e workflows | MHL nos quatro agentes. [Referência do MHL](https://mh-language.github.io/mhl-core-runtime/Docs-Reference.dc.html), [skills para desenvolvimento em MHL](../.claude/skills/). |
 | Entrada HTTP | Gateway externo à instalação, representado pelo NGINX no diagrama. |
 | API e dados | ASP.NET Core Minimal APIs em .NET 11. A API acessa o SQLite do Drogon, que persiste comandos e resultados. Cada agente MHL mantém seu próprio banco SQLite. [Minimal APIs no ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/apis?view=aspnetcore-11.0), [extensão de acesso a SQLite no MHL](https://github.com/mh-language/mhl-core-runtime/blob/main/src/mhl-packages/mhl.data.sqlite/README.md). |
-| Repositório | Git na cópia local do monorepo. GitHub para o repositório, as issues, os pull requests e as releases de migração. |
+| Repositório | Git na cópia local do monorepo. GitHub para o repositório, as issues e os pull requests. |
 | Automações | .NET Framework, .NET Core e .NET moderno, com SDKs, runtimes e ferramentas de compilação definidos por [perfil de execução](#perfis-de-execução-net). |
 | IA no Gendry | Claude Code, Codex CLI ou GitHub Copilot CLI, ou chamada direta às APIs da Anthropic e da OpenAI. [Investigação sobre CLIs e APIs de IA](#investigação-sobre-clis-e-apis-de-ia-no-mhl). |
 | Implantação | Docker no Linux e instalação nativa no Windows, sem Docker. |
@@ -61,24 +62,24 @@ Os SDKs 8 e 9 chegaram ao fim do suporte da Microsoft em 10 de novembro de 2026 
 ## Premissas
 
 - **Autenticação da API.** A API aceita requisições sem autenticação em todas as rotas, inclusive na validação interna solicitada pelo Gendry. Se o ambiente exigir autenticação, ela ocorre fora da aplicação.
-- **Monorepo.** As automações ficam em um único monorepo no GitHub. Cada automação tem um identificador e referencia um perfil de execução.
-- **Instâncias autônomas.** Cada instância mantém sua cópia do monorepo, seus registros e um banco SQLite por agente habilitado. As instâncias compartilham as issues e releases do monorepo, as reservas de correção e a reserva do ciclo diário de migração.
+- **Monorepo.** As automações ficam em um único monorepo no GitHub. Cada automação tem um identificador e referencia um perfil de execução. Um índice na raiz, `dracarys.json`, lista as automações e os perfis que o Dracarys conhece, com o caminho do manifesto de cada automação e do arquivo de cada perfil; a automação pode ficar em qualquer pasta. Ver [Índice do monorepo](#decisões-de-implementação).
+- **Instâncias autônomas.** Cada instância mantém sua cópia do monorepo, seus registros e um banco SQLite por agente habilitado. As instâncias compartilham as issues e os pull requests do monorepo, as reservas de correção e a reserva do ciclo diário de migração.
 - **Conectividade.** A instância alcança as aplicações-alvo, o GitHub e, quando o Gendry está habilitado, o fornecedor de IA configurado.
 - **Sessão gráfica no Windows.** As instâncias Windows que executam automações Windows Forms dispõem de uma sessão de desktop dedicada ao Drogon.
 
 ## Requisitos de configuração e entrega
 
-- **Repositório.** A URL do monorepo, a branch monitorada pelo Three-Eyed Raven e a branch base das correções são configuráveis por instância.
-- **Automações habilitadas.** Cada instância define quais automações do monorepo executa e corrige. Instâncias diferentes podem atender conjuntos diferentes para dividir o trabalho. A configuração de migração define, por monorepo, quais automações o Samwell Tarly pode migrar e publicar.
+- **Repositório.** A URL do monorepo, a branch monitorada pelo Three-Eyed Raven e as branches base das correções e das migrações são configuráveis por instância.
+- **Automações habilitadas.** Cada instância define quais automações do monorepo executa e corrige. Instâncias diferentes podem atender conjuntos diferentes para dividir o trabalho. A configuração de migração define, por monorepo, quais automações o Samwell Tarly pode migrar.
 - **Perfis .NET.** Cada instância define os perfis de execução que atende e as versões de SDK, runtime e .NET Framework correspondentes.
 - **SDK alvo da imagem.** Quem prepara a imagem Docker deve informar a versão do SDK .NET para as automações no argumento de build obrigatório `DRACARYS_DOTNET_SDK_VERSION`. A versão escolhida deve ser compatível com os projetos habilitados e com a arquitetura da imagem. [Imagens oficiais do SDK .NET](https://github.com/dotnet/dotnet-docker/blob/main/README.sdk.md).
 - **Variáveis de ambiente.** Cada agente recebe parâmetros operacionais e credenciais por variáveis de ambiente na inicialização. [Configuração por agente](#configuração-por-agente).
-- **Credenciais mínimas.** Cada agente recebe somente as credenciais que usa. No GitHub, o Three-Eyed Raven lê o repositório e as releases e é o único agente com permissão para criar pull requests. O Drogon abre issues. O Gendry atualiza issues, publica branches e recebe a credencial do fornecedor de IA configurado. O Samwell Tarly publica commits, tags e releases de migração e recebe a própria credencial do fornecedor de IA. Drogon, Gendry e Samwell Tarly têm cada um seu token para notificar o Three-Eyed Raven. [Permissões para criar pull requests](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request).
+- **Credenciais mínimas.** Cada agente recebe somente as credenciais que usa. No GitHub, o Three-Eyed Raven lê o repositório e é o único agente com permissão para criar pull requests. O Drogon abre issues. O Gendry atualiza issues, publica branches e recebe a credencial do fornecedor de IA configurado. O Samwell Tarly publica as branches de migração, lê os pull requests e recebe a própria credencial do fornecedor de IA. Drogon, Gendry e Samwell Tarly têm cada um seu token para notificar o Three-Eyed Raven. [Permissões para criar pull requests](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request).
 - **Pacote.** A entrega é um pacote único e versionado, com o instalador Windows, a imagem e os arquivos de implantação Docker para Linux e as instruções das duas modalidades. [Publicação em EC2 e on-premises](#publicação-em-ec2-e-on-premises).
 
 ## Publicação em EC2 e on-premises
 
-A proposta é publicar um único arquivo versionado, `dracarys-<versão>.zip`, para EC2 e on-premises. O pacote oferece a mesma arquitetura em duas instalações autônomas, Linux com Docker e Windows nativo. Ambas incluem a API do Dracarys, SQLite, Git, Drogon, Three-Eyed Raven, Gendry e Samwell Tarly. O Drogon executa as automações diretamente nas duas instalações. Para publicar uma migração, o Samwell Tarly precisa de um ambiente de validação compatível com a automação de origem e o perfil de destino. O ambiente fornece o gateway HTTP separadamente.
+A proposta é publicar um único arquivo versionado, `dracarys-<versão>.zip`, para EC2 e on-premises. O pacote oferece a mesma arquitetura em duas instalações autônomas, Linux com Docker e Windows nativo. Ambas incluem a API do Dracarys, SQLite, Git, Drogon, Three-Eyed Raven, Gendry e Samwell Tarly. O Drogon executa as automações diretamente nas duas instalações. As verificações do Samwell Tarly rodam no perfil Linux de destino, por isso ele fica habilitado só na instalação Linux. O ambiente fornece o gateway HTTP separadamente.
 
 | Ambiente | Linux com Docker | Windows nativo |
 | --- | --- | --- |
@@ -109,24 +110,24 @@ Os parâmetros são definidos por instância. Cada agente deve validar suas vari
 
 | Agente | Parâmetros operacionais em variáveis de ambiente |
 | --- | --- |
-| Drogon | Habilitação do agendador, agenda e fuso horário das execuções programadas, máximo de tentativas por trabalho, limite de trabalhos simultâneos e timeout por tentativa. |
+| Drogon | Máximo de tentativas por trabalho, limite de trabalhos simultâneos e timeout por tentativa. |
 | Three-Eyed Raven | Branch monitorada, intervalo da sincronização (o fuso horário fica reservado para uma agenda futura), máximo de tentativas, falhas elegíveis para retentativa e timeout por tentativa de sincronização. |
 | Gendry | Máximo de tentativas por issue, limite de correções simultâneas e timeout por tentativa de correção. |
-| Samwell Tarly | Habilitação, horário diário e fuso horário do monorepo, automações elegíveis, versão .NET de destino e perfis de validação disponíveis. |
+| Samwell Tarly | Habilitação, horário diário e fuso horário do monorepo, automações elegíveis, branch base das migrações, versão .NET de destino e perfil Linux de destino. |
 
-O máximo de tentativas inclui a tentativa inicial. O Drogon aplica os limites de execução e o Gendry aplica os limites do fluxo de correção. As falhas elegíveis para retentativa e os valores padrão ficam em aberto.
+O máximo de tentativas inclui a tentativa inicial. O Drogon aplica os limites de execução e o Gendry aplica os limites do fluxo de correção. As falhas elegíveis para retentativa no Drogon estão em "Decisões de implementação", no item "Execução no Drogon". Os valores padrão ficam em aberto.
 
 ### Perfis de execução .NET
 
 Cada automação referencia um perfil com o sistema operacional e sua versão, a arquitetura do processo (`x86` ou `x64`), o runtime, a ferramenta de compilação quando necessária e os requisitos de desktop e dependências locais. O Drogon verifica a compatibilidade da instância com o perfil e inclui o commit do monorepo no trabalho. O Gendry usa o mesmo perfil para compilar ou testar a alteração quando necessário.
 
-As versões publicadas pelo Samwell Tarly têm perfil próprio, vinculado ao commit da release. Quando uma versão migrada está habilitada na instância, o Drogon seleciona o commit e o perfil correspondentes antes de iniciar a execução.
+O pull request de migração troca o perfil da automação pelo perfil Linux de destino. Depois do merge, o Drogon executa a versão migrada como qualquer outra versão do monorepo, nas instâncias que habilitam a automação e esse perfil.
 
 - **.NET Framework.** O perfil identifica a combinação homologada de Windows e Framework. O .NET Framework 3.5 é um recurso opcional do Windows Server nas versões compatíveis. A família 4.x admite uma versão instalada por sistema, com atualização no lugar. Uma combinação antiga incompatível com o Windows das outras automações pode exigir outra instalação completa e independente, desde que esse Windows também suporte a pilha Dracarys. [Versões e dependências do .NET Framework](https://learn.microsoft.com/en-us/dotnet/framework/install/versions-and-dependencies), [Instalação do .NET Framework no Windows](https://learn.microsoft.com/en-us/dotnet/framework/install/on-windows-and-server).
 - **.NET moderno e .NET Core.** O perfil declara o runtime exigido pela aplicação e a versão do SDK utilizada para compilá-la. O `global.json` pode fixar o SDK da CLI nos projetos compatíveis. Antes de habilitar um perfil no Linux, verifique se o SDK indicado para a imagem atende ao projeto e se o runtime requerido pela automação está instalado. [Seleção do SDK com `global.json`](https://learn.microsoft.com/en-us/dotnet/core/tools/global-json).
 - **Dependências legadas.** O pacote inclui os pré-requisitos redistribuíveis necessários aos perfis homologados. Os componentes sujeitos a licenças próprias, como o Windows ou aplicações de terceiros, são fornecidos pela imagem homologada ou pelo ambiente de implantação.
 
-A homologação deve verificar os fluxos de execução e correção em EC2 e on-premises nas duas modalidades. Em Linux, deve verificar uma automação Console compatível. Em Windows, deve verificar automações Console e Windows Forms, incluindo a retomada da sessão gráfica após reinicialização. A homologação da migração deve cobrir a validação no Windows, a execução em cada perfil de destino anunciado e o consumo da release pelo monitor. As versões mínimas de Windows e .NET e o mecanismo para preparar a sessão gráfica sem intervenção seguem em aberto.
+A homologação deve verificar os fluxos de execução e correção em EC2 e on-premises nas duas modalidades. Em Linux, deve verificar uma automação Console compatível. Em Windows, deve verificar automações Console e Windows Forms, incluindo a retomada da sessão gráfica após reinicialização. A homologação da migração deve cobrir o porte de uma automação .NET Framework para o perfil Linux de destino, a abertura do pull request e a execução da versão migrada no Linux depois do merge. As versões mínimas de Windows e .NET e o mecanismo para preparar a sessão gráfica sem intervenção seguem em aberto.
 
 ## Arquitetura compartilhada entre Linux e Windows
 
@@ -183,22 +184,22 @@ graph TB
     AGENTC -->|Solicita abertura de pull request| AGENTM
     AGENTM -->|Abre pull request| GITHUB_REPO
     AGENTM -->|Confirma o pull request| AGENTC
-    AGENTU -->|Publica versão validada| GITHUB_REPO
-    AGENTU -->|Notifica release publicada| AGENTM
+    AGENTU -->|Publica a branch de migração| GITHUB_REPO
+    AGENTU -->|Solicita o pull request de migração| AGENTM
 ```
 
 ## Passo a passo do Drogon
 
 Em *Game of Thrones*, Drogon é o maior dos três dragões de Daenerys Targaryen. Em Astapor, ele lança fogo ao ouvir “Dracarys”, a ordem em alto valiriano dada por Daenerys. A resposta ao comando inspira o nome do executor do Dracarys, que recebe as solicitações e inicia as automações. [Resumo do episódio em Astapor](https://www.westeros.org/GoT/Episode/And_Now_His_Watch_is_Ended/Episode_Spoilers/), [o comando “Dracarys” na série](https://www.gamespot.com/articles/dracarys-the-meaning-of-danys-dragon-command-in-ga/1100-6466664/).
 
-1. **Buscar o comando de execução.** O Drogon busca em seu banco SQLite um comando pendente para uma automação habilitada na instância. Na execução sob demanda, o gateway externo encaminha a requisição do cliente à API, que registra o comando nesse banco. A execução por agendamento também faz parte do escopo.
+1. **Buscar o comando de execução.** O Drogon busca em seu banco SQLite um comando pendente para uma automação habilitada na instância. Na execução sob demanda, o gateway externo encaminha a requisição do cliente à API, que registra o comando nesse banco. O Drogon não agenda execuções: uma execução num horário vem de um agendador externo que chama a API.
 2. **Identificar e preparar a automação.** O Drogon seleciona o commit da automação no monorepo local mantido pelo Three-Eyed Raven, verifica a compatibilidade do perfil e prepara o ambiente .NET.
 3. **Executar a automação.** O Drogon inicia diretamente a automação e coleta o resultado. No Windows, quando a automação exige desktop, a execução ocorre na sessão gráfica dedicada em que o Drogon está rodando.
 4. **Registrar o resultado.** O Drogon grava em seu banco o resultado e as informações coletadas durante a execução, associados ao comando original. A API lê o resultado nesse banco e o devolve ao cliente pelo gateway externo.
 5. **Avaliar a falha.** Se a execução falhar, o Drogon analisa o erro capturado para determinar se a automação precisa de correção. A avaliação deve distinguir mudanças na aplicação que exigem ajuste da automação de indisponibilidades temporárias.
 6. **Abrir a issue de correção e notificar o monitor.** Quando a avaliação indicar necessidade de correção, o Drogon abre uma issue no GitHub do monorepo. O corpo segue o padrão da solução e identifica a automação afetada e a falha observada. O Drogon informa ao Three-Eyed Raven o número da issue e o identificador da execução. O Gendry usa a issue no GitHub para iniciar a correção.
 
-O mecanismo que insere comandos agendados no banco do Drogon, as evidências a capturar, os critérios de abertura de issues e os campos obrigatórios do corpo da issue estão em aberto.
+Os critérios de abertura de issues e os campos obrigatórios do corpo da issue estão em aberto. As evidências capturadas estão em "Decisões de implementação", no item "Execução no Drogon".
 
 ## Passo a passo do Three-Eyed Raven
 
@@ -208,10 +209,9 @@ Em *Game of Thrones*, o Three-Eyed Raven é um vidente que guia Bran Stark em vi
 2. **Consultar atualizações no GitHub.** Quando a cópia local já existe, o Three-Eyed Raven executa `git fetch` e compara o commit disponível localmente com o da branch remota.
 3. **Atualizar o monorepo local.** Quando a branch remota tiver novos commits, o Three-Eyed Raven executa `git pull` para atualizar a cópia local.
 4. **Disponibilizar a versão sincronizada.** Após a sincronização bem-sucedida, o Three-Eyed Raven disponibiliza a versão atualizada para novas execuções do Drogon. As execuções em andamento continuam usando a versão com que foram iniciadas.
-5. **Sincronizar migrações publicadas.** Ao receber a notificação do Samwell Tarly, o Three-Eyed Raven consulta a release no GitHub, busca a tag, confere o commit e os metadados de versão e perfil e registra a versão no catálogo local. A consulta periódica às releases também identifica publicações pendentes, inclusive quando a branch está no mesmo commit. A versão fica disponível para seleção pelo Drogon nas instâncias em que ela e seu perfil estiverem habilitados. O monitor confirma o consumo pelo identificador da release após sincronizá-la com êxito.
-6. **Tratar falhas de sincronização.** Se a sincronização da branch falhar, o Three-Eyed Raven registra o erro em seu banco SQLite e preserva a última versão sincronizada com sucesso. Se a falha ocorrer na primeira sincronização, registra que a branch ainda está indisponível para execução. Releases com falha de sincronização seguem pendentes para o próximo ciclo.
+5. **Tratar falhas de sincronização.** Se a sincronização da branch falhar, o Three-Eyed Raven registra o erro em seu banco SQLite e preserva a última versão sincronizada com sucesso. Se a falha ocorrer na primeira sincronização, registra que a branch ainda está indisponível para execução.
 
-A branch de origem é a de `RAVEN_BRANCH`. O gatilho da sincronização é um intervalo: o ciclo seguinte começa `RAVEN_INTERVAL` depois do fim do anterior. A versão sincronizada fica disponível na ref local `refs/dracarys/available`, e o Drogon fixa o SHA dessa ref ao reservar cada comando e materializa a versão no diretório do comando. Assim, a sincronização seguinte não altera as execuções em andamento. Os detalhes estão em "Decisões de implementação", no item "Sincronização do monorepo".
+A branch de origem é a de `RAVEN_BRANCH`. O gatilho da sincronização é um intervalo: o ciclo seguinte começa `RAVEN_INTERVAL` depois do fim do anterior. A versão sincronizada fica disponível na ref local `refs/dracarys/available`, e o Drogon fixa o SHA dessa ref no início do processo de execução de cada comando, logo depois da reserva, e materializa a versão no diretório do comando. Assim, a sincronização seguinte não altera as execuções em andamento. Os detalhes estão em "Decisões de implementação", no item "Sincronização do monorepo".
 
 ## Passo a passo do Gendry
 
@@ -233,16 +233,17 @@ A implementação do controle compartilhado, a representação dos estados no Gi
 
 Na série, Samwell Tarly pesquisa registros antigos na Cidadela para entender problemas do presente. A pesquisa inspira o nome do agente que examina a estrutura e as dependências de cada automação antes de migrá-la. [A pesquisa de Samwell Tarly na Cidadela](https://time.com/4860875/game-of-thrones-samwell-tarly-citadel-dragonglass/).
 
-1. **Reservar o dia e selecionar uma automação.** No horário e fuso configurados para o monorepo, o agente reserva um ciclo único para a data local. A reserva compartilhada permite apenas um ciclo ativo por monorepo, mesmo com várias instâncias. O agente seleciona uma automação .NET Framework habilitada e grava seu identificador e o commit de origem na reserva antes de iniciar a avaliação. Se faltar uma candidata elegível, encerra o ciclo. A seleção ocupa a vaga do dia mesmo em caso de falha ou bloqueio. Reinícios e retentativas retomam a mesma automação e o mesmo commit dentro do ciclo reservado.
-2. **Avaliar a solução e suas dependências.** O agente examina todos os projetos da solução, as referências diretas e transitivas, os pacotes NuGet, as bibliotecas locais e nativas, COM, as APIs específicas do Windows e os requisitos de arquitetura e desktop. Para cada dependência, registra a compatibilidade com o .NET moderno, uma substituição viável ou o bloqueio identificado. O destino é uma versão LTS do .NET moderno ainda em suporte, definida na configuração. [Migração do .NET Framework para .NET](https://learn.microsoft.com/en-us/dotnet/core/porting/framework-overview).
-3. **Tentar a migração e a conversão para Console.** O agente prepara a candidata em uma área de trabalho isolada. Para Windows Forms, tenta separar a lógica da interface e substituir as interações da própria automação por argumentos, configuração, saída e códigos de retorno. Dependências da aplicação-alvo podem exigir Windows e sessão gráfica mesmo em uma automação Console. Se a conversão for inviável, o agente registra o controle, a dependência ou o comportamento que a impediu e prepara, quando viável, uma candidata Windows Forms em .NET moderno para validação. [Migração de Windows Forms](https://learn.microsoft.com/en-us/dotnet/desktop/winforms/migration/).
-4. **Validar a candidata.** Em ambientes de teste compatíveis, o agente compila e executa a origem e a candidata com os mesmos dados e compara entradas aceitas, resultados, códigos de saída e efeitos relevantes. Executa os testes disponíveis e verifica cada perfil de destino anunciado. Quando uma dependência, o ambiente de validação ou a equivalência de comportamento impedir a migração, registra a evidência e as condições para retomar o trabalho. A publicação fica condicionada à validação bem-sucedida.
-5. **Publicar uma nova versão no monorepo.** O agente publica o commit validado sob uma tag de migração exclusiva da automação e cria uma release no GitHub. O manifesto da release registra o identificador da automação, a versão, os commits de origem e destino, o runtime, o tipo Console ou Windows Forms e os perfis validados. As notas incluem o resultado da avaliação e a justificativa quando a conversão para Console fica bloqueada. A versão legada continua disponível para seleção. O agente usa a mesma tag e a mesma release ao retomar uma publicação ou ao encontrar uma migração já publicada para a mesma automação, commit de origem e destino de migração. [Releases do GitHub](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases).
-6. **Notificar o monitor.** Após confirmar a publicação no GitHub, o Samwell Tarly envia ao Three-Eyed Raven o identificador da automação, o identificador da release, a tag e o commit. O monitor sincroniza a versão a partir da release publicada. [Fluxo de sincronização do Three-Eyed Raven](#passo-a-passo-do-three-eyed-raven), [API de releases do GitHub](https://docs.github.com/en/rest/releases/releases).
+1. **Reservar o dia e selecionar uma automação.** No horário e fuso configurados para o monorepo, o agente reserva um ciclo único para a data local. A reserva compartilhada permite apenas um ciclo ativo por monorepo, mesmo com várias instâncias. O agente seleciona uma automação legada habilitada para migração: uma automação em .NET Framework, de qualquer versão, ou em um .NET Core ou .NET moderno anterior ao destino. As automações em .NET Framework têm prioridade. Ficam de fora as automações com pull request de migração aberto e as que tiveram a migração bloqueada ou o pull request fechado sem merge no mesmo commit de origem. O agente grava o identificador e o commit de origem na reserva antes de iniciar a avaliação. Se faltar uma candidata elegível, encerra o ciclo. A seleção ocupa a vaga do dia mesmo em caso de falha ou bloqueio. Reinícios e retentativas retomam a mesma automação e o mesmo commit dentro do ciclo reservado.
+2. **Avaliar a solução e suas dependências.** O agente examina todos os projetos da solução, as referências diretas e transitivas, os pacotes NuGet, as bibliotecas locais e nativas, COM, as APIs específicas do Windows, os requisitos de arquitetura e desktop e o que impede a execução no Linux, como o registro do Windows e os caminhos com `\`. Para cada dependência, registra a compatibilidade com o .NET moderno no Linux, uma substituição viável ou o bloqueio identificado. O destino é uma versão LTS do .NET moderno ainda em suporte, definida na configuração, no perfil Linux de destino. [Migração do .NET Framework para .NET](https://learn.microsoft.com/en-us/dotnet/core/porting/framework-overview).
+3. **Portar a automação para o Linux.** O agente prepara a candidata em uma área de trabalho isolada, com o projeto convertido para o formato SDK e o framework de destino. Windows Forms não roda no Linux: para uma automação Windows Forms, o agente separa a lógica da interface e substitui as interações da própria automação por argumentos, configuração, saída e códigos de retorno, convertendo-a em Console. Se a conversão for inviável, ou se uma dependência da automação ou da aplicação-alvo exigir Windows ou sessão gráfica, a migração fica bloqueada: o agente registra o controle, a dependência ou o comportamento que a impediu e não publica a candidata. [Migração de Windows Forms](https://learn.microsoft.com/en-us/dotnet/desktop/winforms/migration/).
+4. **Verificar a candidata no Linux.** O agente compila a candidata no perfil Linux de destino, executa os testes do projeto, quando existem, e confere que o analisador de compatibilidade de plataforma do .NET (CA1416) não aponta nenhuma API exclusiva do Windows. A origem não é executada: uma automação legada pode nunca ter rodado no Linux nem no Drogon, e a equivalência de comportamento fica para a validação humana. Quando uma verificação falha, o agente registra a evidência e as condições para retomar o trabalho, e a migração fica bloqueada. [Analisador de compatibilidade de plataforma](https://learn.microsoft.com/en-us/dotnet/standard/analyzers/platform-compat-analyzer).
+5. **Publicar a branch de migração.** O agente cria um commit com a candidata na branch de migração da automação, a partir da branch base configurada. O commit troca, no manifesto da automação, o tipo para Console e o perfil pelo perfil Linux de destino. O nome da branch vem da automação e do commit de origem, então uma publicação retomada usa a mesma branch.
+6. **Solicitar o pull request.** O Samwell Tarly envia ao Three-Eyed Raven a automação, as branches de origem e destino, o commit verificado, a descrição da migração e os resultados das verificações. A descrição traz a avaliação das dependências, as mudanças feitas, a conversão de Windows Forms quando houve e um roteiro de validação: executar a versão migrada no Linux com dados reais e comparar o resultado com o da versão legada. O monitor abre o pull request e devolve o número e a URL. [Abertura de pull request pelo Three-Eyed Raven](#abertura-de-pull-request-pelo-three-eyed-raven).
+7. **Validação humana.** Uma pessoa da equipe valida a migração no pull request e decide o merge. O merge substitui a versão legada na branch base; depois da sincronização, o Drogon executa a versão migrada no perfil Linux. Um pull request fechado sem merge deixa a automação fora da seleção até um novo commit de origem.
 
 ### Histórico de migração
 
-O Samwell Tarly abre um registro no SQLite persistente para cada automação selecionada. O registro identifica o monorepo, a data local do ciclo, a automação, o commit de origem e o destino .NET. O agente registra as dependências avaliadas, as retentativas, o resultado da validação, a decisão sobre Windows Forms e Console e o desfecho da migração. Quando há falha ou bloqueio, guarda a justificativa e as evidências. Quando há publicação, guarda o commit de destino, a tag, a URL da release e a confirmação do monitor. Uma tentativa em outro dia gera um novo registro e preserva o resultado anterior.
+O Samwell Tarly abre um registro no SQLite persistente para cada automação selecionada. O registro identifica o monorepo, a data local do ciclo, a automação, o commit de origem e o destino .NET. O agente registra as dependências avaliadas, as retentativas, as verificações, a conversão de Windows Forms em Console e o desfecho da migração. Quando há falha ou bloqueio, guarda a justificativa e as evidências. Quando há pull request, guarda a branch, o commit verificado e o número e a URL do pull request. Uma tentativa em outro dia gera um novo registro e preserva o resultado anterior.
 
 ## Notificações entre agentes
 
@@ -250,15 +251,15 @@ O Samwell Tarly abre um registro no SQLite persistente para cada automação sel
 | --- | --- | --- |
 | Drogon | Após abrir a issue de uma falha que exige correção. | Registra a relação entre issue e execução. |
 | Gendry | Após validar a candidata e publicar seu commit na branch de correção. | Confere a candidata, abre o pull request e devolve seu número e URL. |
-| Samwell Tarly | Após publicar a release de migração. | Sincroniza a versão e confirma o consumo da release. |
+| Samwell Tarly | Após verificar a candidata e publicar a branch de migração. | Confere a candidata, abre o pull request de migração e devolve seu número e URL. |
 
 Cada notificação identifica o remetente, o monorepo e a operação. O remetente registra a entrega pendente e usa o mesmo identificador nas retentativas. O monitor registra o resultado e devolve a mesma confirmação para entregas repetidas.
 
 ### Abertura de pull request pelo Three-Eyed Raven
 
-1. O monitor verifica que a solicitação veio do Gendry autorizado para o monorepo, confere a issue e o destino e verifica se a branch de origem aponta para o commit validado. Se a branch mudou, o monitor solicita nova validação ao Gendry.
-2. Com a reserva de abertura para a issue, o monitor consulta o GitHub. Se já houver um pull request aberto para a candidata, recupera o número e a URL. Caso contrário, abre o pull request com o vínculo à issue, a descrição da correção e os resultados das verificações. A reserva impede que instâncias diferentes abram um pull request em paralelo para a mesma issue.
-3. O monitor registra e devolve o número e a URL ao Gendry. Até a confirmação, o encaminhamento permanece pendente e a issue fica **Em andamento**.
+1. O monitor verifica que a solicitação veio do Gendry ou do Samwell Tarly autorizado para o monorepo, confere a issue (na correção) ou a automação (na migração) e o destino e verifica se a branch de origem aponta para o commit validado. Se a branch mudou, o monitor solicita nova validação ao remetente.
+2. Com a reserva de abertura para a issue, o monitor consulta o GitHub. Se já houver um pull request aberto para a candidata, recupera o número e a URL. Caso contrário, abre o pull request com o vínculo à issue, a descrição da correção e os resultados das verificações. A reserva impede que instâncias diferentes abram um pull request em paralelo para a mesma issue. Na migração, o pull request é único pela branch de migração e leva a descrição da migração e os resultados das verificações.
+3. O monitor registra e devolve o número e a URL ao remetente. Até a confirmação, o encaminhamento permanece pendente; na correção, a issue fica **Em andamento**.
 
 O A2A está em avaliação como transporte interno. A investigação verificou a descoberta da skill e a consulta do resultado no MHL. A prova de conceito ainda precisa validar a autorização por agente e a recuperação da resposta com estado persistente. [Comunicação A2A entre os agentes](comunicacao-a2a.md).
 
@@ -333,15 +334,12 @@ sequenceDiagram
     participant Issues as GitHub Issues
     participant Monitor as Three-Eyed Raven
 
-    alt Sob demanda
-        Operacoes->>Gateway: Solicita execução
-        Gateway->>API: Encaminha a solicitação
-        API->>DB: Registra o comando pendente
-        API-->>Gateway: Retorna 202 e URL de consulta
-        Gateway-->>Operacoes: Devolve a resposta
-    else Por agendamento
-        Note over DB: Registro do comando agendado a definir
-    end
+    Note over Operacoes: Um agendador externo pode fazer a solicitação num horário
+    Operacoes->>Gateway: Solicita execução
+    Gateway->>API: Encaminha a solicitação
+    API->>DB: Registra o comando pendente
+    API-->>Gateway: Retorna 202 e URL de consulta
+    Gateway-->>Operacoes: Devolve a resposta
 
     Executor->>DB: Busca comando de automação habilitada
     DB-->>Executor: Entrega o comando
@@ -434,36 +432,32 @@ sequenceDiagram
     API-->>Corretor: Entrega o resultado para revisão
 ```
 
-### Samwell Tarly e publicação de uma migração
+### Samwell Tarly e pull request de uma migração
 
 ```mermaid
 sequenceDiagram
     participant Migrador as Samwell Tarly
     participant GitHub as Monorepo no GitHub
     participant DB as SQLite do Samwell Tarly
-    participant Validacao as Ambiente de validação
     participant Monitor as Three-Eyed Raven
+    participant Equipe
     participant Drogon
 
     Migrador->>Migrador: Reserva o ciclo da data local e seleciona uma automação
-    Migrador->>GitHub: Confere o commit de origem da automação
+    Migrador->>GitHub: Confere o commit de origem e os pull requests de migração da automação
     Migrador->>DB: Registra a seleção no histórico
-    Migrador->>Migrador: Avalia as dependências e prepara a candidata
-    Migrador->>Validacao: Compila e compara a origem e a candidata
-    Validacao-->>Migrador: Devolve o resultado da validação
-    alt Migração validada
-        Migrador->>GitHub: Publica o commit, a tag e a release
-        GitHub-->>Migrador: Confirma a publicação da release
-        Migrador->>DB: Registra a validação e a release publicada
-        Migrador->>Monitor: Notifica a release publicada
-        Monitor->>GitHub: Consulta a release de migração
-        Monitor->>GitHub: Busca a tag e verifica o commit
-        Monitor->>Monitor: Registra a versão e confirma o consumo
-        Monitor-->>Migrador: Confirma a sincronização da release
-        Migrador->>DB: Registra a confirmação do monitor
-        opt Versão e perfil habilitados
-            Monitor-->>Drogon: Disponibiliza o commit e o perfil localmente
-        end
+    Migrador->>Migrador: Avalia as dependências e porta a automação
+    Migrador->>Migrador: Compila, testa e analisa a candidata no perfil Linux de destino
+    alt Candidata aprovada nas verificações
+        Migrador->>GitHub: Publica a branch de migração
+        Migrador->>DB: Registra as verificações e a branch
+        Migrador->>Monitor: Solicita a abertura do pull request
+        Monitor->>GitHub: Abre o pull request de migração
+        Monitor-->>Migrador: Devolve o número e a URL
+        Migrador->>DB: Registra o pull request
+        Equipe->>GitHub: Valida a migração e faz o merge
+        Monitor->>GitHub: Sincroniza a branch monitorada
+        Monitor-->>Drogon: Disponibiliza a versão migrada
     else Migração bloqueada ou com falha
         Migrador->>DB: Registra a causa e as evidências
     end
@@ -471,23 +465,37 @@ sequenceDiagram
 
 ## Decisões de implementação
 
-Estas decisões fecham pontos que esta especificação deixa abertos. Os testes do MHL 3.0.0 e a verificação do 3.1.0 que as sustentam estão em [`investigacao-mhl-3.md`](investigacao-mhl-3.md), e o plano completo está em [`specs/plano.md`](../specs/plano.md).
+Estas decisões fecham pontos que esta especificação deixa abertos. Os testes do MHL 3.0.0 e as verificações do 3.1.0 e do 3.2.0 que as sustentam estão em [`investigacao-mhl-3.md`](investigacao-mhl-3.md), e o plano completo está em [`specs/plano.md`](../specs/plano.md).
 
-- **Runtime.** Os componentes MHL usam o MHL 3.1.0 e o pacote `mhl.data.sqlite` 1.0.1. O 3.1.0 atendeu as seis [solicitações](solicitacoes-mhl/) abertas durante o 3.0.0.
+- **Runtime.** Os componentes MHL usam o MHL 3.2.0 e o pacote `mhl.data.sqlite` 1.0.1. O 3.1.0 atendeu as seis [solicitações](solicitacoes-mhl/) abertas durante o 3.0.0, e o 3.2.0 atendeu a do mascaramento de valor em branco.
 - **Idioma do código.** O código e os contratos são escritos em inglês: identificadores, arquivos, mensagens, bancos, variáveis de ambiente, API HTTP, códigos de falha, skills A2A, labels e refs. Esta especificação continua em português e cita os nomes em inglês. [Glossário de nomes](glossario.md).
 - **Controle compartilhado.** As reservas usam refs atômicas `refs/dracarys/...` no próprio monorepo do GitHub. Criar uma reserva é um `git push --force-with-lease=<ref>:`, que tem um único vencedor. Assumir uma reserva é uma troca condicional pelo SHA esperado. Há reservas por issue, pelo ciclo diário de migração e para os bloqueios de migração. O pull request único se apoia no 422 do GitHub, seguido da busca do PR existente.
-- **Notificações.** O Three-Eyed Raven roda um servidor A2A por remetente, cada um com seu token e só com a skill daquele remetente. O servidor em que a chamada chega identifica o remetente. O MHL 3.1.0 também pode identificar o chamador por um cabeçalho (`--principal-header`), mas o token é um só por servidor, e um remetente poderia se declarar outro; por isso o desenho por remetente continua.
+- **Notificações.** O Three-Eyed Raven roda um servidor A2A por remetente, cada um com seu token e só com a skill daquele remetente. O servidor em que a chamada chega identifica o remetente. O MHL 3.1.0 também pode identificar o chamador por um cabeçalho (`--principal-header`), mas o token é um só por servidor, e um remetente poderia se declarar outro; por isso o desenho por remetente continua. Uma tarefa A2A `failed` ou `rejected` é recusa definitiva. A falha passageira de uma skill do Raven, como o banco ocupado, volta como a resposta `{status: "retry", reason}`, que mantém a entrega pendente para reenvio com o mesmo identificador (decisão do usuário de 2026-12-06).
 - **IA.** O Gendry usa por padrão o Claude Code CLI. Codex CLI, Copilot CLI, Anthropic Messages API e OpenAI Responses API são selecionáveis por configuração. O Samwell Tarly reutiliza o mesmo módulo, com credencial própria.
-- **Agendamento.** As execuções agendadas são disparadas pelo agendador do sistema operacional. No Linux, um cron de contêiner (`supercronic`) lê um crontab montado por configuração, em um serviço próprio (`drogon-scheduler`). No Windows, o Agendador de Tarefas cumpre esse papel. O disparo só enfileira: cada linha agendada grava no máximo um comando de origem `scheduled` por automação e minuto local e termina, e o Drogon o executa como qualquer outro comando.
+- **Migração por pull request.** O Samwell Tarly porta para o .NET moderno no Linux as automações em .NET Framework, de qualquer versão, e em .NET Core ou .NET moderno anterior a `SAMWELL_TARGET_DOTNET`, com prioridade para o .NET Framework. A migração só conta quando a automação roda no Linux: Windows Forms precisa virar Console, e uma dependência que exige Windows bloqueia a migração. O Samwell não executa a origem nem compara resultados, porque uma automação legada pode nunca ter rodado no Drogon e muitas só rodam depois de portadas. As verificações automáticas são a compilação no perfil Linux de destino (`SAMWELL_TARGET_PROFILE`), os testes do projeto, quando existem, e o analisador CA1416 sem nenhuma API exclusiva do Windows. A validação do comportamento é humana: o Three-Eyed Raven abre o pull request da branch `migration/<automation>/<commit>`, e a equipe decide o merge. Não há tag, release nem catálogo de versões migradas; depois do merge, a versão migrada é a versão da branch base. Decisão do usuário de 2026-12-06.
+- **Sem agendamento.** O Dracarys não agenda execuções: o Drogon executa só o que chega pela API, os pedidos de `POST /v1/executions` (origem `manual`) e as validações (origem `validation`). Quem precisa de uma execução num horário usa um agendador externo que chama a API pelo gateway, como o cron no Linux ou o Agendador de Tarefas do Windows, sem código do Dracarys. A orientação para esse agendador:
+  - cada disparo envia uma `Idempotency-Key` própria do horário, por exemplo `<automação>-<AAAA-MM-DD>-<HHMM>`, para que um disparo repetido dentro da janela de retenção devolva o mesmo comando em vez de criar outro;
+  - os parâmetros da automação, como a data de referência, são calculados pelo agendador e vão no corpo do pedido;
+  - um disparo perdido com o agendador parado não é recuperado pelo Dracarys.
+
+  Esta decisão (do usuário, de 2026-12-06) substitui o agendamento pelo sistema operacional de 2026-12-05, com o `supercronic` no serviço `drogon-scheduler`, o Agendador de Tarefas e o disparo que só enfileirava.
 - **Drogon contínuo.** O Drogon fica ativo o tempo todo, como os demais agentes, e atende os comandos da API em segundos. Cada comando reservado roda em um processo de execução próprio, sem credenciais, que materializa a versão, compila, executa as tentativas e grava o resultado. A vaga de simultaneidade se libera quando esse processo termina, sem esperar os demais comandos. O limite é global e contado no banco, e cada reserva tem prazo: um processo de execução que morre deixa o comando órfão até o prazo vencer, e o Drogon o devolve à fila. A triagem, a abertura de issue e as notificações ficam no processo principal do Drogon, que guarda as credenciais.
 - **Contrato da automação.** O Drogon passa os parâmetros e recebe o resultado por arquivos (`--dracarys-parameters <file>` e `--dracarys-result <file>`). O resultado traz `summary`, `data` e `failure.code` e vem junto do código de saída. A automação é compilada uma vez por comando, fora do timeout da tentativa.
+- **Índice do monorepo.** A raiz do monorepo tem o índice `dracarys.json`, com dois objetos: `automations`, do id da automação para o caminho do seu manifesto, e `profiles`, do id do perfil para o caminho do seu arquivo. Os caminhos são relativos à raiz, com `/`. As regras:
+  - só o que o índice lista entra no catálogo do Drogon; um manifesto ou um perfil fora do índice é ignorado;
+  - a automação pode ficar em qualquer pasta: o manifesto se chama `dracarys.json`, a pasta dele é a pasta da automação, e o `project` do manifesto é relativo a ela;
+  - o id que o índice dá à automação é igual ao `id` do manifesto, e o id do perfil é a chave no índice, não o nome do arquivo;
+  - um manifesto ou um perfil ausente ou inválido, ou uma entrada inválida do índice, afeta só aquela automação ou aquele perfil, que fica fora do catálogo com o problema no log;
+  - uma versão sem índice, ou com o índice inválido, não carrega catálogo: o Drogon mantém o catálogo anterior e registra o erro no log. Sem catálogo nenhum, a API continua respondendo 503 `CATALOG_UNAVAILABLE`.
+
+  O processo de execução lê o índice da versão fixada para achar a pasta da automação e o perfil, e materializa só o índice, essa pasta e os perfis listados. Esta decisão é do usuário, de 2026-12-06.
 - **Timeout da tentativa.** No Linux, o Drogon aplica o timeout de cada tentativa com `timeout -k <carência> <limite>` do GNU coreutils, que dá à automação uma carência para encerrar. O estouro vira a falha `TIMEOUT`. O timeout do `cmd.exec` do MHL serve de rede de segurança. No Windows, esse timeout do `cmd.exec` é o próprio timeout da tentativa, porque não há como pedir o encerramento a um processo sem console.
 - **Sincronização do monorepo.**
   - O gatilho é o intervalo `RAVEN_INTERVAL`, contado do fim de um ciclo ao início do seguinte, de modo que dois ciclos nunca se sobrepõem. `RAVEN_TIME_ZONE` fica reservado para uma agenda futura: é validado quando definido, mas não é usado.
   - A cópia local fica em `DRACARYS_DATA_DIR/monorepo`. Cada ciclo faz o `git clone` na primeira vez e, depois, o `git fetch`, seguido do `git pull --ff-only` só quando a branch remota mudou. A versão disponível só avança no fim de um ciclo bem-sucedido, com `git update-ref refs/dracarys/available <sha>`, que é atômico.
   - Uma retentativa repete só a operação que falhou (clone, fetch ou pull), quando a classificação da falha está em `RAVEN_RETRY_FAILURES`, até `RAVEN_MAX_ATTEMPTS` tentativas no ciclo. `RAVEN_ATTEMPT_TIMEOUT` limita cada comando `git`.
   - Uma falha nunca apaga a cópia nem a versão disponível. Na primeira sincronização, o erro registra que o monorepo está indisponível para execução.
-  - A estabilidade das execuções em andamento vem do Drogon: ele fixa o SHA de `refs/dracarys/available` ao reservar o comando e materializa essa versão com `git archive` em `work/<command>/` (Fase 05).
+  - A estabilidade das execuções em andamento vem do Drogon: ele fixa o SHA de `refs/dracarys/available` no início do processo de execução do comando, logo depois da reserva, e materializa essa versão com `git archive` em `work/<command>/` (Fase 05). A extração usa o `bsdtar` (ver "Extração das versões").
 - **Extensão SQLite.** O pacote `mhl.data.sqlite` 1.0.1 é fixado por URL e sha256 em `src/deployment/extensions.pin.json` e distribuído em bundle ao lado do binário do MHL, na imagem e no instalador Windows. Cada processo de agente escolhe o próprio banco, com o caminho lido da configuração no ponto de uso.
 - **Credenciais.**
   - Cada credencial é lida no ponto de uso, marcada como segredo (`sensitive: true`), e fica fora de argv, logs e checkpoints.
@@ -497,6 +505,19 @@ Estas decisões fecham pontos que esta especificação deixa abertos. Os testes 
 - **Fuso horário.** A hora local vem da conversão de fuso do próprio MHL (`time.format` com `zone:`), com a base de fusos embutida no `mhl`, igual no Linux e no Windows. Um fuso desconhecido é recusado na validação da configuração.
 - **Idempotência da API.** A janela padrão de retenção das chaves `Idempotency-Key` é de 24 horas, ajustável por `DRACARYS_API_IDEMPOTENCY_RETENTION`. Dentro dela, a mesma chave com o mesmo conteúdo, na mesma operação, devolve o identificador do comando original, e com outro conteúdo devolve 409 `IDEMPOTENCY_CONFLICT`. O conteúdo é o corpo canonizado pela RFC 8785 (JCS), com `parameters` vazio quando ausente, e comparado pelo SHA-256. Vinte e quatro horas cobrem as retentativas de um cliente ou do Gendry ao longo de um dia de operação, sem prender as chaves por tempo indeterminado. Depois da janela, a chave pode ser reutilizada: a API libera a chave vencida da linha antiga na mesma transação em que grava o novo comando, porque o índice único do SQLite não distingue a janela.
 - **Testes.** Os dublês que servem HTTP (GitHub, aplicação-alvo e fornecedor de IA simulados) são escritos em C#, como ferramental de teste, fora da regra que reserva o código próprio ao MHL.
+- **Execução no Drogon.**
+  - **Versão:** o Drogon fixa a versão no início do processo de execução de cada comando, logo depois da reserva. Uma execução em andamento nunca troca de versão.
+  - **Evidências de cada execução:**
+    - o resultado da automação, com o código de saída, gravado no comando;
+    - uma linha por tentativa, com início, fim, desfecho, código e mensagem da falha e código de saída;
+    - o log do processo de execução, `DRACARYS_DATA_DIR/logs/worker/<command>.log`, com o fim do stdout e do stderr de cada tentativa (os últimos 2000 caracteres) e o desfecho;
+    - na falha de compilação, o fim da saída do build na mensagem da falha.
+    
+    A pasta de trabalho é removida depois do fim do comando, e não há captura de tela.
+  - **Retentativa:** só se repetem as falhas listadas em `DROGON_RETRY_FAILURES`, até `DROGON_MAX_ATTEMPTS` tentativas contando a inicial. Sem a variável, nenhuma falha se repete.
+    - Encerram o comando de uma vez as falhas antes da primeira tentativa (versão indisponível, automação ausente, manifesto inválido, perfil incompatível e falha de compilação) e um resultado inválido.
+    - Um comando órfão volta para a fila enquanto ainda tiver tentativas, e a tentativa interrompida conta.
+- **Extração das versões.** O Drogon extrai a versão materializada e as candidatas do Gendry com o `bsdtar` (libarchive), que é o `tar.exe` do Windows e vai na imagem Linux pelo pacote `libarchive-tools`. O GNU tar do Ubuntu 26.04, a base da imagem do .NET 11, não cria pastas aninhadas quando a imagem `linux/amd64` roda emulada pelo Rosetta num Mac arm64 (Docker Desktop), porque usa a chamada `openat2`, que o Rosetta não implementa. Assim, o mesmo programa extrai as versões no Linux, no Windows e no ambiente de teste.
 - **Implantação Linux.** O Docker Compose tem um serviço por processo, todos da mesma imagem: API, Drogon, sincronização do Three-Eyed Raven, um servidor A2A por remetente, Gendry e Samwell Tarly. Cada agente tem um serviço de validação da configuração, que roda antes dele.
 
 ## Cenários de teste

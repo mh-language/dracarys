@@ -1,32 +1,69 @@
 # Dracarys agents (MHL)
 
-MHL project of the four agents (Drogon, Three-Eyed Raven, Gendry and Samwell Tarly), of the common tools and of operations. The runtime is **MHL 3.1.0** (`mhl version`), recorded in `mhlproj.json`.
+MHL project of the four agents (Drogon, Three-Eyed Raven, Gendry and Samwell Tarly), of the common tools and of operations. The runtime is **MHL 3.2.0** (`mhl version`), recorded in `mhlproj.json`.
 
 ## Layout
+
+Every agent folder has the same shape, so its entry points are the files at its root:
+
+```
+<agent>/
+  README.md     who runs each entry point, and how
+  *.mh          entry points: the files that mhl run starts (services, processes, validation)
+  schema.sql    the agent's SQLite schema
+  lib/          the tools that the entry points import
+  tests/        the agent's mhl test files
+```
+
+`common/` holds the tools shared by every agent, with its tests in `common/tests/`. The top-level `tests/` holds the test support, the process fixtures and the tests that cross agents. A new entry point goes at the agent's root, a new tool in `lib/` and its test in `tests/`.
+
+### Entry points
+
+| Agent | Entry point | Run by |
+|---|---|---|
+| [Drogon](drogon/README.md) | `drogon/drogon.mh` | the `drogon` service: the continuous loop (`loop workflow Drogon`) |
+| | `drogon/worker.mh` | `drogon.mh`, in the background, one process per reserved command (`workflow DrogonWorker`) |
+| | `drogon/validate.mh` | the `validate-drogon` service, before `drogon` (`workflow ValidateDrogon`) |
+| [Three-Eyed Raven](raven/README.md) | `raven/sync.mh` | the `raven-sync` service: the sync loop (`loop workflow RavenSync`) |
+| | `raven/validate.mh` | the `validate-raven` service, before `raven-sync` and the A2A servers (`workflow ValidateRaven`) |
+| | `raven/a2a-drogon/` | the `raven-a2a-drogon` service: `mhl serve a2a` over the directory, whose only skill is `RegisterIssue` (`raven/a2a-drogon/RegisterIssue.mh`) |
+| [Gendry](gendry/README.md) | `gendry/validate.mh` | the `validate-gendry` service (`workflow ValidateGendry`) |
+| [Samwell Tarly](samwell/README.md) | `samwell/validate.mh` | the `validate-samwell` service (`workflow ValidateSamwell`) |
+
+Every `mhl run` service starts with `--env-file` pointing to an empty file and its own `--state-dir`; an A2A server is `mhl serve a2a <dir>`, with its token in `MHL_SERVE_TOKEN`. The commands are in each agent's README.
+
+### Common tools
 
 | Path | Content |
 |---|---|
 | `common/config.mh` | Typed declaration of the environment variables, pure rule `problems(declaration, raw)` and `require_valid(declaration)` |
+| `common/variables.mh` | Variables common to the four agents, domain formats (absolute path, identifier, `owner/repo`, `_TOKEN` credential) and the list of credential names that child processes do not receive (`credential_names`) |
 | `common/shell.mh` | Wrapper of `cmd.exec`: checks `exit_code`, timeout coming from env, own codes for timeout, missing executable and missing `cwd`, limited final excerpt of the output, and a child environment without the Dracarys credentials (`env_keep` keeps the ones a call needs) |
-| `common/git.mh` | Clone, fetch, pull, full SHA, `update-ref`, `archive` + `tar` and push, with a credential helper and the `GIT_TRANSIENT`/`GIT_PERMANENT` classification; a command with a remote keeps only the repository's credential |
+| `common/git.mh` | Clone, fetch, pull, full SHA, `update-ref`, `archive` and push, with a credential helper and the `GIT_TRANSIENT`/`GIT_PERMANENT` classification; a command with a remote keeps only the repository's credential |
+| `common/tar.mh` | Extraction of tar files in one place: `bsdtar`, which is `tar` on Windows |
 | `common/db.mh` | The agent's SQLite (`extension data Sqlite`), chosen with `Db.open(Agent.<agent>)`, schema, WAL, UTC date and lists through `json_each`; in tests, one file per agent |
 | `common/clock.mh` | Now in UTC, test offset and local time of an IANA time zone, through `time.format(zone:)` |
-| `common/variables.mh` | Variables common to the four agents, domain formats (absolute path, identifier, `owner/repo`, `_TOKEN` credential) and the list of credential names that child processes do not receive (`credential_names`) |
-| `common/*.test.mh` | `mhl test` tests of the common tools |
-| `<agent>/schema.sql` | SQLite schema of each agent (`drogon`, `raven`, `gendry`, `samwell`), idempotent; Drogon's is the single source of the API tables |
-| `<agent>/validate.mh` | Startup validation: the declaration of the agent's variables (`<Agent>Config`) and a workflow that only validates and exits |
-| `raven/sync-tools.mh` | The Three-Eyed Raven's sync (F04): state of the copy, available version, the run with its attempts (`Sync`), the `sync_run` records (`SyncRuns`) and the support of the loop (`SyncLoop`) |
-| `raven/sync.mh` | The sync daemon (`loop workflow RavenSync`), the `raven-sync` service |
-| `<agent>/*.test.mh` | Tests of the pure rule of `validate.mh`, of the schema constraints and of the agent's tools; `raven/sync.test.mh` runs the loop as a process |
+| `common/automations.mh` | The Raven's copy of the monorepo (`Monorepo`), the automation contract (`AutomationContract`) and Drogon's catalog (`Catalog`) |
+| `common/github.mh` | The GitHub REST API, the part of the issues (`GitHub`): create, list by label and state, read, labels and comments, with the token read at the point of use and failures that cite the HTTP code and the message, never the token |
+| `common/a2a.mh` | The client of the Three-Eyed Raven's A2A servers (`A2a`): `message/send` and `tasks/get` over `http.post`, and the pure rule `interpret` that turns a response into an outcome (completed, in progress, 401, refusal, unknown task, transport, unexpected) |
+| `common/deliveries.mh` | The pending notifications of a sender (`Deliveries`), in its own `delivery` table: recorded before any send, resent with the same `notification_id`, backoff by attempts, a 401 held until the next start |
+| `common/tests/` | `mhl test` tests of the common tools |
 | `VARIABLES.md` | Reference of the variables per agent and of the API: requiredness, format, unit, default, example and sensitivity |
-| `tests/support.mh` | Test support: project root, temporary files, process `mhl run` (also with `env -i`, or with the variables in the `env:` option of `cmd.exec`) and search for values in the output and in the `--state-dir` |
+
+### Test support
+
+| Path | Content |
+|---|---|
+| `tests/support.mh` | Project root, temporary files, process `mhl run` (also with `env -i`, or with the variables in the `env:` option of `cmd.exec`) and search for values in the output and in the `--state-dir` |
 | `tests/configs.mh` | Valid test configurations of the four agents and generic checks of the declarations |
 | `tests/schemas.mh` | Expected tables and indexes per agent and insertion of test rows |
+| `tests/sync-support.mh` | Local bare repositories, the environment of a `raven/sync.mh` process and the reading of `sync_run` |
+| `tests/drogon-support.mh` | Local monorepos with manifests and profiles, Drogon's test database and the environment of `drogon.mh` and `worker.mh` processes |
+| `tests/raven-support.mh` | A real `mhl serve a2a` over `raven/a2a-drogon` on a loopback port, with the Raven's test database: start, stop and restart (`RavenServer`) |
 | `tests/startup.test.mh` | Process test of IN-04: `mhl run <agent>/validate.mh` with `env -i` |
 | `tests/schemas.test.mh` | Schema of each agent applied twice to an empty database, one process per database (F01-CA05) |
 | `tests/variables.test.mh` | `VARIABLES.md` compared with the declarations of the four `validate.mh` (F01-CA09) |
-| `tests/sync-support.mh` | Support of the sync tests: local bare repositories, the environment of a `raven/sync.mh` process and the reading of `sync_run` |
-| `tests/fixtures/` | Workflows used by the process tests |
+| `tests/fixtures/` | Workflows used by the process tests, also by the E2E inside the containers |
 
 ## SQLite extension
 

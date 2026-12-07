@@ -17,13 +17,9 @@ export tool DrogonConfig {
         Config.list("DROGON_ENABLED_AUTOMATIONS", []),
         Config.list("DROGON_ENABLED_PROFILES", []),
 
-        // Scheduling by the operating system: the supercronic crontab (or the
-        // Task Scheduler) runs enqueue.mh, which only writes the scheduled command;
-        // here only the enablement and the time zone of the local date of the triggers.
-        Config.optional(Config.boolean("DROGON_SCHEDULER_ENABLED"), "false"),
-        Config.time_zone("DROGON_TIME_ZONE"),
-
-        // Execution.
+        // Execution. Drogon runs only what the API writes (executions and
+        // validations): it has no schedule, and a run at a set time comes from
+        // an external scheduler that calls the API.
         Config.integer("DROGON_MAX_ATTEMPTS", 1),
         Config.integer("DROGON_MAX_CONCURRENT", 1),
         Config.duration("DROGON_ATTEMPT_TIMEOUT"),
@@ -37,7 +33,10 @@ export tool DrogonConfig {
         // GitHub credential and notification to the Three-Eyed Raven.
         CommonVariables.credential("DROGON_GITHUB_TOKEN"),
         Config.url("DROGON_RAVEN_URL", ["https", "http"]),
-        CommonVariables.credential("DROGON_RAVEN_TOKEN")
+        CommonVariables.credential("DROGON_RAVEN_TOKEN"),
+
+        // Each HTTP call: the GitHub API (issues) and the Raven's A2A server.
+        Config.duration("DROGON_HTTP_TIMEOUT")
     ]
 
     // Pure rule: the problems of the values read, without reading the environment.

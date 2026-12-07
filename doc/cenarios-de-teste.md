@@ -1,6 +1,6 @@
 # Cenários de teste do Dracarys
 
-Os cenários verificam os fluxos do Drogon, do Three-Eyed Raven, do Gendry e do Samwell Tarly, além da integração entre eles. Use um monorepo de teste, automações com resultados reproduzíveis e um banco SQLite isolado por cenário. Para testes agendados, controle o relógio e o fuso horário. Para testes de concorrência, sincronize o início dos agentes para que disputem o mesmo trabalho.
+Os cenários verificam os fluxos do Drogon, do Three-Eyed Raven, do Gendry e do Samwell Tarly, além da integração entre eles. Use um monorepo de teste, automações com resultados reproduzíveis e um banco SQLite isolado por cenário. Para os testes do ciclo diário do Samwell Tarly, controle o relógio e o fuso horário. Para testes de concorrência, sincronize o início dos agentes para que disputem o mesmo trabalho.
 
 Execute os cenários comuns no Linux com Docker e no Windows nativo. Use uma automação Console compatível com o perfil de cada ambiente e uma automação Windows Forms de teste para validar a sessão de desktop no Windows. [Arquitetura e fluxos](solucao.md) · [Fixtures de teste](fixtures-de-teste.md).
 
@@ -25,19 +25,10 @@ Funcionalidade: Executar automações legadas
     E a automação lê o valor esperado na tela de teste
     E o resultado fica associado ao comando no SQLite
 
-  Cenário: EX-03 Iniciar uma execução no horário agendado
-    Dado que uma automação habilitada tem uma agenda ativa com fuso horário configurado
-    E Operações não solicitou uma execução manual
-    Quando o relógio atinge o horário programado
-    Então o comando é registrado no SQLite
-    E o Drogon inicia a execução no horário correspondente ao fuso configurado
-
-  Cenário: EX-04 Executar sob demanda com o agendador desativado
-    Dado que o agendador está desativado e uma automação habilitada tem uma agenda configurada
-    Quando o relógio passa pelo horário programado
-    Então a agenda gera zero comandos automáticos
-    Quando Operações solicita a execução manual dessa automação
-    Então o comando manual segue o fluxo de execução
+  # EX-03 (execução no horário agendado) e EX-04 (agendador desativado) foram
+  # removidos em 2026-12-06, por decisão do usuário: o Dracarys não agenda
+  # execuções, e um horário vem de um agendador externo que chama a API (EX-01).
+  # Os IDs EX-03 e EX-04 não são reaproveitados.
 
   Cenário: EX-05 Selecionar apenas automações habilitadas na instância
     Dado que há comandos pendentes no SQLite para as automações A e B
@@ -231,7 +222,7 @@ Funcionalidade: Preparar correções para revisão
 
 ```gherkin
 # language: pt
-Funcionalidade: Migrar automações .NET Framework para .NET moderno
+Funcionalidade: Portar automações legadas para o .NET moderno no Linux
 
   Cenário: MI-01 Processar uma automação por dia e por monorepo
     Dado que duas instâncias do Samwell Tarly atendem ao mesmo monorepo e usam o mesmo horário e fuso
@@ -242,51 +233,65 @@ Funcionalidade: Migrar automações .NET Framework para .NET moderno
     E um reinício durante o processamento retoma a mesma automação e o mesmo commit
     E a outra automação continua elegível para o ciclo do dia seguinte
 
-  Cenário: MI-02 Migrar Windows Forms para Console e disponibilizar a nova versão
-    Dado que a automação Windows Forms permite substituir a entrada da interface por argumentos
-    E as dependências são compatíveis com o perfil de destino
-    Quando a candidata Console em .NET moderno passa pela validação de equivalência
-    Então o Samwell Tarly publica o commit de destino e a release da nova versão no monorepo
-    E o Samwell Tarly notifica o Three-Eyed Raven com os dados da release publicada
-    E o Three-Eyed Raven sincroniza a release mesmo que a branch monitorada esteja no mesmo commit e confirma o consumo
-    E o Drogon pode executar essa versão quando ela e o perfil estiverem habilitados
-    E a versão legada continua disponível para seleção
+  Cenário: MI-02 Portar Windows Forms para Console e abrir o pull request
+    Dado que a automação .NET Framework Windows Forms permite substituir a entrada da interface por argumentos
+    E as dependências são compatíveis com o perfil Linux de destino
+    Quando a candidata Console em .NET moderno compila, passa nos testes e no analisador de plataforma no Linux
+    Então o Samwell Tarly publica a branch de migração com o manifesto no tipo Console e no perfil Linux de destino
+    E o Samwell Tarly solicita ao Three-Eyed Raven a abertura do pull request
+    E o Three-Eyed Raven abre um único pull request com a avaliação, as verificações e o roteiro de validação
+    E o histórico registra o número e a URL do pull request
+    E depois do merge e da sincronização o Drogon executa a versão migrada no perfil Linux
 
-  Cenário: MI-03 Justificar o bloqueio da conversão para Console
-    Dado que a automação tem uma interação gráfica indispensável e funciona em Windows Forms no .NET moderno
-    Quando a candidata que preserva Windows Forms passa pela validação no Windows
-    Então o Samwell Tarly publica essa versão com o perfil Windows
-    E as notas da release identificam a interação que impediu a conversão para Console
+  Cenário: MI-03 Bloquear a migração quando a conversão para Console é inviável
+    Dado que a automação Windows Forms tem uma interação gráfica indispensável
+    Quando o Samwell Tarly tenta convertê-la em Console
+    Então o histórico registra a interação que impediu a conversão
+    E o monorepo tem zero branches de migração e zero pull requests produzidos por essa tentativa
 
   Cenário: MI-04 Registrar um bloqueio de migração
     Dado que uma dependência transitiva da automação selecionada exige o .NET Framework e carece de substituição compatível
     E há outra automação elegível no mesmo monorepo
     Quando o Samwell Tarly avalia a solução
     Então o histórico registra a dependência, o projeto que a usa e a incompatibilidade observada
-    E o monorepo tem zero releases produzidas por essa tentativa
+    E o monorepo tem zero pull requests produzidos por essa tentativa
     E a outra automação fica para um ciclo posterior
 
   Cenário: MI-05 Recuperar uma publicação interrompida
-    Dado que a candidata foi validada e a publicação foi interrompida após gravar a tag
+    Dado que a candidata passou nas verificações e a publicação foi interrompida depois do push da branch de migração
     Quando o Samwell Tarly retoma o mesmo ciclo
-    Então publica a release sobre a tag existente após conferir o commit
-    E há uma única release para a migração
-    E o Three-Eyed Raven registra a versão uma única vez ao consultar novamente a release
+    Então reutiliza a branch existente depois de conferir o commit
+    E há um único pull request para a migração
 
-  Cenário: MI-06 Bloquear publicação quando o comportamento diverge
-    Dado que a candidata Console em .NET moderno compila e devolve um resultado diferente da origem
-    E a automação de origem é Console
-    Quando o Samwell Tarly compara as execuções com os mesmos dados
-    Então registra a divergência e os resultados de origem e destino
-    E o monorepo tem zero releases produzidas por essa tentativa
+  Cenário: MI-06 Bloquear a migração quando a candidata usa API exclusiva do Windows
+    Dado que a candidata Console em .NET moderno compila
+    E o analisador de compatibilidade de plataforma aponta uma API exclusiva do Windows
+    Quando o Samwell Tarly verifica a candidata no Linux
+    Então o histórico registra a API, o local de uso e a saída do analisador
+    E o monorepo tem zero pull requests produzidos por essa tentativa
 
   Cenário: MI-07 Preservar o histórico de migração entre ciclos
     Dado que a primeira tentativa de migrar uma automação ficou bloqueada por uma dependência incompatível
     E um commit posterior substitui a dependência por uma versão compatível
-    Quando o Samwell Tarly migra e publica essa automação em outro dia e depois reinicia
+    Quando o Samwell Tarly migra essa automação em outro dia, abre o pull request e depois reinicia
     Então o histórico mantém registros distintos para as duas datas e os dois commits de origem
     E o registro anterior preserva o motivo do bloqueio
-    E o novo registro preserva o resultado da validação, o commit de destino, a tag e a URL da release
+    E o novo registro preserva as verificações, a branch, o commit verificado e o número e a URL do pull request
+
+  Cenário: MI-08 Selecionar automações legadas de qualquer versão
+    Dado que as automações elegíveis usam .NET Framework 3.5, .NET Core 2.1, .NET 6 e o .NET de destino
+    E nenhuma delas tem pull request de migração
+    Quando o Samwell Tarly seleciona a automação do dia
+    Então seleciona a automação .NET Framework 3.5
+    E as automações .NET Core 2.1 e .NET 6 continuam elegíveis para os ciclos seguintes
+    E a automação no .NET de destino nunca é selecionada
+
+  Cenário: MI-09 Respeitar a decisão humana sobre o pull request
+    Dado que uma automação tem um pull request de migração aberto
+    E outra automação teve o pull request de migração fechado sem merge no commit de origem atual
+    Quando o Samwell Tarly seleciona a automação do dia
+    Então nenhuma das duas é selecionada
+    E a automação do pull request fechado volta a ser elegível depois de um novo commit de origem
 ```
 
 ## Integração e implantação
@@ -327,10 +332,11 @@ Funcionalidade: Integrar os agentes e implantar a solução
     Quando o agente é inicializado
     Então a validação identifica a variável e o problema antes de iniciar o fluxo
 
-  Cenário: IN-05 Executar uma automação gráfica agendada após reinicialização
+  # IN-05 adaptado em 2026-12-06: a execução vem da API, porque o Dracarys não agenda execuções.
+  Cenário: IN-05 Executar uma automação gráfica pedida pela API após reinicialização
     Dado que a instalação Windows tem uma política homologada para preparar a sessão dedicada
-    E há uma execução gráfica agendada
-    Quando a máquina reinicia e chega ao horário programado
+    E a máquina reiniciou
+    Quando Operações solicita pela API a execução de uma automação gráfica
     Então o Drogon roda na sessão gráfica prevista pela política e inicia a automação
     E o resultado fica disponível no SQLite
 
@@ -338,7 +344,7 @@ Funcionalidade: Integrar os agentes e implantar a solução
     Dado que cada agente usa sua própria credencial do GitHub
     Quando a equipe verifica as permissões das credenciais no monorepo de teste
     Então somente a credencial do Three-Eyed Raven pode criar pull requests
-    E as credenciais dos demais agentes permitem a publicação de suas issues, branches ou releases conforme o papel de cada um
+    E as credenciais dos demais agentes permitem a publicação de suas issues ou branches conforme o papel de cada um
 
   Cenário: IN-07 Incluir na imagem o SDK alvo informado
     Dado que a equipe informa um SDK compatível com a automação e de versão principal diferente da API
@@ -355,10 +361,10 @@ Funcionalidade: Integrar os agentes e implantar a solução
 
 ## Critérios ainda em definição
 
-- **Drogon.** Fechar o mecanismo de registro dos agendamentos, as evidências obrigatórias e a política de classificação e retentativa de falhas. Os cenários EX-08 a EX-10 usam regras explícitas nos dados de teste enquanto essas decisões estão em aberto.
+- **Drogon.** Fechar as evidências obrigatórias e a política de classificação e retentativa de falhas. Os cenários EX-08 a EX-10 usam regras explícitas nos dados de teste enquanto essas decisões estão em aberto.
 - **Gendry.** Fechar o modelo de issue, o tratamento de dados insuficientes, as verificações que condicionam a solicitação do pull request e a recuperação de reservas. Esses pontos afetam os critérios finais de CO-01, CO-05, CO-09 e CO-10.
 - **Notificações entre agentes.** Definir o transporte após avaliar o A2A e homologar a entrega, a identificação dos remetentes e a recuperação da confirmação em MO-07.
-- **Samwell Tarly.** Homologar os ambientes de validação de origem e destino, as ferramentas de migração e a publicação e leitura das releases em um monorepo de teste.
+- **Samwell Tarly.** Homologar as ferramentas de migração com uma automação .NET Framework real, do porte para o perfil Linux de destino até o merge do pull request e a execução no Drogon.
 - **Implantação.** Homologar os perfis Windows e .NET, a preparação da sessão gráfica após reinicialização e as combinações de fornecedor e modo CLI ou API. As respostas simuladas em CO-07 e CO-08 permitem verificar o fluxo, e a homologação com credenciais de teste confirma a integração real.
 
 As fixtures detalham as entradas, os estados simulados e os resultados esperados. [Fixtures de teste](fixtures-de-teste.md).

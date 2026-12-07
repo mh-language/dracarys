@@ -1,0 +1,37 @@
+// Drogon's execution process (F05-E05, F05-T08): runs one command reserved by
+// the loop (drogon.mh) and ends.
+//
+//     mhl run src/agents/drogon/worker.mh --env-file /dev/null --state-dir <data>/state/worker/<command> \
+//         --input command=<id> --input reserved_until=<deadline>
+//
+// - It pins and materializes the version, checks the profile, builds and runs the
+//   attempts, and writes the result (F05-T03 to F05-T06, execution.mh). The slot
+//   is freed when it writes the terminal status.
+// - It receives no credentials (the loop starts it through Shell), so it does
+//   not run require_valid of DrogonConfig, which demands the tokens: it
+//   validates only the variables it uses (WorkerSettings).
+// - Every write checks the reservation: with a deadline that is not, or no
+//   longer, the command's, nothing is written, and the discard goes to the log.
+// - It is never resumed: a process that dies leaves the command orphaned until
+//   the deadline, and the loop recovers it.
+import {Db, Agent} from "../common/db.mh"
+import {Execution, WorkerSettings} from "lib/execution.mh"
+
+/// Runs one command reserved by the Drogon loop, with the deadline of the
+/// reservation, and writes its result. Without credentials; never opens issues.
+workflow DrogonWorker {
+    /// Id of the reserved command.
+    input command: string
+
+    /// Reservation deadline written by the loop (YYYY-MM-DDTHH:MM:SSZ).
+    input reserved_until: string
+
+    step Validate {
+        WorkerSettings.require_valid()
+        Db.open(Agent.Drogon)
+    }
+
+    step Execute {
+        log.info(Execution.describe(Execution.process(WorkerSettings.config(), command, reserved_until)))
+    }
+}

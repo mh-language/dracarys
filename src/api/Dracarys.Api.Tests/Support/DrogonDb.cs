@@ -65,21 +65,20 @@ public sealed class DrogonDb(string path)
     {
         var origin = (string)execution["origin"]!;
         var status = (string)execution["status"]!;
-        var automationId = (string)execution["automation_id"]!;
 
         Execute("""
             INSERT INTO command (
                 id, operation, automation_id, origin, status, parameters, created_at, started_at,
                 finished_at, attempts, reserved_until, executed_version, candidate_version_id,
-                profile_id, issue_number, result, schedule_key)
+                profile_id, issue_number, result)
             VALUES (
                 $id, $operation, $automation_id, $origin, $status, '{}', $created_at, $started_at,
                 $finished_at, $attempts, $reserved_until, $executed_version, $candidate,
-                $profile, $issue, $result, $schedule_key)
+                $profile, $issue, $result)
             """,
             ("$id", (string)execution["id"]!),
             ("$operation", origin == "validation" ? "validations" : "executions"),
-            ("$automation_id", automationId),
+            ("$automation_id", (string)execution["automation_id"]!),
             ("$origin", origin),
             ("$status", status),
             ("$created_at", (string)execution["created_at"]!),
@@ -91,8 +90,7 @@ public sealed class DrogonDb(string path)
             ("$candidate", origin == "validation" ? (string?)execution["executed_version"] ?? "candidate-42-01" : null),
             ("$profile", origin == "validation" ? Profile : null),
             ("$issue", origin == "validation" ? 42 : null),
-            ("$result", execution["result"]?.ToJsonString()),
-            ("$schedule_key", origin == "scheduled" ? automationId + "@2026-12-03T10:00" : null));
+            ("$result", execution["result"]?.ToJsonString()));
     }
 
     public long CountCommands() => (long)Scalar("SELECT count(*) FROM command")!;

@@ -1,0 +1,817 @@
+// Execution: Drogon's command state machine and the execution of one command
+// (F05-E03, F05-T02 and F05-T04 to F05-T06).
+//
+// - Commands is the command table: the atomic reservation of the loop, the
+//   recovery of orphaned commands and the writes of the execution process. Each
+//   write of the execution process checks the reservation, WHERE id = ? AND
+//   status = 'running' AND reserved_until = <the deadline it received>: a
+//   process that lost it (the command was recovered as orphaned) changes nothing
+//   and logs the discard.
+// - The reservation is one UPDATE … RETURNING: the global limit
+//   DROGON_MAX_CONCURRENT is counted in the database (running commands with a
+//   valid deadline) and SQLite serializes the statement, even with execution
+//   processes writing at the same time. Commands of automations that are not
+//   enabled are never touched. A manual command without a pinned version waits
+//   while no version is available.
+// - The deadline covers the build, every attempt with its grace and the safety
+//   net, plus a margin for the preparation (materialization and the queries to
+//   dotnet). A process that overruns it loses the command, safely.
+// - Compatibility of the profile (F05-T04): the operating system comes from
+//   os.platform() (DRACARYS_TEST_PLATFORM replaces it, only in tests), the
+//   architecture from os.arch(), the runtime from dotnet --list-runtimes (the
+//   registry for .NET Framework, Windows), the SDK from dotnet --list-sdks (the
+//   profile's sdk is the minimum) and the desktop only on Windows with an
+//   interactive session. The dependencies of the profile are attested by its
+//   enablement in DROGON_ENABLED_PROFILES, and os_version accepts only any while
+//   the minimum versions are open in doc/solucao.md.
+// - Build (F05-T05): dotnet build (msbuild on Windows) of the manifest's project,
+//   once per command, outside the attempt timeout, limited by DROGON_BUILD_TIMEOUT.
+// - Attempts (F05-T06): on Linux, timeout -k <DROGON_TIMEOUT_GRACE>
+//   <DROGON_ATTEMPT_TIMEOUT> dotnet <dll> …, with the durations in seconds with
+//   a fraction (GNU timeout does not accept ms); exit 124 or 137 is TIMEOUT. The
+//   timeout of cmd.exec, with on_timeout: "result", is only a safety net 10 s
+//   longer. Elsewhere (Windows, Phase 11) the timeout of cmd.exec is the attempt
+//   timeout itself. Each attempt has its row in attempt; a failure whose code is
+//   in DROGON_RETRY_FAILURES goes to a new attempt, up to DROGON_MAX_ATTEMPTS.
+// - The execution process has no credentials: Shell removes them from every
+//   child, and the process itself is started without them.
+import {Config, Variable} from "../../common/config.mh"
+import {Shell, ShellResult} from "../../common/shell.mh"
+import {Db, Agent, Sqlite} from "../../common/db.mh"
+import {Monorepo, AutomationContract, Catalog} from "../../common/automations.mh"
+import {Versions, WorkPaths} from "versions.mh"
+import {DrogonConfig} from "../validate.mh"
+
+/// What the execution process needs, read from the environment by
+/// WorkerSettings. The durations are texts (2s, 500ms); platform and arch
+/// describe the host (linux, windows or darwin; x64, x86 or arm64); dotnet and
+/// timeout_command are the executables; desktop tells whether an interactive
+/// desktop session is available (Windows).
+export type WorkerConfig = { data_dir: string, enabled_profiles: string[], max_attempts: number, attempt_timeout: string, grace: string, build_timeout: string, retry_failures: string[], platform: string, arch: string, dotnet: string, timeout_command: string, desktop: bool }
+
+/// One attempt: succeeded or failed, with the failure code and message, the
+/// automation's exit code (null when it has none, as on a timeout), the summary
+/// and the data of the result file.
+export type AttemptResult = { outcome: string, code: string, message: string, exit_code?: number, summary: string, data?: any }
+
+/// What the execution process did with a command: succeeded or failed (the
+/// terminal status it wrote), released (back to pending, without a version) or
+/// discarded (the reservation was not, or is no longer, its own).
+export type ExecutionOutcome = { command: string, status: string, version: string, attempts: number, code: string, message: string }
+
+/// The automation and the profile of the pinned version, or the failure that
+/// prevents reading them. folder is the automation folder, relative to the
+/// monorepo root, as the version's index gives it.
+export type Definition = { ok: bool, manifest?: any, folder?: string, profile_id: string, profile?: any, code: string, message: string }
+
+/// The program that runs the built automation, or the build failure.
+export type BuildOutcome = { ok: bool, program: string[], message: string }
+
+export tool Durations {
+    // Milliseconds of a validated duration (<n>ms, <n>s, <n>m or <n>h), exact.
+    ms(duration: string): number {
+        var text = duration.trim()
+
+        if (text.ends_with("ms")) {
+            return json.parse(text.substring(0, text.size() - 2))
+        }
+
+        var amount = json.parse(text.substring(0, text.size() - 1))
+
+        return match text.substring(text.size() - 1, text.size()) {
+            "s" -> amount * 1000
+            "m" -> amount * 60000
+            "h" -> amount * 3600000
+            _ -> fail("invalid duration")
+        }
+    }
+
+    // The duration for GNU timeout: seconds, with a fraction (500ms → 0.5s).
+    seconds(duration: string): string -> "${Config.to_seconds(duration)}s"
+}
+
+export tool Commands {
+    // Safety net of cmd.exec beyond the attempt and its grace, and margin of the
+    // deadline for the preparation (materialization and queries to dotnet).
+    safety_net_ms(): number -> 10000
+
+    preparation_margin_ms(): number -> 60000
+
+    // The reservation deadline: now plus the build, every attempt with its grace
+    // and safety net, and the margin, rounded up to the second.
+    deadline(now: string, cfg: WorkerConfig): string {
+        var attempt = Durations.ms(cfg.attempt_timeout) + Durations.ms(cfg.grace) + self.safety_net_ms()
+        var total = Durations.ms(cfg.build_timeout) + cfg.max_attempts * attempt + self.preparation_margin_ms()
+
+        return time.add(now, "${total + 999}ms")
+    }
+
+    // The atomic reservation (F05-T02): up to the free slots of the global limit,
+    // the pending commands of the enabled automations, in creation order. Without
+    // an available version (has_version false), only validations and commands
+    // already pinned are taken. Returns the reserved commands.
+    reserve(enabled: string[], limit: number, deadline: string, now: string, has_version: bool): any[] {
+        var sql = """
+            UPDATE command
+            SET status = 'running', reserved_until = ?3
+            WHERE id IN (
+                SELECT id FROM command
+                WHERE status = 'pending'
+                  AND automation_id IN (SELECT value FROM json_each(?1))
+                  AND (origin = 'validation' OR executed_version IS NOT NULL OR ?5 = 1)
+                ORDER BY created_at, id
+                LIMIT max(0, ?2 - (SELECT count(*) FROM command WHERE status = 'running' AND reserved_until > ?4))
+            )
+            RETURNING id, automation_id, origin, created_at, reserved_until
+        """
+
+        return Sqlite.query(sql, enabled, limit, deadline, now, has_version).sort_by((row) -> "${row.created_at} ${row.id}")
+    }
+
+    // Running commands with a valid deadline: the slots in use.
+    running(now: string): number -> Sqlite.queryValue("SELECT count(*) FROM command WHERE status = 'running' AND reserved_until > ?1", now)
+
+    // Recovery of orphaned commands (F05-T08): a running command whose deadline
+    // has passed goes back to pending while it has attempts left, or ends failed
+    // with INTERRUPTED; its open attempt becomes interrupted. Returns the
+    // recovered commands with their new status and the deadline they had
+    // (RETURNING gives the new values, so the deadlines are read first; the
+    // UPDATE checks them again, in case a process wrote meanwhile).
+    recover(now: string, max_attempts: number): any[] {
+        var orphans = Sqlite.query("SELECT id, reserved_until FROM command WHERE status = 'running' AND reserved_until <= ?1 ORDER BY id", now)
+
+        if (orphans.is_empty()) {
+            return []
+        }
+
+        var sql = """
+            UPDATE command
+            SET status = CASE WHEN attempts < ?2 THEN 'pending' ELSE 'failed' END,
+                reserved_until = CASE WHEN attempts < ?2 THEN NULL ELSE reserved_until END,
+                finished_at = CASE WHEN attempts < ?2 THEN NULL ELSE ?1 END,
+                result = CASE WHEN attempts < ?2 THEN result ELSE json_object('summary', ?3, 'failure', json_object('code', 'INTERRUPTED', 'message', ?4 || reserved_until)) END
+            WHERE status = 'running' AND reserved_until <= ?1
+              AND id || ' ' || reserved_until IN (SELECT value FROM json_each(?5))
+            RETURNING id, status, attempts
+        """
+        var keys = orphans.map((row) -> "${row.id} ${row.reserved_until}")
+        var updated = Sqlite.query(sql, now, max_attempts, self.interrupted_summary(), self.interrupted_message(), keys)
+        var recovered = orphans.filter((orphan) -> updated.any((row) -> row.id == orphan.id)).map((orphan) -> updated.find((row) -> row.id == orphan.id) with { reserved_until: orphan.reserved_until })
+
+        if (!recovered.is_empty()) {
+            Sqlite.exec("UPDATE attempt SET outcome = 'interrupted', ended_at = ?1, failure_code = 'INTERRUPTED', message = ?2 WHERE outcome IS NULL AND command_id IN (SELECT value FROM json_each(?3))", now, self.interrupted_attempt(), recovered.map((row) -> row.id))
+        }
+
+        return recovered
+    }
+
+    interrupted_summary(): string -> "The execution process ended before the command finished."
+
+    interrupted_message(): string -> "interrupted: the execution process ended before the reservation deadline, with no attempts left; reserved until "
+
+    interrupted_attempt(): string -> "interrupted: the execution process ended during the attempt"
+
+    // The command as the execution process reads it, or null.
+    find(id: string): any -> Sqlite.queryRow("SELECT id, automation_id, origin, status, attempts, reserved_until, executed_version, candidate_version_id, profile_id, parameters FROM command WHERE id = ?1", id)
+
+    // True when the command is still reserved with this deadline.
+    is_owned(command: any, deadline: string): bool -> command != null && command.status == "running" && command.reserved_until == deadline
+
+    owned(): string -> "id = ?1 AND status = 'running' AND reserved_until = ?2"
+
+    // Back to pending, without a version available. Returns false when the
+    // reservation is lost.
+    release(id: string, deadline: string): bool -> Sqlite.exec("UPDATE command SET status = 'pending', reserved_until = NULL WHERE ${self.owned()}", id, deadline) == 1
+
+    // Pins the version.
+    pin(id: string, deadline: string, version: string): bool -> Sqlite.exec("UPDATE command SET executed_version = ?3 WHERE ${self.owned()}", id, deadline, version) == 1
+
+    // Starts attempt n: the command counts it and the attempt gets its row. The
+    // command's started_at is the start of its first attempt (the OpenAPI's "Start
+    // of the first attempt, when there is one"), kept when an orphan runs again.
+    start_attempt(id: string, deadline: string, n: number, now: string): bool {
+        if (Sqlite.exec("UPDATE command SET attempts = ?3, started_at = coalesce(started_at, ?4) WHERE ${self.owned()} AND attempts = ?3 - 1", id, deadline, n, now) != 1) {
+            return false
+        }
+
+        return Sqlite.exec("INSERT INTO attempt (command_id, number, started_at) SELECT ?1, ?3, ?4 WHERE EXISTS (SELECT 1 FROM command WHERE ${self.owned()})", id, deadline, n, now) == 1
+    }
+
+    // Ends attempt n with its outcome.
+    end_attempt(id: string, deadline: string, n: number, result: AttemptResult, now: string): bool {
+        var sql = "UPDATE attempt SET ended_at = ?4, outcome = ?5, failure_code = ?6, message = ?7, exit_code = ?8 WHERE command_id = ?1 AND number = ?3 AND outcome IS NULL AND EXISTS (SELECT 1 FROM command WHERE ${self.owned()})"
+        var code = if (result.code.is_empty()) null else result.code
+        var message = if (result.message.is_empty()) null else result.message
+
+        return Sqlite.exec(sql, id, deadline, n, now, result.outcome, code, message, result?.exit_code ?? null) == 1
+    }
+
+    // The terminal status, with the result in the format of the OpenAPI.
+    finish(id: string, deadline: string, status: string, result: any, now: string): bool -> Sqlite.exec("UPDATE command SET status = ?3, result = ?4, finished_at = ?5 WHERE ${self.owned()}", id, deadline, status, result, now) == 1
+
+    // The attempts of a command, in order.
+    attempts(id: string): any[] -> Sqlite.query("SELECT command_id, number, started_at, ended_at, outcome, failure_code, message, exit_code FROM attempt WHERE command_id = ?1 ORDER BY number", id)
+}
+
+export tool Compatibility {
+    // The profile's architecture name for the value of os.arch().
+    architecture(arch: string): string -> match arch {
+        "amd64" -> "x64"
+        "386" -> "x86"
+        "arm64" -> "arm64"
+        _ -> arch
+    }
+
+    // Pure rule of what does not need dotnet: enablement, operating system and
+    // its version, architecture, build tool and desktop. "" when compatible.
+    static_problem(profile_id: string, profile: any, cfg: WorkerConfig): string {
+        if (!cfg.enabled_profiles.contains(profile_id)) {
+            return "profile ${profile_id} is not enabled on this instance (DROGON_ENABLED_PROFILES)"
+        }
+
+        if (profile.os != cfg.platform) {
+            return "operating system ${profile.os} required; this instance runs ${cfg.platform}"
+        }
+
+        if (profile.os_version != "any") {
+            return "os_version ${profile.os_version} cannot be checked: only any is accepted while the minimum versions are open"
+        }
+
+        if (!self.runs_architecture(cfg.platform, cfg.arch, profile.architecture)) {
+            return "architecture ${profile.architecture} required; this instance runs ${cfg.arch}"
+        }
+
+        if (profile.build_tool == "msbuild" && cfg.platform != "windows") {
+            return "build tool msbuild requires windows"
+        }
+
+        if (profile.requires_desktop && !(cfg.platform == "windows" && cfg.desktop)) {
+            return "desktop session unavailable"
+        }
+
+        return ""
+    }
+
+    // The same architecture, or x86 on a 64-bit Windows (WOW64).
+    runs_architecture(platform: string, host: string, required: string): bool -> host == required || (platform == "windows" && host == "x64" && required == "x86")
+
+    // Pure rule of what is installed: the runtime (from dotnet --list-runtimes, or
+    // the .NET Framework release of the registry) and the minimum SDK (from dotnet
+    // --list-sdks, only for build_tool dotnet). "" when compatible.
+    installed_problem(profile: any, runtimes: string, sdks: string, framework_release: number): string {
+        if (!self.has_runtime(profile.runtime, runtimes, framework_release)) {
+            return "runtime ${profile.runtime} not installed"
+        }
+
+        if (profile.build_tool == "dotnet" && !self.has_sdk(profile.sdk, sdks)) {
+            return "SDK ${profile.sdk} or newer not installed"
+        }
+
+        return ""
+    }
+
+    // "Microsoft.NETCore.App 8.0" is met by any "Microsoft.NETCore.App 8.0.*" line;
+    // ".NETFramework 4.8" by a registry release at least the one of 4.8.
+    has_runtime(runtime: string, runtimes: string, framework_release: number): bool {
+        if (runtime.starts_with(".NETFramework ")) {
+            var minimum = self.framework_release(runtime.substring(14, runtime.size()))
+
+            return minimum > 0 && framework_release >= minimum
+        }
+
+        var prefix = "${runtime}."
+
+        return runtimes.split("\n").any((line) -> line.trim().starts_with(prefix))
+    }
+
+    // Minimum release (registry key NDP\v4\Full, value Release) of each .NET
+    // Framework 4.x; 0 for a version that cannot be checked.
+    framework_release(version: string): number -> match version {
+        "4.5" -> 378389
+        "4.6" -> 393295
+        "4.7" -> 460798
+        "4.8" -> 528040
+        _ -> 0
+    }
+
+    // Some installed SDK is the minimum or newer.
+    has_sdk(minimum: string, sdks: string): bool -> sdks.split("\n").map((line) -> line.trim().split(" ")[0]).filter((version) -> !version.is_empty()).any((version) -> self.compare_versions(version, minimum) >= 0)
+
+    // -1, 0 or 1, comparing major.minor.patch numerically; a pre-release
+    // (10.0.100-preview.1) comes before its release.
+    compare_versions(a: string, b: string): number {
+        var left = self.version_parts(a)
+        var right = self.version_parts(b)
+        var result = 0
+        var i = 0
+
+        while (result == 0 && i < 4) {
+            result = if (left[i] < right[i]) -1 else if (left[i] > right[i]) 1 else 0
+            i = i + 1
+        }
+
+        return result
+    }
+
+    // [major, minor, patch, 1 for a release or 0 for a pre-release].
+    version_parts(version: string): number[] {
+        var main = version.split("-")[0]
+        var numbers = main.split(".").map((part) -> if (part.matches("[0-9]{1,9}")) json.parse(part) else 0)
+        var padded = [...numbers, 0, 0, 0]
+
+        return [padded[0], padded[1], padded[2], if (version.contains("-")) 0 else 1]
+    }
+
+    // The Release value of a "reg query … /v Release" output, or 0.
+    release_from_registry(output: string): number {
+        var line = output.split("\n").find((item) -> item.contains("REG_DWORD"))
+
+        if (line == null) {
+            return 0
+        }
+
+        var value = line.trim().split("0x")
+
+        return if (value.size() == 2) self.hex(value[1].trim()) else 0
+    }
+
+    hex(text: string): number {
+        var digits = "0123456789abcdef".split("")
+        var chars = text.to_lower().split("")
+
+        if (chars.is_empty() || chars.any((ch) -> !digits.contains(ch))) {
+            return 0
+        }
+
+        return chars.reduce((acc, ch) -> acc * 16 + digits.index_of(ch), 0)
+    }
+
+    // The whole check (F05-T04): "" when the profile is compatible, otherwise the
+    // missing requirement. dotnet is queried only when the rest is compatible.
+    check(profile_id: string, profile: any, cfg: WorkerConfig): string {
+        var problem = self.static_problem(profile_id, profile, cfg)
+
+        if (!problem.is_empty()) {
+            return problem
+        }
+
+        var framework = profile.runtime.starts_with(".NETFramework ")
+        var runtimes = if (framework) "" else self.dotnet_list(cfg, "--list-runtimes")
+        var sdks = if (profile.build_tool == "dotnet") self.dotnet_list(cfg, "--list-sdks") else ""
+        var release = if (framework && cfg.platform == "windows") self.registry_release(cfg) else 0
+
+        return self.installed_problem(profile, runtimes, sdks, release)
+    }
+
+    // The output of dotnet --list-runtimes or --list-sdks; "" when dotnet is missing or fails.
+    dotnet_list(cfg: WorkerConfig, option: string): string {
+        var result = Shell.try_run([cfg.dotnet, option], {timeout: cfg.build_timeout})
+
+        return if (result.exit_code == 0) result.stdout else ""
+    }
+
+    // The .NET Framework 4.x release of the Windows registry (Phase 11).
+    registry_release(cfg: WorkerConfig): number {
+        var result = Shell.try_run(["reg", "query", "HKLM\\SOFTWARE\\Microsoft\\NET Framework Setup\\NDP\\v4\\Full", "/v", "Release"], {timeout: cfg.build_timeout})
+
+        return if (result.exit_code == 0) self.release_from_registry(result.stdout) else 0
+    }
+}
+
+export tool Builds {
+    // The project's name: the file name without the extension.
+    project_name(project: string): string {
+        var file = project.split("/")[project.split("/").size() - 1]
+        var parts = file.split(".")
+
+        return if (parts.size() > 1) parts[..^1].join(".") else file
+    }
+
+    is_framework(profile: any): bool -> profile.runtime.starts_with(".NETFramework ")
+
+    // The build command, with the output in out.
+    argv(cfg: WorkerConfig, profile: any, project: string, out: string): string[] {
+        if (profile.build_tool == "msbuild") {
+            return ["msbuild", project, "-restore", "-p:Configuration=Release", "-p:OutDir=${out}/", "-nologo"]
+        }
+
+        return [cfg.dotnet, "build", project, "--configuration", "Release", "--output", out, "--nologo"]
+    }
+
+    // The program that runs the built automation: <name>.exe for .NET Framework,
+    // dotnet <name>.dll otherwise.
+    program(cfg: WorkerConfig, profile: any, project: string, out: string): string[] {
+        var name = self.project_name(project)
+
+        if (self.is_framework(profile)) {
+            return [fs.join(out, "${name}.exe")]
+        }
+
+        return [cfg.dotnet, fs.join(out, "${name}.dll")]
+    }
+
+    // Builds the project of the manifest, in the automation folder of the
+    // definition, limited by DROGON_BUILD_TIMEOUT. The failure message carries
+    // the end of the build output.
+    build(cfg: WorkerConfig, definition: Definition, paths: WorkPaths): BuildOutcome {
+        var manifest = definition.manifest
+        var profile = definition.profile
+        var folder = Versions.automation_dir(paths, definition.folder)
+        var project = fs.join(folder, manifest.project)
+        var program = self.program(cfg, profile, manifest.project, paths.build)
+
+        if (!fs.exists(project)) {
+            return {ok: false, program: [], message: "project ${manifest.project} not found in the automation folder"}
+        }
+
+        dir.create(paths.build)
+
+        var result = Shell.try_run(self.argv(cfg, profile, project, paths.build), {cwd: folder, timeout: cfg.build_timeout})
+
+        if (!result.failure.is_empty()) {
+            return {ok: false, program: [], message: "build failed: ${result.stderr}"}
+        }
+
+        if (result.exit_code != 0) {
+            return {ok: false, program: [], message: "build failed (exit ${result.exit_code}): ${Shell.summary("${result.stdout}\n${result.stderr}")}"}
+        }
+
+        var output_file = program[program.size() - 1]
+
+        if (!fs.exists(output_file)) {
+            return {ok: false, program: [], message: "build output ${output_file} not found"}
+        }
+
+        return {ok: true, program: program, message: ""}
+    }
+}
+
+export tool Attempts {
+    // The arguments of the manifest, with {parameters} and {result} replaced by
+    // the paths; every other item as is.
+    arguments(arguments: string[], paths: WorkPaths): string[] -> arguments.map((item) -> if (item == "{parameters}") paths.parameters else if (item == "{result}") paths.result else item)
+
+    // On Linux, the attempt runs under GNU timeout with the grace.
+    uses_gnu_timeout(cfg: WorkerConfig): bool -> cfg.platform == "linux"
+
+    argv(cfg: WorkerConfig, program: string[], arguments: string[], paths: WorkPaths): string[] {
+        var command = [...program, ...self.arguments(arguments, paths)]
+
+        if (self.uses_gnu_timeout(cfg)) {
+            return [cfg.timeout_command, "-k", Durations.seconds(cfg.grace), Durations.seconds(cfg.attempt_timeout), ...command]
+        }
+
+        return command
+    }
+
+    // The timeout of cmd.exec: a safety net beyond the attempt and its grace on
+    // Linux; the attempt timeout itself elsewhere.
+    shell_timeout(cfg: WorkerConfig): string {
+        if (self.uses_gnu_timeout(cfg)) {
+            return "${Durations.ms(cfg.attempt_timeout) + Durations.ms(cfg.grace) + Commands.safety_net_ms()}ms"
+        }
+
+        return "${Durations.ms(cfg.attempt_timeout)}ms"
+    }
+
+    // Runs one attempt: a fresh result file, the program under the timeout, and
+    // the classification. The output excerpts go to the log (evidence).
+    run_attempt(cfg: WorkerConfig, program: string[], manifest: any, paths: WorkPaths, n: number): AttemptResult {
+        if (fs.exists(paths.result)) {
+            fs.delete(paths.result)
+        }
+
+        var result = Shell.try_run(self.argv(cfg, program, manifest.arguments, paths), {cwd: paths.build, timeout: self.shell_timeout(cfg)})
+        var text = if (fs.exists(paths.result)) fs.read(paths.result) else null
+
+        log.info("attempt ${n}: exit ${result.exit_code}; stdout: ${Shell.summary(result.stdout)}; stderr: ${Shell.summary(result.stderr)}")
+
+        return self.classify(cfg, result, text)
+    }
+
+    // Pure rule of an attempt's outcome: timeout, the result file of the
+    // contract (summary, data on success, failure on failure) and the exit code.
+    classify(cfg: WorkerConfig, result: ShellResult, text: string): AttemptResult {
+        var timed_out = result.failure == "TIMEOUT" || (self.uses_gnu_timeout(cfg) && (result.exit_code == 124 || result.exit_code == 137))
+
+        if (timed_out) {
+            return {outcome: "failed", code: "TIMEOUT", message: "the attempt exceeded DROGON_ATTEMPT_TIMEOUT (${cfg.attempt_timeout})", exit_code: null, summary: "The attempt exceeded the timeout of ${cfg.attempt_timeout}.", data: null}
+        }
+
+        if (!result.failure.is_empty()) {
+            return self.invalid(null, "${result.failure}: ${Shell.summary(result.stderr)}")
+        }
+
+        var value = if (text == null) null else AutomationContract.parse(text)
+        var problem = self.result_problem(value, result.exit_code)
+
+        if (!problem.is_empty()) {
+            return self.invalid(result.exit_code, problem)
+        }
+
+        if (result.exit_code == 0) {
+            return {outcome: "succeeded", code: "", message: "", exit_code: 0, summary: value.summary, data: value?.data ?? null}
+        }
+
+        return {outcome: "failed", code: value.failure.code, message: value.failure.message, exit_code: result.exit_code, summary: value.summary, data: null}
+    }
+
+    // What is wrong with the result file for this exit code, or "".
+    result_problem(value: any, exit_code: number): string {
+        if (value == null) {
+            return "the result file is missing or is not JSON"
+        }
+
+        if (!is_object(value) || !is_string(value?.summary)) {
+            return "the result file has no summary"
+        }
+
+        if (exit_code == 0) {
+            return if (value?.data == null || is_object(value.data)) "" else "the data of the result file is not an object"
+        }
+
+        var failure = value?.failure
+
+        if (!is_object(failure) || !is_string(failure?.code) || !failure.code.matches("[A-Z][A-Z0-9_]*") || !is_string(failure?.message)) {
+            return "the result file has no failure with code and message"
+        }
+
+        return ""
+    }
+
+    invalid(exit_code: number, problem: string): AttemptResult -> {outcome: "failed", code: "INVALID_RESULT", message: if (exit_code == null) problem else "exit ${exit_code}: ${problem}", exit_code: exit_code, summary: "The automation did not produce a valid result.", data: null}
+
+    // Retried: a failure code in DROGON_RETRY_FAILURES, while attempts are left.
+    is_retried(result: AttemptResult, n: number, cfg: WorkerConfig): bool -> result.outcome == "failed" && cfg.retry_failures.contains(result.code) && n < cfg.max_attempts
+
+    // The command's result in the format of the OpenAPI (ExecutionResult).
+    command_result(result: AttemptResult): any {
+        if (result.outcome == "succeeded") {
+            return if (result?.data == null) {summary: result.summary, exit_code: 0} else {summary: result.summary, exit_code: 0, data: result.data}
+        }
+
+        var failure = {code: result.code, message: result.message}
+
+        return if (result?.exit_code == null) {summary: result.summary, failure: failure} else {summary: result.summary, exit_code: result.exit_code, failure: failure}
+    }
+}
+
+export tool Execution {
+    // Processes one reserved command, from the pinning of the version to the
+    // terminal status (F05-T03 to F05-T06), and returns what it did. The
+    // database must be open (Db.open(Agent.Drogon)).
+    process(cfg: WorkerConfig, id: string, deadline: string): ExecutionOutcome {
+        var command = Commands.find(id)
+
+        if (!Commands.is_owned(command, deadline)) {
+            return self.discarded(id, "", 0, "the command is not reserved until ${deadline}")
+        }
+
+        var version = Versions.pin(command, self.available(cfg, command))
+
+        if (version == null) {
+            if (!Commands.release(id, deadline)) {
+                return self.discarded(id, "", command.attempts, "release")
+            }
+
+            return {command: id, status: "released", version: "", attempts: command.attempts, code: "", message: "no version available: back to pending"}
+        }
+
+        if (!Commands.pin(id, deadline, version)) {
+            return self.discarded(id, version, command.attempts, "pinning of the version")
+        }
+
+        var materialized = Versions.materialize(cfg.data_dir, command, version, cfg.build_timeout)
+
+        if (!materialized.ok) {
+            return self.fail_before(cfg, command, deadline, version, materialized.code, materialized.message)
+        }
+
+        var paths = Versions.work_paths(cfg.data_dir, id)
+        var definition = self.definition(command, version, paths)
+
+        if (!definition.ok) {
+            return self.fail_before(cfg, command, deadline, version, definition.code, definition.message)
+        }
+
+        var problem = Compatibility.check(definition.profile_id, definition.profile, cfg)
+
+        if (!problem.is_empty()) {
+            return self.fail_before(cfg, command, deadline, version, "PROFILE_INCOMPATIBLE", problem)
+        }
+
+        var built = Builds.build(cfg, definition, paths)
+
+        if (!built.ok) {
+            return self.fail_before(cfg, command, deadline, version, "BUILD_FAILED", built.message)
+        }
+
+        fs.write(paths.parameters, json.stringify(command?.parameters ?? {}))
+
+        return self.attempts(cfg, command, deadline, version, built.program, definition.manifest, paths)
+    }
+
+    // The attempts, from the next number of the command up to the maximum.
+    attempts(cfg: WorkerConfig, command: any, deadline: string, version: string, program: string[], manifest: any, paths: WorkPaths): ExecutionOutcome {
+        var n = command.attempts
+        var last = null
+        var again = n < cfg.max_attempts
+
+        while (again) {
+            n = n + 1
+
+            if (!Commands.start_attempt(command.id, deadline, n, Db.now())) {
+                return self.discarded(command.id, version, n - 1, "start of attempt ${n}")
+            }
+
+            last = Attempts.run_attempt(cfg, program, manifest, paths, n)
+
+            if (!Commands.end_attempt(command.id, deadline, n, last, Db.now())) {
+                return self.discarded(command.id, version, n, "end of attempt ${n}")
+            }
+
+            again = Attempts.is_retried(last, n, cfg)
+
+            if (again) {
+                log.warn("command ${command.id}: attempt ${n} failed with ${last.code}; trying again")
+            }
+        }
+
+        if (last == null) {
+            last = {outcome: "failed", code: "INTERRUPTED", message: "no attempts left", exit_code: null, summary: Commands.interrupted_summary(), data: null}
+        }
+
+        var status = if (last.outcome == "succeeded") "succeeded" else "failed"
+
+        if (!Commands.finish(command.id, deadline, status, Attempts.command_result(last), Db.now())) {
+            return self.discarded(command.id, version, n, "result")
+        }
+
+        return {command: command.id, status: status, version: version, attempts: n, code: last.code, message: last.message}
+    }
+
+    // The available version, read only when the command needs it (manual, not
+    // pinned yet). A copy that cannot be read counts as no version.
+    available(cfg: WorkerConfig, command: any): string {
+        if (command.origin == "validation" || !(command?.executed_version ?? "").is_empty()) {
+            return null
+        }
+
+        try {
+            return Monorepo.available_version(Monorepo.copy_dir(cfg.data_dir))
+        } catch (e) {
+            log.warn("command ${command.id}: the available version could not be read: ${Shell.summary("${e}")}")
+
+            return null
+        }
+    }
+
+    // A failure before any attempt (version, manifest, profile or build): the
+    // automation does not start, and the command ends failed.
+    fail_before(cfg: WorkerConfig, command: any, deadline: string, version: string, code: string, message: string): ExecutionOutcome {
+        var result = {summary: self.summary_of(code), failure: {code: code, message: message}}
+
+        if (!Commands.finish(command.id, deadline, "failed", result, Db.now())) {
+            return self.discarded(command.id, version, command.attempts, "result")
+        }
+
+        return {command: command.id, status: "failed", version: version, attempts: command.attempts, code: code, message: message}
+    }
+
+    summary_of(code: string): string -> match code {
+        "AUTOMATION_UNKNOWN" -> "The automation is not in the pinned version."
+        "VERSION_UNAVAILABLE" -> "The pinned version could not be materialized."
+        "INVALID_MANIFEST" -> "The manifest or the profile of the pinned version breaks the automation contract."
+        "PROFILE_INCOMPATIBLE" -> "The execution profile is not compatible with this instance."
+        "BUILD_FAILED" -> "The automation build failed."
+        _ -> "The command failed."
+    }
+
+    // The manifest and the profile of the materialized version, located by the
+    // version's index (dracarys.json at the root of source). The profile comes
+    // from the file that the index lists for it and, when the version does not
+    // have it (a candidate without profiles), from the catalog.
+    definition(command: any, version: string, paths: WorkPaths): Definition {
+        var index_file = fs.join(paths.source, AutomationContract.index_file())
+        var index = if (fs.exists(index_file)) fs.read(index_file) else null
+        var location = AutomationContract.locate(index, command.automation_id, version)
+
+        if (!location.ok) {
+            return {ok: false, profile_id: "", code: location.code, message: location.message}
+        }
+
+        var manifest_file = fs.join(paths.source, location.manifest)
+
+        if (!fs.exists(manifest_file)) {
+            return {ok: false, profile_id: "", code: "AUTOMATION_UNKNOWN", message: "automation ${command.automation_id} has no manifest in the pinned version"}
+        }
+
+        var manifest = AutomationContract.parse(fs.read(manifest_file))
+        var manifest_problems = AutomationContract.manifest_problems(command.automation_id, manifest)
+
+        if (!manifest_problems.is_empty()) {
+            return {ok: false, profile_id: "", code: "INVALID_MANIFEST", message: "${location.manifest}: ${manifest_problems.join("; ")}"}
+        }
+
+        var profile_id = if (command.origin == "validation") command.profile_id else manifest.profile
+
+        if (!AutomationContract.is_profile_id(profile_id)) {
+            return {ok: false, profile_id: profile_id, code: "INVALID_MANIFEST", message: "invalid profile identifier"}
+        }
+
+        var profile_path = location.profiles.get(profile_id) ?? ""
+        var profile_file = if (profile_path.is_empty()) "" else fs.join(paths.source, profile_path)
+        var in_version = !profile_file.is_empty() && fs.exists(profile_file)
+        var profile = if (in_version) AutomationContract.parse(fs.read(profile_file)) else Catalog.profile(profile_id)
+
+        if (profile == null) {
+            return {ok: false, profile_id: profile_id, code: "PROFILE_INCOMPATIBLE", message: "profile ${profile_id} is neither in the pinned version nor in the catalog"}
+        }
+
+        var profile_problems = AutomationContract.profile_problems(profile)
+
+        if (!profile_problems.is_empty()) {
+            var label = if (in_version) profile_path else "profile ${profile_id}"
+
+            return {ok: false, profile_id: profile_id, code: "INVALID_MANIFEST", message: "${label}: ${profile_problems.join("; ")}"}
+        }
+
+        return {ok: true, manifest: manifest, folder: location.folder, profile_id: profile_id, profile: profile, code: "", message: ""}
+    }
+
+    // The reservation was not, or is no longer, this process's: nothing is written.
+    discarded(id: string, version: string, attempts: number, what: string): ExecutionOutcome {
+        var message = "reservation lost; ${what} discarded"
+
+        log.warn("command ${id}: ${message}")
+
+        return {command: id, status: "discarded", version: version, attempts: attempts, code: "", message: message}
+    }
+
+    // The log line of an outcome.
+    describe(outcome: ExecutionOutcome): string -> match outcome.status {
+        "succeeded" -> "command ${outcome.command}: succeeded after ${outcome.attempts} attempt(s) on ${outcome.version}"
+        "failed" -> "command ${outcome.command}: failed with ${outcome.code} after ${outcome.attempts} attempt(s) on ${outcome.version}: ${outcome.message}"
+        "released" -> "command ${outcome.command}: ${outcome.message}"
+        _ -> "command ${outcome.command}: ${outcome.message}"
+    }
+}
+
+// The configuration of the execution process, read from the environment. The
+// process has no credentials, so it validates only the variables it uses, not
+// DrogonConfig whole (require_valid would demand the tokens).
+export tool WorkerSettings {
+    names(): string[] -> ["DRACARYS_DATA_DIR", "DROGON_DB", "DROGON_ENABLED_PROFILES", "DROGON_MAX_ATTEMPTS", "DROGON_ATTEMPT_TIMEOUT", "DROGON_TIMEOUT_GRACE", "DROGON_BUILD_TIMEOUT", "DROGON_RETRY_FAILURES"]
+
+    // Only in tests: replaces os.platform(), so that the Linux path runs on a
+    // development host.
+    test_platform_variable(): Variable -> Config.optional(Config.choice("DRACARYS_TEST_PLATFORM", ["linux", "windows", "darwin"]), "")
+
+    declaration(): Variable[] -> [...DrogonConfig.declaration().filter((variable) -> self.names().contains(variable.name)), self.test_platform_variable()]
+
+    require_valid(): bool -> Config.require_valid(self.declaration())
+
+    // The configuration of the process: the variables, read at the point of use, and the host.
+    config(): WorkerConfig {
+        var declaration = self.declaration()
+        var values = {}
+
+        for (var name in [...self.names(), "DRACARYS_TEST_PLATFORM"]) {
+            values[name] = Config.read(declaration, name)
+        }
+
+        return self.config_from(values, os.platform(), os.arch(), self.interactive_desktop())
+    }
+
+    // Pure rule of config(): values maps each variable to the text read (validated).
+    config_from(values: any, platform: string, arch: string, desktop: bool): WorkerConfig {
+        var test_platform = values.get("DRACARYS_TEST_PLATFORM", "") ?? ""
+
+        return {
+            data_dir: values.get("DRACARYS_DATA_DIR", ""),
+            enabled_profiles: Config.to_list(values.get("DROGON_ENABLED_PROFILES", "")),
+            max_attempts: Config.to_integer(values.get("DROGON_MAX_ATTEMPTS", "1")),
+            attempt_timeout: values.get("DROGON_ATTEMPT_TIMEOUT", ""),
+            grace: values.get("DROGON_TIMEOUT_GRACE", ""),
+            build_timeout: values.get("DROGON_BUILD_TIMEOUT", ""),
+            retry_failures: Config.to_list(values.get("DROGON_RETRY_FAILURES", "")),
+            platform: if (test_platform.is_empty()) platform else test_platform,
+            arch: Compatibility.architecture(arch),
+            dotnet: "dotnet",
+            timeout_command: "timeout",
+            desktop: desktop
+        }
+    }
+
+    // An interactive desktop session: on Windows, a logon session has SESSIONNAME
+    // (Console or RDP-Tcp#n), and a service has none (homologated in Phase 11).
+    interactive_desktop(): bool {
+        if (os.platform() != "windows") {
+            return false
+        }
+
+        var session = env("SESSIONNAME").trim()
+
+        return !session.is_empty() && session != "Services"
+    }
+}

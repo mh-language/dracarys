@@ -54,16 +54,8 @@ Configure o comportamento fora dos parâmetros da automação. Assim, a mesma so
 Use a branch `main` do monorepo de teste. **A** representa o commit inicial, que encontra somente o seletor `orders`. **B** representa o commit com a correção candidata, que encontra `orders` e `orders-v2`. Registre os SHAs reais gerados pela fixture e use-os ao preencher `executed_version`. Em dublês sem Git, use `A` e `B` como identificadores de versão.
 
 ```yaml
-clock:
-  before_trigger: '2026-12-03T09:59:59-03:00'
-  trigger: '2026-12-03T10:00:00-03:00'
-  time_zone: America/Sao_Paulo
 instance:
   enabled_automations: [extract-orders]
-  scheduler_enabled: true
-  schedule:
-    frequency: daily
-    local_time: '10:00:00'
   max_concurrent_executions: 1
   max_attempts: 2
   attempt_timeout_seconds: 2
@@ -84,7 +76,7 @@ test_policy:
     retry_http: [503]
 ```
 
-Os nomes acima são chaves da fixture. Mapeie-os para as variáveis de ambiente da implementação quando os nomes definitivos estiverem disponíveis. Conte a tentativa inicial no limite. Para a barreira de concorrência e sincronização, aumente o timeout da fixture para `30` segundos e libere a resposta assim que a condição testada for observada.
+Os nomes acima são chaves da fixture. Mapeie-os para as variáveis de ambiente da implementação quando os nomes definitivos estiverem disponíveis. As chaves `clock` (`before_trigger`, `trigger`, `time_zone`), `instance.scheduler_enabled` e `instance.schedule` saíram em 2026-12-06 com os cenários EX-03 e EX-04, porque o Dracarys não agenda execuções. Conte a tentativa inicial no limite. Para a barreira de concorrência e sincronização, aumente o timeout da fixture para `30` segundos e libere a resposta assim que a condição testada for observada.
 
 ### Respostas simuladas do Git
 
@@ -250,25 +242,27 @@ Corpo enviado pelo Gendry a `POST /v1/internal/validations` sem credenciais de a
 
 Espere `202` com um novo identificador. Ao consultar o resultado, verifique `origin: validation`, `executed_version: candidate-42-01`, `status: succeeded` e o resultado de dois pedidos sob `changed-layout`. Para Windows nativo, use `windows-dotnet8-x64` ao repetir a validação Console.
 
-## Migração de automações .NET Framework
+## Migração de automações legadas
 
-Use uma cópia da automação de referência com commit de origem fixo em uma branch de teste. Configure o horário e o fuso do monorepo para o teste diário e use um perfil .NET moderno de destino compatível com o host. Compare a soma, os identificadores dos pedidos e o código de saída antes e depois da migração.
+Use cópias da automação de referência com commit de origem fixo em uma branch de teste. Configure o horário e o fuso do monorepo para o teste diário, `SAMWELL_TARGET_DOTNET` com o .NET de destino e `SAMWELL_TARGET_PROFILE` com um perfil Linux do índice compatível com o host. A IA é simulada, com o patch de migração de cada fixture. A seleção só lê os projetos, então as automações que servem apenas à seleção não precisam compilar. No MI-02, a versão migrada, executada pela API depois do merge, deve devolver a soma, os identificadores dos pedidos e o código de saída conhecidos da versão legada.
 
 | Fixture | Preparação |
 | --- | --- |
-| `winforms-convertible` | Use uma versão Windows Forms em .NET Framework cuja tela só recebe a data de referência e exibe o resultado. Na variante Console, passe a data por argumento e devolva os mesmos dados. |
-| `winforms-interactive` | Use uma variante em que o operador precisa selecionar pedidos diretamente na grade, sem entrada equivalente disponível em modo Console. A candidata Windows Forms deve manter a seleção e o resultado no perfil Windows. |
+| `winforms-convertible` | Use uma versão Windows Forms em .NET Framework cuja tela só recebe a data de referência e exibe o resultado. O patch de migração a converte em Console, com a data por argumento e os mesmos dados no resultado. |
+| `winforms-interactive` | Use uma variante em que o operador precisa selecionar pedidos diretamente na grade, sem entrada equivalente em modo Console. A resposta simulada da IA declara a conversão inviável e aponta a seleção na grade. |
 | `incompatible-dependency` | Configure uma biblioteca referenciada indiretamente que exija uma API exclusiva do .NET Framework, sem alternativa configurada. |
-| `interrupted-publication` | Persista a tag da candidata validada no repositório de teste, interrompa o agente antes de publicar a release e retome o mesmo ciclo. |
-| `divergent-result` | Use uma origem Console e uma candidata que compile, mas omita um pedido válido no resultado. |
+| `windows-only-api` | Use uma candidata Console que compila no .NET de destino, mas lê o registro do Windows com `Microsoft.Win32.Registry`, o que o analisador CA1416 aponta. |
+| `interrupted-publication` | Faça o push da branch de migração da candidata aprovada no repositório de teste, interrompa o agente antes de solicitar o pull request e retome o mesmo ciclo. |
 | `two-eligible` | Cadastre duas automações .NET Framework distintas no mesmo monorepo. Na variante de bloqueio, use `incompatible-dependency` na automação selecionada. |
-| `migration-history` | Registre uma tentativa bloqueada com `incompatible-dependency`. Substitua a dependência em um novo commit, avance o relógio para outro dia, publique a migração e reinicie o agente com o mesmo arquivo SQLite. |
+| `migration-history` | Registre uma tentativa bloqueada com `incompatible-dependency`. Substitua a dependência em um novo commit, avance o relógio para outro dia, migre a automação até o pull request e reinicie o agente com o mesmo arquivo SQLite. |
+| `legacy-versions` | Cadastre quatro automações elegíveis cujos projetos usam `TargetFrameworkVersion` `v3.5` (formato antigo), `netcoreapp2.1`, `net6.0` e o .NET de destino. |
+| `human-decision` | Cadastre duas automações elegíveis: uma com pull request de migração aberto e outra com pull request de migração fechado sem merge no commit de origem atual. Depois, crie um novo commit na pasta da segunda. |
 
 ## Combinação das fixtures por cenário
 
 | Cenários | Combinação principal |
 | --- | --- |
-| EX-01, EX-02, EX-03, EX-04 | A com `original-layout`. Use a variante gráfica no EX-02 e varie o relógio e a habilitação do agendador em EX-03 e EX-04. |
+| EX-01, EX-02 | A com `original-layout`. Use a variante gráfica no EX-02. EX-03 e EX-04 foram removidos em 2026-12-06. |
 | EX-05, EX-06 | Use o par `extract-orders` e `extract-orders-audit` para o filtro. Para incompatibilidade, use uma instância de teste em que o runtime exigido pelo perfil esteja indisponível. |
 | EX-07, EX-08, EX-09, EX-10 | Respectivamente `controlled-slow` com duas datas, `persistent-timeout`, A com `changed-layout` e `unavailable`. |
 | MO-01, MO-02, MO-03 | Respectivamente `clone-success`, `remote-unchanged` e `remote-updated` com uma execução A retida pela barreira de `controlled-slow`. |
@@ -277,9 +271,10 @@ Use uma cópia da automação de referência com commit de origem fixo em uma br
 | CO-01, CO-02, CO-03, CO-04, CO-05 | Issue #42 com uma ou duas instâncias do Gendry, seguida dos casos #46, #43 e #44/#45. |
 | CO-06, CO-07, CO-08, CO-09, CO-10 | Validação de `candidate-42-01`, `cli-success`, `api-success`, as duas falhas de fornecedor e a reserva da issue #47. |
 | MI-01 | Use `two-eligible`, controle o relógio com duas instâncias e reinicie a instância que obteve a reserva. |
-| MI-02, MI-03 | Use `winforms-convertible` e `winforms-interactive`, respectivamente. |
-| MI-04, MI-05, MI-06 | Respectivamente `two-eligible` com a selecionada bloqueada, `interrupted-publication` e `divergent-result`. |
+| MI-02, MI-03 | Use `winforms-convertible` e `winforms-interactive`, respectivamente. No MI-02, faça o merge do pull request no repositório de teste e execute a automação pela API depois da sincronização. |
+| MI-04, MI-05, MI-06 | Respectivamente `two-eligible` com a selecionada bloqueada, `interrupted-publication` e `windows-only-api`. |
 | MI-07 | Use `migration-history` e confira os dois registros após o reinício. |
+| MI-08, MI-09 | Use `legacy-versions` e `human-decision`, respectivamente. |
 | IN-01, IN-02, IN-03, IN-04, IN-05 | Fluxo A com `changed-layout` até PR #100. Em seguida, integre B à `main` do repositório de teste e execute novamente. Para homologação, use `original-layout` com os perfis de cada ambiente. Remova a URL do monorepo ou informe `abc` como timeout no teste de configuração. Para o reinício, use Windows Forms e a agenda da fixture. |
 | IN-06 | Use uma credencial por agente e confira a permissão de abertura de pull requests no monorepo de teste. |
 | IN-07, IN-08 | Prepare uma automação Console com um perfil .NET 10 e informe uma versão correspondente do SDK no build. Na segunda montagem, omita `DRACARYS_DOTNET_SDK_VERSION`. |

@@ -33,9 +33,8 @@ IN-07, IN-08 e IN-03 na variante Linux on-premises, simulada localmente. EC2 Lin
   - o estágio final com:
     - o runtime ASP.NET Core 11;
     - o SDK de `DRACARYS_DOTNET_SDK_VERSION` e os runtimes de `DRACARYS_DOTNET_RUNTIMES`, por `dotnet-install.sh`;
-    - git, tar, `coreutils` (o `timeout` do Drogon) e `tzdata` (o `CRON_TZ` do `supercronic`; o `mhl` tem a própria base de fusos);
-    - o `supercronic`, na versão da sonda F06-T01, conferido por sha256;
-    - `mhl` 3.1.0 conferido por checksum, com `mhl version` igual a `mhl 3.1.0`;
+    - git, `bsdtar` (`libarchive-tools`, a extração das versões), `coreutils` (o `timeout` do Drogon) e `tzdata` (os fusos do sistema que as automações .NET leem; o `mhl` tem a própria base de fusos);
+    - `mhl` 3.2.0 conferido por checksum, com `mhl version` igual a `mhl 3.2.0`;
     - o bundle de `src/deployment/extensions.pin.json` para a arquitetura da imagem, em `extensions/` ao lado do binário do `mhl` (F00-T08: `mhl extension list` mostra `bundled ok`);
     - um `.dockerignore` que exclui `.mhl/`, porque um lock de projeto sombrearia o bundle;
     - os CLIs Claude Code, Codex e Copilot;
@@ -43,11 +42,10 @@ IN-07, IN-08 e IN-03 na variante Linux on-premises, simulada localmente. EC2 Lin
   - `/opt/dracarys/image-manifest.json`, gerado no build com as versões **efetivamente instaladas** (SDK, runtimes, mhl, extensões, CLIs, git).
   - O NGINX fica fora da imagem. (F10-E01)
 - [ ] **F10-T02** Escrever o compose de produção:
-  - serviços `api`, `drogon`, `drogon-scheduler`, `raven-sync`, `raven-a2a-drogon`, `raven-a2a-gendry`, `raven-a2a-samwell`, `gendry` e `samwell`, mais os `validate-*` com `service_completed_successfully`;
+  - serviços `api`, `drogon`, `raven-sync`, `raven-a2a-drogon`, `raven-a2a-gendry`, `raven-a2a-samwell`, `gendry` e `samwell`, mais os `validate-*` com `service_completed_successfully`;
   - tudo da mesma imagem versionada, com o volume persistente para os bancos, o monorepo, o trabalho, as candidatas e os registros;
-  - `env_file` por agente e `restart: unless-stopped` nos daemons, inclusive o `drogon`, e no `drogon-scheduler`;
+  - `env_file` por agente e `restart: unless-stopped` nos daemons, inclusive o `drogon`;
   - o serviço `drogon` roda o loop contínuo com `init: true`, para o init do contêiner recolher os processos de execução;
-  - o serviço `drogon-scheduler` roda `supercronic` (com as opções da F06-T01) sobre o crontab montado por configuração, a partir de `templates/drogon.crontab.template`, sem as credenciais do Drogon, e o `validate-drogon` também roda `supercronic -test` nesse crontab;
   - healthcheck da API;
   - cada agente recebe só as próprias credenciais;
   - os servidores `raven-a2a-*` recebem o token em `MHL_SERVE_TOKEN`, nunca em `--token`;
@@ -59,7 +57,7 @@ IN-07, IN-08 e IN-03 na variante Linux on-premises, simulada localmente. EC2 Lin
   - a leitura e a escrita de cada agente habilitado no próprio banco;
   - o acesso às aplicações-alvo listadas em `DRACARYS_VERIFY_TARGETS`;
   - a sessão gráfica, quando exigida, o que é não aplicável no Linux;
-  - `mhl version` igual a 3.1.0.
+  - `mhl version` igual a 3.2.0.
 
   A saída é um relatório por item (ok ou falha, com o motivo) e o código de saída 1 quando há falha. (F10-E05)
 - [ ] **F10-T05** Escrever `package.mh`. Ele recebe a versão de `src/deployment/manifest.json` e:
@@ -73,6 +71,7 @@ IN-07, IN-08 e IN-03 na variante Linux on-premises, simulada localmente. EC2 Lin
   - a configuração das variáveis e a escolha do SDK alvo e dos runtimes;
   - o gateway externo e a habilitação dos perfis;
   - a verificação inicial;
+  - a execução num horário: o Dracarys não agenda execuções (decisão do usuário de 2026-12-06), e o `INSTALL.md` orienta a configurar um agendador externo (cron no Linux, Agendador de Tarefas no Windows) que chama `POST /v1/executions` pelo gateway, com uma `Idempotency-Key` por horário e os parâmetros calculados pelo agendador (item "Sem agendamento" da `solucao.md`);
   - a atualização e a remoção;
   - a instalação Windows, que aponta para a Fase 11. (F10-E07)
 - [ ] **F10-T07** Escrever os cenários IN-07 (SDK 10 com a automação `net10.0` de perfil `linux-dotnet10-x64`), IN-08 (build sem o argumento) e IN-03 Linux (instalar a partir do zip em diretório limpo, configurar, subir, verificar e executar a automação de teste pelo gateway). (F10-E08)

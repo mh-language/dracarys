@@ -16,16 +16,16 @@ Tudo o que dá para conferir em macOS (lint, testes de lógica e modo simulaçã
 Fase 10: pacote, manifesto e `verify.mh`. Fases 03, 05 e 09: automações e fluxos.
 
 ## Cenários cobertos
-- Escritos aqui e **pendentes de host Windows**: EX-02, IN-05, IN-03 (Windows on-premises e EC2 Windows), MI-02, MI-03 e MI-06.
+- Escritos aqui e **pendentes de host Windows**: EX-02, IN-05 e IN-03 (Windows on-premises e EC2 Windows). Os cenários de migração saíram daqui em 2026-12-06: com a migração por pull request, eles rodam no Linux (Fase 09).
 - Coberto aqui: a lógica do instalador, pelo modo simulação.
 
 ## Entregas
 | ID | Entrega | Caminho |
 |---|---|---|
-| F11-E01 | Instalador Windows: diretórios, binários, runtimes, serviço da API, tarefas agendadas e ACLs | `src/agents/operations/install-windows.mh` |
+| F11-E01 | Instalador Windows: diretórios, binários, runtimes, serviço da API, tarefas do Agendador de Tarefas para os agentes e ACLs | `src/agents/operations/install-windows.mh` |
 | F11-E02 | Desinstalador, que preserva os dados por padrão | `src/agents/operations/uninstall-windows.mh` |
 | F11-E03 | Modelos de variáveis do Windows | `src/deployment/windows/templates/*.env.template` |
-| F11-E04 | Suporte do Drogon à sessão de desktop: perfil `requires_desktop`, detecção de sessão interativa, registro de stderr e do código de saída | `src/agents/drogon/execution.mh`, `src/agents/common/automations.mh` |
+| F11-E04 | Suporte do Drogon à sessão de desktop: perfil `requires_desktop`, detecção de sessão interativa, registro de stderr e do código de saída | `src/agents/drogon/lib/execution.mh`, `src/agents/common/automations.mh` |
 | F11-E05 | Automação Windows Forms e tela de teste com `DataGridView` (`Name="orders"` ou `"orders-v2"`) | `src/tests/test-monorepo/automations/extract-orders-winforms/`, `src/tests/OrdersScreenWinForms/` |
 | F11-E06 | Roteiro de homologação Windows e EC2 | `specs/fase-11-windows/homologacao.md` |
 | F11-E07 | Testes do instalador em modo simulação | `src/agents/operations/install-windows.test.mh` |
@@ -33,15 +33,13 @@ Fase 10: pacote, manifesto e `verify.mh`. Fases 03, 05 e 09: automações e flux
 ## Tarefas
 - [ ] **F11-T01** Escrever `install-windows.mh` com a entrada `simulate: bool` (padrão `false`). No modo simulação, devolve a lista ordenada de ações e comandos sem executar nada. As ações:
   1. Criar `C:\Dracarys\{bin,data,config,logs}`, com o caminho configurável, e aplicar ACLs restritas em `config` e `data`.
-  2. Copiar `mhl.exe` 3.1.0, conferido por checksum, e o bundle `windows/amd64` de `src/deployment/extensions.pin.json` em `extensions\` ao lado do `mhl.exe` (F00-T08).
+  2. Copiar `mhl.exe` 3.2.0, conferido por checksum, e o bundle `windows/amd64` de `src/deployment/extensions.pin.json` em `extensions\` ao lado do `mhl.exe` (F00-T08).
   3. Instalar os runtimes e SDKs dos perfis habilitados com `dotnet-install.ps1`. O `clock.mh` converte fusos IANA com a base embutida no `mhl`, sem PowerShell 7.
   4. Publicar a API e registrá-la com `sc.exe create`, já que ela usa `UseWindowsService()`.
   5. Criar as tarefas com `schtasks`:
-     - `ONSTART` para raven-sync, os três raven-a2a, gendry e samwell, como conta de serviço;
-     - para o Drogon, tarefas na sessão dedicada (só com o usuário conectado). As tarefas são criadas por XML (`schtasks /create /xml`):
-       - uma no logon, que roda o loop contínuo `drogon.mh`, com reinício automático se ele sair e `MultipleInstancesPolicy=IgnoreNew`;
-       - uma por linha agendada, que roda `drogon/enqueue.mh --input automation=<id>`, com `MultipleInstancesPolicy=Parallel`, porque dois disparos podem se sobrepor.
-     - O instalador traduz as linhas do crontab do Drogon para gatilhos do Agendador de Tarefas: minuto e hora fixos, com dias da semana opcionais. Uma expressão sem gatilho equivalente é recusada com a linha e o motivo.
+     - `ONSTART` para raven-sync, `raven-a2a-drogon`, `raven-a2a-gendry` e gendry, como conta de serviço. O Samwell e o `raven-a2a-samwell` ficam fora da instalação Windows, porque as verificações da migração exigem o perfil Linux de destino;
+     - para o Drogon, uma tarefa na sessão dedicada (só com o usuário conectado), criada por XML (`schtasks /create /xml`): no logon, ela roda o loop contínuo `drogon.mh`, com reinício automático se ele sair e `MultipleInstancesPolicy=IgnoreNew`.
+     - O instalador não cria tarefas de execução agendada: o Dracarys não agenda execuções (decisão do usuário de 2026-12-06). Uma execução num horário vem de um agendador externo que chama a API, orientado no `INSTALL.md` (F10-T06).
 
      Cada tarefa roda `cmd /c mhl run … --env-file C:\Dracarys\config\<agent>.env 1>> logs\<agent>.out 2>> logs\<agent>.err`, para registrar stderr e o código de saída.
   6. Rodar `verify.mh`. (F11-E01)
@@ -57,9 +55,8 @@ Fase 10: pacote, manifesto e `verify.mh`. Fases 03, 05 e 09: automações e flux
 - [ ] **F11-T05** Escrever a tela de teste Windows Forms, com a grade `orders` e o layout alterável, e a automação `extract-orders-winforms` (`net48` x86), que lê a grade por UI Automation e devolve o mesmo resultado da fixture. (F11-E05)
 - [ ] **F11-T06** Escrever `homologacao.md`, com o passo a passo e as evidências esperadas de cada cenário:
   - EX-02;
-  - IN-05, com a política de autologon e a sessão dedicada a definir;
+  - IN-05 (uma execução gráfica pedida pela API depois da reinicialização), com a política de autologon e a sessão dedicada a definir;
   - IN-03 Windows, on-premises e EC2 com AMI homologada;
-  - MI-02, MI-03 e MI-06, com o Samwell validando a origem .NET Framework;
   - a retomada da sessão gráfica depois de reinício;
   - as pendências da Fase 00 e do MHL 3.1.0 no Windows: a extensão SQLite carregada do bundle, a conversão de fuso do `mhl` e a recusa de fuso inválido, o timeout da tentativa pelo `cmd.exec`, o disparo do processo de execução com `Start-Process`, a remoção das credenciais do ambiente dos processos filhos (no Windows os nomes não diferenciam maiúsculas) e a ausência de credenciais do agente no Gerenciador de Credenciais depois de um push (o Git for Windows configura `credential.helper=manager` no sistema).
 
@@ -94,7 +91,7 @@ O pacote traz uma instalação Windows completa e coerente com a Linux. Em macOS
 - **F11-CA06 (homologação, pendente de host)**
   - Dado um host Windows preparado,
   - quando se executa `homologacao.md`,
-  - então EX-02, IN-05, IN-03 Windows, MI-02, MI-03 e MI-06 são registrados no `progresso.md` com evidências.
+  - então EX-02, IN-05 e IN-03 Windows são registrados no `progresso.md` com evidências.
 
 ## Verificação
 ```sh
@@ -104,5 +101,5 @@ mhl run src/agents/operations/install-windows.mh --input simulate=true --dry-run
 No host Windows, siga `specs/fase-11-windows/homologacao.md`.
 
 ## Fora do escopo e pendências
-- A homologação real (EX-02, IN-05, IN-03 Windows e EC2, MI-02, MI-03 e MI-06), que depende de host Windows.
+- A homologação real (EX-02, IN-05, IN-03 Windows e EC2), que depende de host Windows.
 - O mecanismo de preparação da sessão gráfica sem intervenção (autologon e política) continua em aberto na `solucao.md`, e é decidido na homologação.

@@ -1,0 +1,345 @@
+// Tests of drogon.mh (F05-E05, F05-T08), Drogon's continuous loop. Name.run
+// refuses a loop and the hooks do not run under mhl test, so the loop is covered
+// by process tests: real mhl run processes of drogon.mh, which start real
+// execution processes (worker.mh), over a copy of the monorepo, fake dotnet and
+// timeout executables (tests/drogon-support.mh) and Drogon's test database,
+// shared through DROGON_DB. DRACARYS_TEST_PLATFORM=linux puts the processes on
+// the Linux path, and DRACARYS_CLOCK_OFFSET moves their clock past a deadline.
+import {Db, Agent, Sqlite} from "../../common/db.mh"
+import {Catalog} from "../../common/automations.mh"
+import {DrogonLoop, DrogonSchemaSql, WorkerInput} from "../drogon.mh"
+import {Commands} from "../lib/execution.mh"
+import {Versions} from "../lib/versions.mh"
+import {TestSupport} from "../../tests/support.mh"
+import {DrogonSupport} from "../../tests/drogon-support.mh"
+
+// A data directory with the copy of the monorepo, the fake executables, an empty
+// database and the environment of the processes.
+tool LoopFixture {
+    setup(name: string): any {
+        var data = TestSupport.temp_dir(name)
+        var sha = DrogonSupport.monorepo(data, DrogonSupport.files(DrogonSupport.host_arch()))
+        var bin = DrogonSupport.fake_bin(fs.join(data, "fake"))
+        var environment = DrogonSupport.environment(data) with { PATH: "${bin}:${env("PATH")}", DRACARYS_TEST_PLATFORM: "linux" }
+
+        DrogonSupport.reset()
+
+        return {data: data, bin: bin, sha: sha, environment: environment, state: fs.join(data, "drogon-state")}
+    }
+
+    // One run of the loop in the foreground; the output of the process.
+    cycle(f: any, environment: any): string {
+        var result = DrogonSupport.run_loop(environment, f.state)
+
+        if (result.exit_code != 0) {
+            fail("drogon.mh exited ${result.exit_code}: ${result.stderr}")
+        }
+
+        return "${result.stdout}\n${result.stderr}"
+    }
+
+    // The --state-dir of the command's execution process: in its command line only.
+    worker_state(f: any, id: string): string -> DrogonLoop.state_dir(f.data, id)
+
+    // Ends every process of the fixture (execution processes and their children).
+    stop(f: any): bool {
+        DrogonSupport.kill(f.data)
+
+        return DrogonSupport.wait_gone(f.data, 10)
+    }
+}
+
+test drogon_loop {
+    describe the_schema_of_the_loop_is_the_file_of_the_agent {
+        is_true(DrogonSchemaSql().trim() == fs.read(DrogonSupport.agents_file("drogon/schema.sql")).trim())
+    }
+
+    describe the_execution_process_starts_detached_with_its_own_state_and_log {
+        var argv = DrogonLoop.launch_argv("c1", "2026-12-06T12:02:26Z", "/data/state/worker/c1", "/data/logs/worker/c1.log")
+
+        are_equal(argv[0..2], ["sh", "-c"])
+        are_equal(argv[2], "nohup \"$0\" run \"$1\" --env-file /dev/null --state-dir \"$2\" --input command=\"$3\" --input reserved_until=\"$4\" </dev/null >\"$5\" 2>&1 &")
+        are_equal(argv[3..], [os.executable(), DrogonLoop.worker_file(), "/data/state/worker/c1", "c1", "2026-12-06T12:02:26Z", "/data/logs/worker/c1.log"])
+        is_true(fs.exists(DrogonLoop.worker_file()))
+        is_true(fs.exists(WorkerInput.path))
+        are_equal(DrogonLoop.log_file("/data", "c1"), "/data/logs/worker/c1.log")
+        are_equal(DrogonLoop.state_dir("/data", "c1"), "/data/state/worker/c1")
+
+        var message = ""
+
+        try {
+            DrogonLoop.state_dir("/data", "../c1")
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("invalid command id"))
+    }
+
+    describe the_cycle_limit_exists_only_for_tests {
+        is_false(DrogonLoop.is_last(5, 0))
+        is_false(DrogonLoop.is_last(1, 2))
+        is_true(DrogonLoop.is_last(2, 2))
+        are_equal(DrogonLoop.max_cycles_variable().required, false)
+        are_equal(DrogonLoop.recovery_text("pending"), "back to pending")
+        are_equal(DrogonLoop.recovery_text("failed"), "failed with INTERRUPTED")
+    }
+
+    describe the_cleanup_removes_the_folders_of_commands_that_are_no_longer_running {
+        var data = TestSupport.temp_dir("drogon-loop")
+        var cfg = DrogonSupport.config(data, fs.join(data, "bin"))
+
+        DrogonSupport.reset()
+        DrogonSupport.insert(DrogonSupport.manual("c1", "extract-orders", "2026-12-06T10:00:00Z"))
+        DrogonSupport.insert(DrogonSupport.manual("c2", "extract-orders", "2026-12-06T10:00:00Z") with { status: "running", started_at: "2026-12-06T10:00:01Z", reserved_until: "2026-12-06T12:05:00Z" })
+        DrogonSupport.insert(DrogonSupport.manual("c3", "extract-orders", "2026-12-06T10:00:00Z") with { status: "succeeded", finished_at: "2026-12-06T11:59:50Z", result: {summary: "ok", exit_code: 0} })
+        DrogonSupport.insert(DrogonSupport.manual("c4", "extract-orders", "2026-12-06T10:00:00Z") with { status: "failed", finished_at: "2026-12-06T11:59:51Z", result: {summary: "s", failure: {code: "TIMEOUT", message: "m"}} })
+
+        for (var id in ["c1", "c2", "c3", "c4", "c5"]) {
+            fs.write(fs.join(Versions.work_paths(data, id).source, "file.txt"), id)
+            fs.write(fs.join(DrogonLoop.state_dir(data, id), "checkpoint.json"), "{}")
+        }
+
+        fs.write(fs.join(Versions.work_root(data), "not-a-command!", "file.txt"), "x")
+
+        // c1 is pending and c5 unknown; c3 ended 10 s before now, c4 only 9 s.
+        are_equal(DrogonLoop.cleanup(cfg, "2026-12-06T12:00:00Z"), 3)
+        are_equal(DrogonLoop.names(Versions.work_root(data)), ["c2", "c4", "not-a-command!"])
+        are_equal(DrogonLoop.names(DrogonLoop.state_root(data)), ["c2", "c4"])
+        are_equal(DrogonLoop.cleanup(cfg, "2026-12-06T12:00:01Z"), 1)
+        are_equal(DrogonLoop.names(DrogonLoop.state_root(data)), ["c2"])
+        are_equal(DrogonLoop.names(fs.join(data, "missing")), [])
+        are_equal(DrogonLoop.base_name("/data/work/c1/"), "c1")
+
+        TestSupport.discard("drogon-loop")
+    }
+
+    describe an_invalid_configuration_stops_the_loop_at_startup {
+        var f = LoopFixture.setup("drogon-loop")
+
+        DrogonSupport.insert(DrogonSupport.manual("c1", "extract-orders", "2026-12-06T10:00:00Z"))
+
+        var result = DrogonSupport.run_loop(f.environment with { DROGON_MAX_CONCURRENT: "0", DRACARYS_MAX_CYCLES: "x" }, f.state)
+        var output = "${result.stdout}\n${result.stderr}"
+
+        are_equal(result.exit_code, 1)
+        is_true(output.contains("DROGON_MAX_CONCURRENT"))
+        is_true(output.contains("DRACARYS_MAX_CYCLES"))
+        are_equal(DrogonSupport.status("c1"), "pending")
+        is_false(dir.exists(DrogonLoop.log_dir(f.data)))
+
+        TestSupport.discard("drogon-loop")
+    }
+}
+
+test drogon_processes {
+    // F05-CA02 (EX-05): only the enabled automation is processed. The loop
+    // starts the execution process and does not wait for it.
+    describe only_enabled_automations_run_and_the_loop_does_not_wait_for_the_execution {
+        var f = LoopFixture.setup("drogon-loop")
+
+        DrogonSupport.barrier(f.bin)
+        DrogonSupport.insert(DrogonSupport.manual("c1", "extract-orders", "2026-12-06T10:00:00Z"))
+        DrogonSupport.insert(DrogonSupport.manual("c2", "extract-orders-audit", "2026-12-06T09:00:00Z"))
+
+        var output = LoopFixture.cycle(f, f.environment)
+        var reserved = DrogonSupport.command("c1")
+
+        // The loop ended while the execution process waits on the barrier.
+        is_true(output.contains("catalog loaded from ${f.sha}: 2 automation(s), 3 profile(s); enabled: extract-orders"))
+        is_true(output.contains("command c1: reserved until ${reserved.reserved_until}; execution process started"))
+        are_equal(reserved.status, "running")
+        is_true(DrogonSupport.wait_file(fs.join(f.bin, "env.txt"), 30))
+        is_true(DrogonSupport.has_process(LoopFixture.worker_state(f, "c1")))
+        are_equal(Catalog.commit(), f.sha)
+        are_equal(Sqlite.query("SELECT id, enabled FROM automation ORDER BY id"), [{id: "extract-orders", enabled: 1}, {id: "extract-orders-audit", enabled: 0}])
+
+        // Neither the execution process nor the automation has the credentials.
+        var automation_env = fs.read(fs.join(f.bin, "env.txt"))
+
+        is_true(automation_env.contains("DROGON_DB="))
+        is_false(automation_env.contains("ghp_k9q2_drogon_process"))
+        is_false(automation_env.contains("secret_k9q2_drogon_raven"))
+        is_false(automation_env.contains("DROGON_GITHUB_TOKEN"))
+        is_false(automation_env.contains("DROGON_RAVEN_TOKEN"))
+
+        DrogonSupport.release_barrier(f.bin)
+
+        is_true(DrogonSupport.wait_status("c1", "succeeded", 30))
+        is_true(DrogonSupport.wait_gone(LoopFixture.worker_state(f, "c1"), 30))
+        are_equal(DrogonSupport.command("c1").executed_version, f.sha)
+        is_true(DrogonSupport.worker_log(f.data, "c1").contains("command c1: succeeded after 1 attempt(s) on ${f.sha}"))
+        is_true(DrogonSupport.worker_log(f.data, "c1").contains("attempt 1: exit 0"))
+        is_false(DrogonSupport.worker_log(f.data, "c1").contains("ghp_k9q2_drogon_process"))
+
+        // B stays pending in the next iterations; the folders of c1 go once it
+        // has ended for 10 s (here, one minute ahead).
+        LoopFixture.cycle(f, f.environment with { DRACARYS_CLOCK_OFFSET: "1m" })
+
+        are_equal(DrogonSupport.status("c2"), "pending")
+        are_equal(DrogonSupport.command("c2").started_at, null)
+        is_false(dir.exists(Versions.work_paths(f.data, "c1").root))
+        is_false(dir.exists(DrogonLoop.state_dir(f.data, "c1")))
+        is_true(fs.exists(DrogonLoop.log_file(f.data, "c1")))
+
+        LoopFixture.stop(f)
+        TestSupport.discard("drogon-loop")
+    }
+
+    // A version without a valid index (dracarys.json) has no catalog: the loop
+    // logs it once, keeps the previous catalog and goes on; without any previous
+    // catalog there is none, and the API keeps answering 503.
+    describe a_version_without_a_valid_index_keeps_the_previous_catalog {
+        var f = LoopFixture.setup("drogon-loop")
+
+        LoopFixture.cycle(f, f.environment)
+
+        are_equal(Catalog.commit(), f.sha)
+
+        var b = DrogonSupport.commit(f.data, {"dracarys.json": "[]"}, "B")
+        var output = LoopFixture.cycle(f, f.environment with { DRACARYS_MAX_CYCLES: "3" })
+        var refusal = "catalog of ${b} not loaded: dracarys.json: not a JSON object"
+
+        are_equal(output.split(refusal).size(), 2)
+        is_false(output.contains("catalog loaded from"))
+        are_equal(Catalog.commit(), f.sha)
+        are_equal(Catalog.enabled_automations(), ["extract-orders"])
+
+        DrogonSupport.reset()
+        LoopFixture.cycle(f, f.environment)
+
+        are_equal(Catalog.commit(), "")
+        are_equal(Sqlite.queryValue("SELECT count(*) FROM automation"), 0)
+
+        var c = DrogonSupport.commit(f.data, {"dracarys.json": DrogonSupport.index(["extract-orders"], ["linux-test"])}, "C")
+
+        is_true(LoopFixture.cycle(f, f.environment).contains("catalog loaded from ${c}: 1 automation(s), 1 profile(s); enabled: extract-orders"))
+        are_equal(Catalog.commit(), c)
+
+        LoopFixture.stop(f)
+        TestSupport.discard("drogon-loop")
+    }
+
+    // F05-CA09: an execution process killed during an attempt leaves the command
+    // orphaned; once the deadline passes, the loop recovers it, the open attempt
+    // becomes interrupted, and the command runs again on the version it had.
+    describe a_killed_execution_process_is_recovered_after_the_deadline {
+        var f = LoopFixture.setup("drogon-loop")
+
+        DrogonSupport.barrier(f.bin)
+        DrogonSupport.insert(DrogonSupport.manual("c1", "extract-orders", "2026-12-06T10:00:00Z"))
+        LoopFixture.cycle(f, f.environment)
+
+        var first = DrogonSupport.command("c1")
+
+        is_true(DrogonSupport.wait_file(fs.join(f.bin, "env.txt"), 30))
+        is_true(LoopFixture.stop(f))
+        are_equal([first.status, DrogonSupport.status("c1")], ["running", "running"])
+        are_equal(DrogonSupport.attempts("c1").map((a) -> [a.number, a.outcome]), [[1, null]])
+
+        // Before the deadline, nothing happens.
+        LoopFixture.cycle(f, f.environment)
+
+        are_equal(DrogonSupport.command("c1").reserved_until, first.reserved_until)
+
+        // After it, the loop recovers the command and starts it again.
+        DrogonSupport.remove_barrier(f.bin)
+
+        var output = LoopFixture.cycle(f, f.environment with { DRACARYS_CLOCK_OFFSET: "10m" })
+
+        is_true(output.contains("command c1: orphaned (reserved until ${first.reserved_until}); back to pending after 1 attempt(s)"))
+        is_true(DrogonSupport.wait_status("c1", "succeeded", 30))
+
+        var row = DrogonSupport.command("c1")
+
+        are_equal([row.attempts, row.executed_version], [2, f.sha])
+        are_equal(DrogonSupport.attempts("c1").map((a) -> [a.number, a.outcome, a.failure_code]), [[1, "interrupted", "INTERRUPTED"], [2, "succeeded", null]])
+
+        LoopFixture.stop(f)
+        TestSupport.discard("drogon-loop")
+    }
+
+    // F05-CA09: an execution process that lost the reservation changes nothing.
+    describe an_execution_process_that_lost_the_reservation_writes_nothing {
+        var f = LoopFixture.setup("drogon-loop")
+
+        DrogonSupport.barrier(f.bin)
+        DrogonSupport.insert(DrogonSupport.manual("c1", "extract-orders", "2026-12-06T10:00:00Z"))
+        LoopFixture.cycle(f, f.environment)
+
+        var first = DrogonSupport.command("c1")
+
+        is_true(DrogonSupport.wait_file(fs.join(f.bin, "env.txt"), 30))
+
+        // The deadline passes while the attempt waits; the automation is no
+        // longer enabled, so the recovered command stays pending.
+        var output = LoopFixture.cycle(f, f.environment with { DRACARYS_CLOCK_OFFSET: "10m", DROGON_ENABLED_AUTOMATIONS: "extract-orders-audit" })
+
+        is_true(output.contains("command c1: orphaned (reserved until ${first.reserved_until}); back to pending after 1 attempt(s)"))
+
+        DrogonSupport.release_barrier(f.bin)
+
+        is_true(DrogonSupport.wait_gone(LoopFixture.worker_state(f, "c1"), 30))
+
+        var row = DrogonSupport.command("c1")
+
+        are_equal([row.status, row.attempts, row.reserved_until, row.result, row.finished_at], ["pending", 1, null, null, null])
+        are_equal(DrogonSupport.attempts("c1").map((a) -> [a.number, a.outcome]), [[1, "interrupted"]])
+        is_true(DrogonSupport.worker_log(f.data, "c1").contains("command c1: reservation lost; end of attempt 1 discarded"))
+
+        LoopFixture.stop(f)
+        TestSupport.discard("drogon-loop")
+    }
+
+    // F05-CA10: with two slots and one command held by the barrier, two quick
+    // commands (incompatible profile, as in EX-06) run one after the other in
+    // the free slot, and never more than two are running.
+    describe the_free_slot_takes_the_quick_commands_one_after_the_other {
+        var f = LoopFixture.setup("drogon-loop")
+        var other = if (DrogonSupport.host_arch() == "arm64") "x64" else "arm64"
+        var base = fs.join(f.data, "drogon")
+        var environment = f.environment with { DROGON_MAX_CONCURRENT: "2", DROGON_ENABLED_AUTOMATIONS: "extract-orders,extract-orders-audit", DRACARYS_MAX_CYCLES: "8" }
+        var most = 0
+
+        DrogonSupport.commit(f.data, {"automations/extract-orders-audit/dracarys.json": DrogonSupport.manifest("extract-orders-audit", "linux-dotnet8-${other}")}, "B")
+        DrogonSupport.barrier(f.bin)
+        DrogonSupport.insert(DrogonSupport.manual("c1", "extract-orders", "2026-12-06T10:00:00Z"))
+        DrogonSupport.insert(DrogonSupport.manual("c2", "extract-orders-audit", "2026-12-06T10:00:01Z"))
+        DrogonSupport.insert(DrogonSupport.manual("c3", "extract-orders-audit", "2026-12-06T10:00:02Z"))
+        DrogonSupport.start_loop(environment, f.state, base)
+
+        while (!fs.exists("${base}.exit")) {
+            var running = DrogonSupport.running()
+
+            if (running > most) {
+                most = running
+            }
+
+            time.sleep(100ms)
+        }
+
+        var c2 = DrogonSupport.command("c2")
+        var c3 = DrogonSupport.command("c3")
+
+        are_equal(fs.read("${base}.exit").trim(), "0")
+        is_true(most <= 2)
+        are_equal([c2.status, c2.result.failure.code], ["failed", "PROFILE_INCOMPATIBLE"])
+        are_equal([c3.status, c3.result.failure.code], ["failed", "PROFILE_INCOMPATIBLE"])
+        // c2 and c3 end before any attempt, so they have no started_at. c3 was
+        // reserved after c2 finished: every reservation has the same lease, so its
+        // moment is reserved_until minus the lease of the loop's configuration.
+        var lease = time.diff(Commands.deadline("2026-12-06T12:00:00Z", DrogonSupport.config(f.data, f.bin)), "2026-12-06T12:00:00Z")
+
+        are_equal([c2.started_at, c3.started_at], [null, null])
+        is_true(time.diff(c3.reserved_until, c2.finished_at) >= lease)
+        are_equal(DrogonSupport.status("c1"), "running")
+        are_equal(c2.failure_class, "no_action")
+
+        DrogonSupport.release_barrier(f.bin)
+
+        is_true(DrogonSupport.wait_status("c1", "succeeded", 30))
+
+        LoopFixture.stop(f)
+        TestSupport.discard("drogon-loop")
+    }
+}

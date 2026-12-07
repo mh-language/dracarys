@@ -1,0 +1,190 @@
+// Notifications: what the Three-Eyed Raven receives from the other agents through
+// its A2A servers (F07-E05), recorded in its own SQLite. A server serves one sender
+// only (raven-a2a-drogon serves Drogon), with that sender's token, so the sender
+// of a notification is the server that received it.
+//
+// - Each notification is written once, by INSERT … ON CONFLICT(notification_id)
+//   DO NOTHING. The A2A server does not deduplicate, so a resend (after a lost
+//   answer, a restart of the server or two sends at the same time) runs the skill
+//   again with the same notification_id: it finds the row, does the rest of the
+//   work if it was interrupted, and gives the same answer. A notification_id that
+//   comes back with other data is refused.
+// - RegisterIssue (from Drogon) records the link between the fix issue and the
+//   failed execution in issue_execution_link, once per (monorepo, issue,
+//   execution), and answers {status: "registered"}.
+// - The input is checked before the database is touched: the monorepo must be
+//   the instance's (DRACARYS_MONOREPO), the ids UUIDs (the execution id of the
+//   API, the notification id of the sender's delivery) and the issue number an
+//   integer from 1. A refusal fails the task, which the sender treats as final.
+// - A transient failure of the database (busy or locked by another connection,
+//   SQLITE_BUSY or "database is locked", after the extension's busy timeout) is
+//   not a refusal: the skill completes the task with {status: "retry", reason},
+//   and the sender keeps the delivery pending and sends the same notification_id
+//   again after its backoff (F07-T11). A write interrupted there is finished by
+//   the resend. Any other failure still fails the task. The rule holds for every
+//   skill of the Raven.
+// - The schema is applied by each call: the A2A server may receive a
+//   notification before the sync loop has started.
+import {Config} from "../../common/config.mh"
+import {Db, Agent, Sqlite} from "../../common/db.mh"
+import {RavenConfig} from "../validate.mh"
+import {RavenSchemaSql} from "sync-tools.mh"
+
+/// The input of RegisterIssue: the fix issue that Drogon opened for a failed
+/// execution, and the id of the delivery, repeated on every resend.
+export type RegisterIssueInput = { notification_id: string, monorepo: string, issue_number: number, execution_id: string }
+
+/// The answer of RegisterIssue. status is "registered"; or "retry", with the
+/// reason, when a transient failure of the database stopped the record and the
+/// sender is to send the same notification again later.
+export type RegisterIssueOutput = { status: string, reason?: string }
+
+export tool RavenNotifications {
+    // Opens the Raven's database and applies its schema (idempotent).
+    open(): bool {
+        Db.open(Agent.Raven)
+        Db.enable_wal()
+        Sqlite.execScript(RavenSchemaSql())
+
+        return true
+    }
+
+    // The instance's monorepo (owner/repo), read at the point of use.
+    monorepo(): string {
+        var value = Config.read(RavenConfig.declaration(), "DRACARYS_MONOREPO")
+
+        if (value.is_empty()) {
+            fail("DRACARYS_MONOREPO: missing")
+        }
+
+        return value
+    }
+
+    // Pure rule: the problems of a RegisterIssue input ([] when it is valid).
+    issue_problems(notice: RegisterIssueInput, monorepo: string): string[] {
+        var problems = []
+
+        if (notice.monorepo != monorepo) {
+            problems = problems.append("monorepo ${json.stringify(notice.monorepo)} is not DRACARYS_MONOREPO")
+        }
+
+        if (!self.is_uuid(notice.notification_id)) {
+            problems = problems.append("notification_id must be a UUID")
+        }
+
+        if (!self.is_uuid(notice.execution_id)) {
+            problems = problems.append("execution_id must be a UUID")
+        }
+
+        if (!"${notice.issue_number}".matches("[1-9][0-9]{0,9}")) {
+            problems = problems.append("issue_number must be an integer greater than or equal to 1")
+        }
+
+        return problems
+    }
+
+    is_uuid(text: string): bool -> text.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+    // Fails with every problem of the input, before anything is written.
+    check_issue(notice: RegisterIssueInput, monorepo: string): bool {
+        var problems = self.issue_problems(notice, monorepo)
+
+        if (!problems.is_empty()) {
+            fail("RegisterIssue refused: ${problems.join("; ")}")
+        }
+
+        return true
+    }
+
+    // The RegisterIssue skill: checks the input, then opens the database and
+    // registers. A transient failure of the database answers retry; a refusal
+    // and any other failure fail the task. The check comes first, outside the
+    // try, so that no text of the input can make a refusal look transient.
+    answer_register_issue(notice: RegisterIssueInput, monorepo: string): RegisterIssueOutput {
+        self.check_issue(notice, monorepo)
+
+        try {
+            self.open()
+
+            return self.register_issue(notice, monorepo)
+        } catch (e) {
+            return self.retry_or_fail("${e}")
+        }
+    }
+
+    // A transient failure becomes the retry answer; any other is raised again.
+    retry_or_fail(message: string): RegisterIssueOutput {
+        if (!self.is_transient(message)) {
+            fail(message)
+        }
+
+        return self.retry("transient database failure: ${message.trim()}")
+    }
+
+    // Pure rule: a failure of SQLite that a later try may not meet: the database
+    // busy or locked by another connection.
+    is_transient(message: string): bool {
+        var text = message.to_lower()
+
+        return self.transient_markers().any((marker) -> text.contains(marker))
+    }
+
+    // The texts of SQLITE_BUSY and SQLITE_LOCKED, lower case.
+    transient_markers(): string[] -> ["database is locked", "database table is locked", "database schema is locked", "sqlite_busy", "sqlite_locked"]
+
+    // The answer that asks the sender to send the same notification again later.
+    retry(reason: string): RegisterIssueOutput -> {status: "retry", reason: reason}
+
+    // RegisterIssue: checks the input, records the notification and the link, and
+    // answers. The database must be open (open). A repeated notification gets the
+    // answer recorded the first time.
+    register_issue(notice: RegisterIssueInput, monorepo: string): RegisterIssueOutput {
+        self.check_issue(notice, monorepo)
+
+        var now = Db.now()
+        var payload = {monorepo: notice.monorepo, issue_number: notice.issue_number, execution_id: notice.execution_id}
+
+        self.receive("drogon", "RegisterIssue", notice.notification_id, payload, now)
+        self.link(notice.monorepo, notice.issue_number, notice.execution_id, notice.notification_id, now)
+        Sqlite.exec("UPDATE notification SET status = 'registered', response = ?2, updated_at = ?3 WHERE notification_id = ?1 AND status = 'received'", notice.notification_id, {status: "registered"}, now)
+
+        var row = self.find(notice.notification_id)
+
+        return {status: "${row?.response?.status ?? row?.status}"}
+    }
+
+    // Writes the notification, received, once. Fails when the id was already
+    // received from another sender, for another operation or with other data.
+    receive(sender: string, operation: string, notification_id: string, payload: any, now: string): any {
+        Sqlite.exec("INSERT INTO notification (notification_id, sender, operation, payload, status, received_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'received', ?5, ?5) ON CONFLICT(notification_id) DO NOTHING", notification_id, sender, operation, payload, now)
+
+        var row = self.find(notification_id)
+
+        if (row == null || row.sender != sender || row.operation != operation || !self.same_payload(row.payload, payload)) {
+            fail("notification ${notification_id} was already received with other data")
+        }
+
+        return row
+    }
+
+    // Pure rule: the same fields with the same values, in any order.
+    same_payload(stored: any, payload: any): bool {
+        if (!is_object(stored) || !is_object(payload)) {
+            return false
+        }
+
+        return stored.deep_equal(payload)
+    }
+
+    find(notification_id: string): any -> Sqlite.queryRow("SELECT notification_id, sender, operation, payload, status, response, received_at, updated_at FROM notification WHERE notification_id = ?1", notification_id)
+
+    // The link between the issue and the execution, once. Returns whether it wrote.
+    link(monorepo: string, issue_number: number, execution_id: string, notification_id: string, now: string): bool {
+        var sql = "INSERT INTO issue_execution_link (monorepo, issue_number, execution_id, notification_id, registered_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(monorepo, issue_number, execution_id) DO NOTHING"
+
+        return Sqlite.exec(sql, monorepo, issue_number, execution_id, notification_id, now) == 1
+    }
+
+    // Every link, in the order recorded.
+    links(): any[] -> Sqlite.query("SELECT monorepo, issue_number, execution_id, notification_id, registered_at FROM issue_execution_link ORDER BY registered_at, issue_number, execution_id")
+}

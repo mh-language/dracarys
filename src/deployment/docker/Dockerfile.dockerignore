@@ -1,0 +1,20 @@
+# Build context of src/deployment/docker/Dockerfile: the repository root. Docker
+# reads this file instead of a .dockerignore at the root because it sits next to
+# the Dockerfile with its name. Only what the image copies goes in.
+*
+!src/api/Directory.Build.props
+!src/api/Dracarys.Api/
+!src/agents/
+!src/deployment/extensions.pin.json
+
+# Generated output and local state, wherever they are. A project lock
+# (src/agents/.mhl/extensions.lock) would shadow the bundle next to mhl (F00-T08).
+**/.mhl/
+**/bin/
+**/obj/
+**/TestResults/
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/.env
+**/.DS_Store

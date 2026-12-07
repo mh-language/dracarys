@@ -1,0 +1,290 @@
+// Issues: the fix issue of a failed command (F07-E02), step 6 of "Passo a passo
+// do Drogon" in doc/solucao.md, and the RegisterIssue delivery that tells the
+// Three-Eyed Raven about it. It runs in Drogon's main loop, which holds the
+// credentials; the execution process never opens an issue nor notifies.
+//
+// - IssueTemplate is the model of issue #42 of doc/fixtures-de-teste.md: the
+//   sections "Failure data" (a YAML block with automation_id, execution_id,
+//   executed_version and failure_code), "How to reproduce" (the version and the
+//   parameters), "Observed result" (the summary, the failure message, the exit
+//   code and the end of the output of the last attempt) and "Expected result"
+//   (the last successful execution of the automation on this instance, or a
+//   default text), with the label dracarys:fix. The YAML values are plain when
+//   they are identifiers and JSON strings otherwise, so a value never breaks the
+//   block. parse reads the block back: the first "## Failure data" section wins.
+// - DrogonIssues opens the issue without duplicates: before creating, it looks
+//   for an open issue with the label whose Failure data has the same
+//   execution_id; after creating, it writes the number in command.issue_number
+//   and the page in result.issue_url, once. A restart between the creation and
+//   the write finds the issue and writes it, without opening another one.
+// - Only the fixable failures open an issue (Triage): transient and no_action
+//   failures never get one, nor a delivery.
+// - The RegisterIssue delivery ({monorepo, issue_number, execution_id}) is
+//   recorded once per command that has an issue and no delivery yet; the
+//   Deliveries module sends it.
+import {Config} from "../../common/config.mh"
+import {Shell} from "../../common/shell.mh"
+import {Sqlite} from "../../common/db.mh"
+import {GitHub, GitHubRepository, GitHubIssue} from "../../common/github.mh"
+import {A2aTarget} from "../../common/a2a.mh"
+import {Deliveries} from "../../common/deliveries.mh"
+import {DrogonConfig} from "../validate.mh"
+
+/// The issue of a command: the one found open or the one created.
+export type OpenedIssue = { issue: GitHubIssue, created: bool }
+
+/// A RegisterIssue delivery recorded for a command.
+export type IssueNotice = { execution_id: string, issue_number: number, notification_id: string }
+
+export tool IssueTemplate {
+    label(): string -> "dracarys:fix"
+
+    failure_code(command: any): string -> "${command?.result?.failure?.code ?? ""}"
+
+    title(command: any): string -> "${command.automation_id} fails with ${self.failure_code(command)}"
+
+    // The four fields of the Failure data block, in order.
+    failure_data(command: any): any -> {
+        automation_id: command.automation_id,
+        execution_id: command.id,
+        executed_version: command?.executed_version,
+        failure_code: self.failure_code(command)
+    }
+
+    field_names(): string[] -> ["automation_id", "execution_id", "executed_version", "failure_code"]
+
+    // The body of the issue. last is the last successful execution of the
+    // automation (null when there is none); output is the end of the output of
+    // the last attempt ("" when there is none).
+    body(command: any, last: any, output: string): string {
+        var sections = [
+            "## Failure data",
+            "```yaml\n${self.yaml(self.failure_data(command))}\n```",
+            "## How to reproduce",
+            self.reproduce(command),
+            "## Observed result",
+            self.observed(command, output),
+            "## Expected result",
+            self.expected(command, last)
+        ]
+
+        return "${sections.join("\n\n")}\n"
+    }
+
+    yaml(data: any): string -> self.field_names().map((name) -> "${name}: ${self.scalar(data.get(name, null))}").join("\n")
+
+    // A YAML scalar: plain for an identifier, a JSON string (a valid YAML
+    // double-quoted scalar) for anything else.
+    scalar(value: any): string {
+        if (value == null) {
+            return "\"\""
+        }
+
+        var text = "${value}"
+
+        if (text.matches("[A-Za-z0-9][A-Za-z0-9._/@+-]*")) {
+            return text
+        }
+
+        return json.stringify(text)
+    }
+
+    reproduce(command: any): string {
+        var version = "${command?.executed_version ?? "unknown"}"
+        var parameters = json.stringify(command?.parameters ?? {})
+
+        return "Run ${self.code(command.automation_id)} at version ${self.code(version)} with these parameters:\n\n${self.block("json", parameters)}"
+    }
+
+    observed(command: any, output: string): string {
+        var result = command?.result ?? {}
+        var exit = if (result?.exit_code == null) "without an exit code" else "with exit code ${result.exit_code}"
+        var message = Shell.summary("${result?.failure?.message ?? ""}")
+        var failure = "The automation failed with ${self.code(self.failure_code(command))} ${exit} after ${command?.attempts ?? 0} attempt(s): ${message}"
+        var tail = if (output.trim().is_empty()) "No output was recorded for the last attempt." else "Output of the last attempt:\n\n${self.block("text", output.trim())}"
+
+        return "${Shell.summary("${result?.summary ?? ""}")}\n\n${failure}\n\n${tail}"
+    }
+
+    expected(command: any, last: any): string {
+        if (last == null) {
+            return "No successful execution of ${self.code(command.automation_id)} is recorded on this instance. The automation is expected to finish with exit code 0 and a result with a summary, without a failure."
+        }
+
+        var head = "The last successful execution of ${self.code(command.automation_id)} on this instance, ${self.code(last.id)} at version ${self.code("${last?.executed_version ?? "unknown"}")}, finished at ${last?.finished_at ?? "an unknown time"} with: ${Shell.summary("${last?.result?.summary ?? ""}")}"
+        var data = last?.result?.data
+
+        if (data == null) {
+            return head
+        }
+
+        return "${head}\n\n${self.block("json", Shell.tail(json.stringify(data), 4000))}"
+    }
+
+    // Inline code without backticks inside.
+    code(text: string): string -> "`${text.replace("`", "'")}`"
+
+    // A fenced block whose fence is longer than any run of backticks in the text.
+    block(language: string, text: string): string {
+        var fence = "```"
+        var n = 0
+
+        while (text.contains(fence) && n < 64) {
+            fence = "${fence}`"
+            n = n + 1
+        }
+
+        return "${fence}${language}\n${text}\n${fence}"
+    }
+
+    // The fields of the first Failure data block of a body ({} without one).
+    parse(body: string): any {
+        var data = {}
+        var stage = 0
+
+        for (var line in body.replace("\r\n", "\n").split("\n")) {
+            var text = line.trim()
+
+            if (stage == 0 && text == "## Failure data") {
+                stage = 1
+            } else if (stage == 1 && (text == "```yaml" || text == "```yml")) {
+                stage = 2
+            } else if (stage == 1 && text.starts_with("## ")) {
+                stage = 3
+            } else if (stage == 2 && text.starts_with("```")) {
+                stage = 3
+            } else if (stage == 2) {
+                data = self.add_pair(data, text)
+            }
+        }
+
+        return data
+    }
+
+    // data with the "key: value" of the line, when the key is new.
+    add_pair(data: any, line: string): any {
+        var parts = line.split(":")
+
+        if (parts.size() < 2) {
+            return data
+        }
+
+        var key = parts[0].trim()
+
+        if (!key.matches("[a-z_]+") || data.get(key, null) != null) {
+            return data
+        }
+
+        var result = data
+
+        result[key] = self.unquote(parts[1..].join(":").trim())
+
+        return result
+    }
+
+    unquote(value: string): string {
+        if (!value.starts_with("\"")) {
+            return value
+        }
+
+        try {
+            var parsed = json.parse(value)
+
+            return if (is_string(parsed)) parsed else value
+        } catch (e) {
+            return value
+        }
+    }
+
+    // True when the body's Failure data names the execution (never for an empty id).
+    is_for(body: string, execution_id: string): bool -> !execution_id.trim().is_empty() && "${self.parse(body).get("execution_id", "") ?? ""}" == execution_id
+}
+
+export tool DrogonIssues {
+    // The GitHub repository of the monorepo, with Drogon's credential.
+    github(): GitHubRepository {
+        var declaration = DrogonConfig.declaration()
+
+        return {
+            api_url: Config.read(declaration, "GITHUB_API_URL"),
+            repository: Config.read(declaration, "DRACARYS_MONOREPO"),
+            credential: "DROGON_GITHUB_TOKEN",
+            timeout_variable: "DROGON_HTTP_TIMEOUT"
+        }
+    }
+
+    // The Raven's A2A server for Drogon, with Drogon's credential on it.
+    raven(): A2aTarget -> {url: Config.read(DrogonConfig.declaration(), "DROGON_RAVEN_URL"), credential: "DROGON_RAVEN_TOKEN", timeout_variable: "DROGON_HTTP_TIMEOUT"}
+
+    monorepo(): string -> Config.read(DrogonConfig.declaration(), "DRACARYS_MONOREPO")
+
+    // The fixable commands without an issue, oldest first.
+    pending(): any[] -> Sqlite.query("SELECT id, automation_id, origin, executed_version, parameters, result, attempts, finished_at FROM command WHERE status = 'failed' AND failure_class = 'fixable' AND issue_number IS NULL ORDER BY finished_at, id")
+
+    find_command(id: string): any -> Sqlite.queryRow("SELECT id, automation_id, origin, status, failure_class, executed_version, parameters, result, attempts, finished_at, issue_number FROM command WHERE id = ?1", id)
+
+    // The last successful manual execution of the automation, or null.
+    last_success(automation_id: string): any -> Sqlite.queryRow("SELECT id, executed_version, finished_at, result FROM command WHERE automation_id = ?1 AND status = 'succeeded' AND origin = 'manual' ORDER BY finished_at DESC, id DESC LIMIT 1", automation_id)
+
+    // The open issue with the label whose Failure data names the execution, or null.
+    find(github: GitHubRepository, execution_id: string): any -> GitHub.list_issues(github, "open", [IssueTemplate.label()]).find((issue) -> IssueTemplate.is_for(issue.body, execution_id))
+
+    // The issue of the command: the open one that names it, or a new one.
+    open_issue(github: GitHubRepository, command: any, last: any, output: string): OpenedIssue {
+        var found = self.find(github, command.id)
+
+        if (found != null) {
+            return {issue: found, created: false}
+        }
+
+        var issue = GitHub.create_issue(github, IssueTemplate.title(command), IssueTemplate.body(command, last, output), [IssueTemplate.label()])
+
+        return {issue: issue, created: true}
+    }
+
+    // Writes the number and the page of the issue in the command, once. Returns
+    // whether it wrote.
+    record(id: string, issue: GitHubIssue): bool {
+        var sql = "UPDATE command SET issue_number = ?2, result = json_set(result, '$.issue_url', ?3) WHERE id = ?1 AND status = 'failed' AND failure_class = 'fixable' AND issue_number IS NULL"
+
+        return Sqlite.exec(sql, id, issue.number, issue.html_url) == 1
+    }
+
+    // The end of the output of the last attempt in the execution process's log:
+    // from the last "attempt <n>: exit" line to the end, at most 4000 bytes. ""
+    // without attempts or without that line.
+    attempt_output(log_text: string, attempts: number): string {
+        if (attempts <= 0) {
+            return ""
+        }
+
+        var marker = "attempt ${attempts}: exit "
+        var parts = log_text.split(marker)
+
+        if (parts.size() < 2) {
+            return ""
+        }
+
+        return Shell.tail("${marker}${parts[parts.size() - 1]}".trim(), 4000)
+    }
+
+    // The fixable commands with an issue and without a RegisterIssue delivery.
+    unnotified(): any[] -> Sqlite.query("SELECT c.id, c.issue_number FROM command c WHERE c.status = 'failed' AND c.failure_class = 'fixable' AND c.issue_number IS NOT NULL AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.operation = 'RegisterIssue' AND json_extract(d.payload, '$.execution_id') = c.id) ORDER BY c.finished_at, c.id")
+
+    // The input of RegisterIssue, without the notification_id, which the
+    // delivery adds on each send.
+    payload(monorepo: string, row: any): any -> {monorepo: monorepo, issue_number: row.issue_number, execution_id: row.id}
+
+    // Records one RegisterIssue delivery per command that has an issue and none yet.
+    notify(monorepo: string, now: string): IssueNotice[] {
+        var notices = []
+
+        for (var row in self.unnotified()) {
+            var id = Deliveries.record("RegisterIssue", self.payload(monorepo, row), now)
+
+            notices = notices.append({execution_id: row.id, issue_number: row.issue_number, notification_id: id})
+        }
+
+        return notices
+    }
+}

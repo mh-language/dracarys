@@ -1,0 +1,14 @@
+{
+  "automations": {
+    "extract-orders": "automations/extract-orders/dracarys.json",
+    "extract-orders-audit": "automations/extract-orders-audit/dracarys.json",
+    "extract-orders-winforms": "automations/extract-orders-winforms/dracarys.json"
+  },
+  "profiles": {
+    "linux-dotnet10-x64": "profiles/linux-dotnet10-x64.json",
+    "linux-dotnet8-arm64": "profiles/linux-dotnet8-arm64.json",
+    "linux-dotnet8-x64": "profiles/linux-dotnet8-x64.json",
+    "windows-dotnet-framework-48-x86": "profiles/windows-dotnet-framework-48-x86.json",
+    "windows-dotnet8-x64": "profiles/windows-dotnet8-x64.json"
+  }
+}

@@ -8,7 +8,7 @@ Controle das limitações do MHL que o Dracarys encontrou e levou aos mantenedor
 
 ## Controle
 
-Resumo: 7 solicitações, 6 resolvidas e 1 aberta (atualizado em 2026-12-06).
+Resumo: 9 solicitações, 8 resolvidas e 1 aberta (atualizado em 2026-12-07).
 
 | Nº | Solicitação | Tipo | Observada em | Aberta em | Situação | Resolvida em | Verificação |
 |---|---|---|---|---|---|---|---|
@@ -18,10 +18,12 @@ Resumo: 7 solicitações, 6 resolvidas e 1 aberta (atualizado em 2026-12-06).
 | 4 | [`context.principal` no A2A](resolvidas/principal-no-a2a.md) · [issue](resolvidas/issues/04-a2a-principal-empty.md) | defeito | MHL 3.0.0 | 2026-12-05 | resolvida | MHL 3.1.0, 2026-12-06 | critérios 1 a 4 no macOS |
 | 5 | [Conversão de fuso horário em `time.*`](resolvidas/fuso-horario.md) · [issue](resolvidas/issues/05-time-zone-conversion.md) | recurso | MHL 3.0.0 | 2026-12-05 | resolvida | MHL 3.1.0, 2026-12-06 | critérios 1 a 4 no macOS e no Linux sem `tzdata`; Windows na Fase 11 |
 | 6 | [Regra de mascaramento e marcação explícita de segredos](resolvidas/mascaramento-de-segredos.md) · [issue](resolvidas/issues/06-secret-redaction.md) | documentação e recurso | MHL 3.0.0 | 2026-12-06 | resolvida | MHL 3.1.0, 2026-12-06 | critérios 1 a 4 no macOS |
-| 7 | [`sensitive: true` em valor vazio ou curto](sensivel-em-valor-curto.md) · [issue](issues/07-sensitive-blank-value.md) | defeito | MHL 3.1.0 | 2026-12-06 | **aberta** | — | contorno no projeto: `Config.env_value` só marca como segredo um valor que não está em branco |
+| 7 | [`sensitive: true` em valor vazio ou curto](resolvidas/sensivel-em-valor-curto.md) · [issue](resolvidas/issues/07-sensitive-blank-value.md) | defeito | MHL 3.1.0 | 2026-12-06 | resolvida | MHL 3.2.0, 2026-12-07 | critérios 1 a 3 no macOS; o 2 pela documentação da regra do valor curto |
+| 8 | [Cliente `mhl.a2a`: skill tipada, envio sem espera e código do erro](resolvidas/cliente-a2a.md) · [issue](resolvidas/issues/08-a2a-client-typed-async-errors.md) | recurso | `mhl.a2a` 1.0.0 (MHL 3.1.0) | 2026-12-06 | resolvida | `mhl.a2a` 1.1.0 (`packages-v1.2.0`) com o MHL 3.2.0, 2026-12-07 | critérios 1 a 4 no macOS; o 3.2.0 ainda não lista o 1.1.0 (`--allow-unofficial`) |
+| 9 | [Prazo configurável nas requisições do `mhl.a2a` e URL legível](timeout-do-cliente-a2a.md) · [issue](issues/09-a2a-request-timeout.md) | recurso | `mhl.a2a` 1.1.0 (MHL 3.2.0) | 2026-12-07 | **aberta** | — | — |
 
-- **Verificação.** As sondas e as saídas estão na [verificação do MHL 3.1.0](../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101) e em [`specs/fase-00-testes-iniciais-mhl/sondas/mhl-3.1.0/`](../../specs/fase-00-testes-iniciais-mhl/sondas/mhl-3.1.0/).
-- **Issues no GitHub.** Nenhuma solicitação foi aberta como issue em `mh-language/mhl-core-runtime`: as seis resolvidas foram corrigidas direto no código do MHL. Os rascunhos ficam como registro. Ao abrir uma issue, anote o número na solicitação e aqui.
+- **Verificação.** As sondas e as saídas estão nas verificações do [MHL 3.1.0](../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101) e do [MHL 3.2.0](../investigacao-mhl-3.md#verificação-do-mhl-320-e-do-mhla2a-110), e em [`specs/fase-00-testes-iniciais-mhl/sondas/`](../../specs/fase-00-testes-iniciais-mhl/sondas/) (`mhl-3.1.0/`, `mhl-a2a-1.0.0/` e `mhl-3.2.0/`).
+- **Issues no GitHub.** Nenhuma solicitação foi aberta como issue em `mh-language/mhl-core-runtime`: as oito resolvidas foram corrigidas direto no código do MHL. Os rascunhos ficam como registro. Ao abrir uma issue, anote o número na solicitação e aqui.
 
 ## Ciclo de uma solicitação
 1. **Abrir.**
@@ -30,7 +32,7 @@ Resumo: 7 solicitações, 6 resolvidas e 1 aberta (atualizado em 2026-12-06).
    - Registre o caso em "Bloqueios e decisões" do [`progresso.md`](../../specs/progresso.md).
 2. **Enviar.** Para abrir a issue, o título é a linha `#` do rascunho, e o corpo é o restante, sem o comentário da primeira linha:
    ```sh
-   f=issues/07-sensitive-blank-value.md
+   f=issues/<nº>-<slug>.md
    gh issue create -R mh-language/mhl-core-runtime \
      --title "$(sed -n 's/^# //p' "$f" | head -1)" \
      --body "$(sed '1,/^# /d' "$f")"

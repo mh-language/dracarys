@@ -1,0 +1,18 @@
+/// Probe: what does catch (e) bind for an a2a failure?
+extension a2a Raven {
+    url: env("PROBE_URL")
+    headers: {
+        "Authorization": "Bearer " + env("PROBE_TOKEN", sensitive: true)
+    }
+}
+
+workflow ErrShape {
+    step Get {
+        try {
+            Raven.get_task("00000000-0000-0000-0000-000000000000")
+        } catch (e) {
+            log("is_string=${is_string(e)} is_object=${is_object(e)}")
+            log("code=${e?.code} message=${e?.message}")
+        }
+    }
+}

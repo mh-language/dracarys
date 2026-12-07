@@ -28,7 +28,9 @@
 // - two-eligible adds two .NET Framework 4.8 Console automations that follow
 //   AUTOMATION-CONTRACT.md, with the profile windows-dotnet-framework-48-x86:
 //   legacy-invoices (classic csproj, TargetFrameworkVersion v4.8) and
-//   legacy-shipments (SDK-style csproj, net48);
+//   legacy-shipments (SDK-style csproj, net48). The index of the source,
+//   dracarys.json, is required and is rewritten to list them too: only what the
+//   index lists enters Drogon's catalog;
 // - incompatible-dependency is two-eligible with legacy-invoices, the first in
 //   the order of ids, referencing the project legacy-remoting (inside its own
 //   folder, which stays self-contained), which uses .NET Remoting
@@ -81,6 +83,10 @@ export tool MonorepoBuilder {
 
         if (!fs.exists(fs.join(tree, FixturePatch.file()))) {
             fail("source: ${FixturePatch.file()} not found in ${tree}")
+        }
+
+        if (variant != "standard" && !fs.exists(fs.join(tree, self.index_file()))) {
+            fail("source: ${self.index_file()} not found in ${tree}; the variant ${variant} lists its automations in it")
         }
 
         if (target.trim().is_empty()) {
@@ -170,14 +176,17 @@ export tool MonorepoBuilder {
         return sha
     }
 
-    // The files of the variant, written to a scratch tree and added by name, so
-    // the entries of the source stay in the index.
+    // The files of the variant and its index, written to a scratch tree and
+    // added by name, so the other entries of the source stay in the git index.
     add_variant(plan: BuildPlan): bool {
-        var files = self.variant_files(plan.variant)
+        var added = self.variant_files(plan.variant)
 
-        if (files.is_empty()) {
+        if (added.is_empty()) {
             return true
         }
+
+        var index = self.variant_index(fs.read(fs.join(plan.source, self.index_file())), self.variant_automations(plan.variant))
+        var files = [...added, {path: self.index_file(), content: index}]
 
         var tree = fs.join(plan.work, "variant")
 
@@ -269,6 +278,34 @@ export tool MonorepoBuilder {
     ]
 
     environment(): string[] -> ["LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"]
+
+    // The index of the monorepo, at the root of the source.
+    index_file(): string -> "dracarys.json"
+
+    // The automations that the variant adds.
+    variant_automations(variant: string): string[] -> if (variant == "standard") [] else ["legacy-invoices", "legacy-shipments"]
+
+    // The index of the variant: the index of the source with the automations
+    // of the variant at automations/<id>/dracarys.json.
+    variant_index(text: string, ids: string[]): string {
+        var index = null
+
+        try {
+            index = json.parse(text)
+        } catch (e) {
+            fail("source: ${self.index_file()} is not JSON")
+        }
+
+        if (!is_object(index) || !is_object(index?.automations) || !is_object(index?.profiles)) {
+            fail("source: ${self.index_file()} must have the objects automations and profiles")
+        }
+
+        for (var id in ids) {
+            index["automations"][id] = "automations/${id}/dracarys.json"
+        }
+
+        return "${json.stringify(index)}\n"
+    }
 
     // The files that the variant adds to commit A. Each automation folder is
     // self-contained, as AUTOMATION-CONTRACT.md requires: the library of

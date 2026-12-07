@@ -1,0 +1,449 @@
+// Tests of common/automations.mh (F05-T01): the copy of the monorepo, the rules
+// of the automation contract and of the index (dracarys.json at the root), and
+// Drogon's catalog, read from a commit of a local copy and recorded in Drogon's
+// test database.
+import {Monorepo, AutomationContract, Catalog} from "../automations.mh"
+import {Sqlite} from "../db.mh"
+import {TestSupport} from "../../tests/support.mh"
+import {DrogonSupport} from "../../tests/drogon-support.mh"
+
+tool CatalogCase {
+    manifest(): any -> json.parse(DrogonSupport.manifest("extract-orders", "linux-dotnet8-x64"))
+
+    profile(): any -> json.parse(DrogonSupport.profile("linux", "x64", "Microsoft.NETCore.App 8.0", "8.0.100"))
+
+    // The rows recorded, without the JSON columns.
+    automations(): any[] -> Sqlite.query("SELECT id, profile_id, kind, path, enabled, source_version FROM automation ORDER BY id")
+
+    profiles(): any[] -> Sqlite.query("SELECT id, os, os_version, architecture, runtime, build_tool, requires_desktop, enabled FROM profile ORDER BY id")
+
+    catalog(): any -> Sqlite.queryRow("SELECT commit_sha, loaded_at FROM catalog WHERE id = 1")
+
+    // A source with the index and the files, as Catalog.read returns it.
+    source(index: string, files: any[]): any -> {index: index, files: files}
+}
+
+test automations {
+    describe copy_state_and_available_version_of_the_raven_copy {
+        var data = TestSupport.temp_dir("automations-copy")
+        var copy = Monorepo.copy_dir(data)
+
+        are_equal(copy, fs.join(data, "monorepo"))
+        are_equal(Monorepo.copy_state(copy), "missing")
+        is_null(Monorepo.available_version(copy))
+
+        dir.create(copy)
+
+        are_equal(Monorepo.copy_state(copy), "corrupt")
+
+        DrogonSupport.git(["init", "--quiet", "-b", "main"], copy)
+
+        are_equal(Monorepo.copy_state(copy), "valid")
+        is_null(Monorepo.available_version(copy))
+
+        var sha = DrogonSupport.commit(data, {"README.md": "x\n"}, "A")
+
+        are_equal(Monorepo.available_version(copy), sha)
+        are_equal(Monorepo.available_ref(), "refs/dracarys/available")
+
+        TestSupport.discard("automations-copy")
+    }
+
+    describe a_manifest_of_the_contract_has_no_problem {
+        are_equal(AutomationContract.manifest_problems("extract-orders", CatalogCase.manifest()), [])
+        are_equal(AutomationContract.profile_problems(CatalogCase.profile()), [])
+    }
+
+    describe the_reference_index_manifests_and_profiles_follow_the_contract {
+        var root = fs.join(TestSupport.agents_root(), "..", "tests", "test-monorepo")
+        var index = json.parse(fs.read(fs.join(root, "dracarys.json")))
+
+        are_equal(AutomationContract.index_problems(index), [])
+        are_equal(index.automations.keys(), ["extract-orders", "extract-orders-audit", "extract-orders-winforms"])
+        are_equal(index.profiles.keys(), ["linux-dotnet10-x64", "linux-dotnet8-arm64", "linux-dotnet8-x64", "windows-dotnet-framework-48-x86", "windows-dotnet8-x64"])
+
+        for (var id in index.automations.keys()) {
+            var path = index.automations.get(id)
+
+            are_equal(AutomationContract.automation_entry_problems(id, path), [])
+            are_equal(AutomationContract.manifest_problems(id, json.parse(fs.read(fs.join(root, path)))), [])
+        }
+
+        for (var id in index.profiles.keys()) {
+            var path = index.profiles.get(id)
+
+            are_equal(AutomationContract.profile_entry_problems(id, path), [])
+            are_equal(AutomationContract.profile_problems(json.parse(fs.read(fs.join(root, path)))), [])
+        }
+    }
+
+    describe an_index_must_have_exactly_automations_and_profiles_as_objects {
+        are_equal(AutomationContract.index_file(), "dracarys.json")
+        are_equal(AutomationContract.index_problems({automations: {}, profiles: {}}), [])
+        are_equal(AutomationContract.index_problems(null), ["not a JSON object"])
+        are_equal(AutomationContract.index_problems(["automations"]), ["not a JSON object"])
+        are_equal(AutomationContract.index_problems({automations: {}}), ["missing field profiles"])
+        are_equal(AutomationContract.index_problems({automations: {}, profiles: {}, version: 1}), ["unknown field version"])
+        are_equal(AutomationContract.index_problems({automations: ["a"], profiles: "p"}), [
+            "automations must be an object of automation ids and manifest paths",
+            "profiles must be an object of profile ids and profile paths"
+        ])
+    }
+
+    describe index_problem_names_the_index_and_the_version {
+        are_equal(AutomationContract.index_problem(DrogonSupport.index([], []), "a1"), "")
+        are_equal(AutomationContract.index_problem(null, "a1"), "dracarys.json is not in version a1")
+        are_equal(AutomationContract.index_problem("{not json", "a1"), "dracarys.json: not a JSON object")
+        are_equal(AutomationContract.index_problem("{}", "a1"), "dracarys.json: missing field automations; missing field profiles")
+    }
+
+    describe an_automation_may_live_in_any_folder_of_the_monorepo {
+        for (var path in ["automations/extract-orders/dracarys.json", "tools/nightly/extract-orders/dracarys.json", "x/dracarys.json"]) {
+            is_true(AutomationContract.is_manifest_path(path))
+        }
+
+        for (var path in ["dracarys.json", "automations/extract-orders/manifest.json", "automations/extract-orders", "/abs/dracarys.json", "../x/dracarys.json", "a/../x/dracarys.json", "a\\x\\dracarys.json", "./x/dracarys.json", "a//dracarys.json", "C:/x/dracarys.json"]) {
+            is_false(AutomationContract.is_manifest_path(path))
+        }
+
+        is_false(AutomationContract.is_manifest_path(7))
+        is_false(AutomationContract.is_manifest_path(null))
+        are_equal(AutomationContract.manifest_folder("automations/extract-orders/dracarys.json"), "automations/extract-orders")
+        are_equal(AutomationContract.manifest_folder("tools/nightly/extract-orders/dracarys.json"), "tools/nightly/extract-orders")
+        are_equal(AutomationContract.manifest_folder("x/dracarys.json"), "x")
+    }
+
+    describe a_profile_may_live_in_any_json_file_of_the_monorepo {
+        is_true(AutomationContract.is_profile_path("profiles/linux-dotnet8-x64.json"))
+        is_true(AutomationContract.is_profile_path("platform/linux.json"))
+        is_true(AutomationContract.is_profile_path("linux.json"))
+        is_false(AutomationContract.is_profile_path("profiles/linux"))
+        is_false(AutomationContract.is_profile_path("../linux.json"))
+        is_false(AutomationContract.is_profile_path(["linux.json"]))
+    }
+
+    describe an_invalid_index_entry_is_named_by_its_problems {
+        are_equal(AutomationContract.automation_entry_problems("extract-orders", "automations/extract-orders/dracarys.json"), [])
+        are_equal(AutomationContract.automation_entry_problems("Extract", "automations/x/dracarys.json"), ["the id must have lowercase letters, digits and hyphens"])
+        are_equal(AutomationContract.automation_entry_problems("extract-orders", "automations/extract-orders"), ["the path must be a dracarys.json file inside a folder of the monorepo, relative, with / as separator"])
+        are_equal(AutomationContract.profile_entry_problems("linux-dotnet8-x64", "profiles/linux-dotnet8-x64.json"), [])
+        are_equal(AutomationContract.profile_entry_problems("linux dotnet", 3), [
+            "the id must have letters, digits, dots, underscores and hyphens",
+            "the path must be a .json file inside the monorepo, relative, with / as separator"
+        ])
+        are_equal(AutomationContract.profile_paths({automations: {}, profiles: {"linux": "p/linux.json", "bad id": "p/x.json", "windows": "../w.json"}}), {linux: "p/linux.json"})
+    }
+
+    describe locate_finds_the_folder_and_the_profiles_through_the_index {
+        var index = json.stringify({automations: {"extract-orders": "tools/nightly/extract-orders/dracarys.json", "broken": "broken"}, profiles: {"linux-test": "platform/linux.json", "../x": "x.json"}})
+        var found = AutomationContract.locate(index, "extract-orders", "a1")
+
+        are_equal(found, {ok: true, code: "", message: "", manifest: "tools/nightly/extract-orders/dracarys.json", folder: "tools/nightly/extract-orders", profiles: {"linux-test": "platform/linux.json"}})
+        are_equal(AutomationContract.locate(index, "other", "a1").code, "AUTOMATION_UNKNOWN")
+        are_equal(AutomationContract.locate(index, "other", "a1").message, "automation other is not in version a1")
+        are_equal(AutomationContract.locate(index, "broken", "a1").code, "INVALID_MANIFEST")
+        are_equal(AutomationContract.locate(index, "broken", "a1").message, "dracarys.json: automation broken: the path must be a dracarys.json file inside a folder of the monorepo, relative, with / as separator")
+        are_equal(AutomationContract.locate(null, "extract-orders", "a1").message, "dracarys.json is not in version a1")
+        are_equal(AutomationContract.locate(null, "extract-orders", "a1").code, "INVALID_MANIFEST")
+        are_equal(AutomationContract.locate("[]", "extract-orders", "a1").message, "dracarys.json: not a JSON object")
+        is_false(AutomationContract.locate("[]", "extract-orders", "a1").ok)
+    }
+
+    describe a_manifest_with_missing_or_unknown_fields_is_rejected {
+        var manifest = CatalogCase.manifest()
+        var partial = {id: "extract-orders", kind: "console", profile: "p", project: "a.csproj", arguments: [], extra: 1}
+
+        are_equal(AutomationContract.manifest_problems("extract-orders", partial), ["missing field result", "unknown field extra"])
+        are_equal(AutomationContract.manifest_problems("extract-orders", null), ["not a JSON object"])
+        are_equal(AutomationContract.manifest_problems("extract-orders", [1]), ["not a JSON object"])
+        are_equal(AutomationContract.manifest_problems("other", manifest), ["id must be the automation id listed in dracarys.json"])
+        are_equal(AutomationContract.manifest_problems("extract-orders", manifest with { id: 7 }), ["id must be the automation id listed in dracarys.json"])
+    }
+
+    describe each_manifest_value_outside_the_contract_is_rejected {
+        var manifest = CatalogCase.manifest()
+
+        are_equal(AutomationContract.manifest_problems("extract-orders", manifest with { kind: "service" }), ["kind must be console or winforms"])
+        are_equal(AutomationContract.manifest_problems("extract-orders", manifest with { profile: "../x" }), ["profile must be a profile identifier"])
+        are_equal(AutomationContract.manifest_problems("extract-orders", manifest with { arguments: ["a", 1] }), ["arguments must be an array of strings"])
+        are_equal(AutomationContract.manifest_problems("extract-orders", manifest with { result: "stdout" }), ["result must be file"])
+
+        for (var project in ["", "/abs/a.csproj", "../a.csproj", "src/../a.csproj", "src\\a.csproj", "./a.csproj", "src//a.csproj", "C:/a.csproj"]) {
+            are_equal(AutomationContract.manifest_problems("extract-orders", manifest with { project: project }), ["project must be a relative path inside the automation folder, with / as separator"])
+        }
+
+        are_equal(AutomationContract.manifest_problems("extract-orders", manifest with { project: "src/extract-orders.csproj" }), [])
+    }
+
+    describe each_profile_value_outside_the_contract_is_rejected {
+        var profile = CatalogCase.profile()
+
+        are_equal(AutomationContract.profile_problems(profile with { os: "macos" }), ["os must be linux or windows"])
+        are_equal(AutomationContract.profile_problems(profile with { os_version: " " }), ["os_version must be a non-empty string"])
+        are_equal(AutomationContract.profile_problems(profile with { architecture: "amd64" }), ["architecture must be x64, x86 or arm64"])
+        are_equal(AutomationContract.profile_problems(profile with { runtime: "Microsoft.NETCore.App 8" }), ["runtime must be a framework name and its major.minor version"])
+        are_equal(AutomationContract.profile_problems(profile with { sdk: "8.0" }), ["sdk must be a version major.minor.patch"])
+        are_equal(AutomationContract.profile_problems(profile with { build_tool: "make" }), ["build_tool must be dotnet or msbuild"])
+        are_equal(AutomationContract.profile_problems(profile with { requires_desktop: "false" }), ["requires_desktop must be a boolean"])
+        are_equal(AutomationContract.profile_problems(profile with { dependencies: "none" }), ["dependencies must be an array of strings"])
+        are_equal(AutomationContract.profile_problems({os: "linux"}), ["missing field os_version", "missing field architecture", "missing field runtime", "missing field sdk", "missing field build_tool", "missing field requires_desktop", "missing field dependencies"])
+        are_equal(AutomationContract.profile_problems(profile with { runtime: ".NETFramework 4.8" }), [])
+    }
+
+    describe plan_enables_only_the_listed_automations_with_an_enabled_profile {
+        var index = DrogonSupport.index(["extract-orders", "extract-orders-audit", "winforms"], ["linux-dotnet8-x64", "windows-x"])
+        var files = [
+            {path: "profiles/linux-dotnet8-x64.json", text: json.stringify(CatalogCase.profile())},
+            {path: "profiles/windows-x.json", text: json.stringify(CatalogCase.profile() with { os: "windows" })},
+            {path: "automations/extract-orders/dracarys.json", text: DrogonSupport.manifest("extract-orders", "linux-dotnet8-x64")},
+            {path: "automations/extract-orders-audit/dracarys.json", text: DrogonSupport.manifest("extract-orders-audit", "linux-dotnet8-x64")},
+            {path: "automations/winforms/dracarys.json", text: DrogonSupport.manifest("winforms", "windows-x")}
+        ]
+        var plan = Catalog.plan("a1", CatalogCase.source(index, files), ["extract-orders", "winforms"], ["linux-dotnet8-x64"])
+
+        are_equal(plan.commit, "a1")
+        is_true(plan.loadable)
+        are_equal(plan.profiles.map((row) -> {id: row.id, enabled: row.enabled}), [{id: "linux-dotnet8-x64", enabled: true}, {id: "windows-x", enabled: false}])
+        are_equal(plan.automations.map((row) -> {id: row.id, enabled: row.enabled, path: row.path, source_version: row.source_version}), [
+            {id: "extract-orders", enabled: true, path: "automations/extract-orders", source_version: "a1"},
+            {id: "extract-orders-audit", enabled: false, path: "automations/extract-orders-audit", source_version: "a1"},
+            {id: "winforms", enabled: false, path: "automations/winforms", source_version: "a1"}
+        ])
+        are_equal(plan.problems, [])
+    }
+
+    describe plan_leaves_out_rejected_files_and_reports_unknown_enabled_ids {
+        var index = DrogonSupport.index(["broken", "extract-orders"], ["linux-dotnet8-x64"])
+        var files = [
+            {path: "profiles/linux-dotnet8-x64.json", text: "{not json"},
+            {path: "automations/extract-orders/dracarys.json", text: DrogonSupport.manifest("extract-orders", "linux-dotnet8-x64")},
+            {path: "automations/broken/dracarys.json", text: json.stringify({id: "broken"})}
+        ]
+        var plan = Catalog.plan("b2", CatalogCase.source(index, files), ["extract-orders", "missing-one"], ["linux-dotnet8-x64"])
+
+        is_true(plan.loadable)
+        are_equal(plan.profiles, [])
+        are_equal(plan.automations.map((row) -> {id: row.id, enabled: row.enabled}), [{id: "extract-orders", enabled: false}])
+        are_equal(plan.problems, [
+            "profiles/linux-dotnet8-x64.json: not a JSON object",
+            "automations/broken/dracarys.json: missing field kind; missing field profile; missing field project; missing field arguments; missing field result",
+            "automations/extract-orders/dracarys.json: profile linux-dotnet8-x64 is not in the catalog",
+            "DROGON_ENABLED_AUTOMATIONS: missing-one is not in the catalog",
+            "DROGON_ENABLED_PROFILES: linux-dotnet8-x64 is not in the catalog"
+        ])
+    }
+
+    describe plan_without_an_index_or_with_an_invalid_one_is_refused {
+        var files = [{path: "automations/extract-orders/dracarys.json", text: DrogonSupport.manifest("extract-orders", "linux-dotnet8-x64")}]
+        var cases = [
+            {index: null, problem: "dracarys.json is not in version c3"},
+            {index: "{not json", problem: "dracarys.json: not a JSON object"},
+            {index: "[]", problem: "dracarys.json: not a JSON object"},
+            {index: json.stringify({automations: {}}), problem: "dracarys.json: missing field profiles"},
+            {index: json.stringify({automations: {}, profiles: {}, extra: true}), problem: "dracarys.json: unknown field extra"},
+            {index: json.stringify({automations: [], profiles: {}}), problem: "dracarys.json: automations must be an object of automation ids and manifest paths"}
+        ]
+
+        for (var item in cases) {
+            var plan = Catalog.plan("c3", CatalogCase.source(item.index, files), ["extract-orders"], ["linux-dotnet8-x64"])
+
+            are_equal(plan, {commit: "c3", loadable: false, profiles: [], automations: [], problems: [item.problem]})
+        }
+
+        are_equal(Catalog.plan("c3", {files: files}, [], []).problems, ["dracarys.json is not in version c3"])
+    }
+
+    describe plan_leaves_out_only_the_automation_whose_manifest_diverges_or_is_missing {
+        var index = json.stringify({
+            automations: {
+                "extract-orders": "automations/extract-orders/dracarys.json",
+                "renamed": "automations/extract-orders-audit/dracarys.json",
+                "missing": "automations/missing/dracarys.json",
+                "Bad": "automations/bad/dracarys.json",
+                "folder-only": "automations/folder-only"
+            },
+            profiles: {"linux-dotnet8-x64": "profiles/linux-dotnet8-x64.json", "gone": "profiles/gone.json", "up": "../up.json"}
+        })
+        var files = [
+            {path: "profiles/linux-dotnet8-x64.json", text: json.stringify(CatalogCase.profile())},
+            {path: "automations/extract-orders/dracarys.json", text: DrogonSupport.manifest("extract-orders", "linux-dotnet8-x64")},
+            {path: "automations/extract-orders-audit/dracarys.json", text: DrogonSupport.manifest("extract-orders-audit", "linux-dotnet8-x64")}
+        ]
+        var plan = Catalog.plan("d4", CatalogCase.source(index, files), ["extract-orders"], ["linux-dotnet8-x64"])
+
+        is_true(plan.loadable)
+        are_equal(plan.profiles.map((row) -> row.id), ["linux-dotnet8-x64"])
+        are_equal(plan.automations.map((row) -> {id: row.id, enabled: row.enabled}), [{id: "extract-orders", enabled: true}])
+        are_equal(plan.problems, [
+            "profiles/gone.json: listed in dracarys.json but not in the commit",
+            "dracarys.json: profile up: the path must be a .json file inside the monorepo, relative, with / as separator",
+            "dracarys.json: automation Bad: the id must have lowercase letters, digits and hyphens",
+            "dracarys.json: automation folder-only: the path must be a dracarys.json file inside a folder of the monorepo, relative, with / as separator",
+            "automations/missing/dracarys.json: listed in dracarys.json but not in the commit",
+            "automations/extract-orders-audit/dracarys.json: id must be the automation id listed in dracarys.json"
+        ])
+    }
+
+    describe plan_takes_an_automation_outside_automations_with_its_manifest_folder {
+        var index = json.stringify({automations: {"extract-orders": "tools/nightly/extract-orders/dracarys.json"}, profiles: {"linux-test": "platform/linux.json"}})
+        var files = [
+            {path: "platform/linux.json", text: json.stringify(CatalogCase.profile())},
+            {path: "tools/nightly/extract-orders/dracarys.json", text: DrogonSupport.manifest("extract-orders", "linux-test")}
+        ]
+        var plan = Catalog.plan("e5", CatalogCase.source(index, files), ["extract-orders"], ["linux-test"])
+
+        are_equal(plan.problems, [])
+        are_equal(plan.profiles.map((row) -> {id: row.id, enabled: row.enabled}), [{id: "linux-test", enabled: true}])
+        are_equal(plan.automations.map((row) -> {id: row.id, path: row.path, enabled: row.enabled}), [{id: "extract-orders", path: "tools/nightly/extract-orders", enabled: true}])
+    }
+
+    describe f05_t01_load_reads_the_available_commit_and_records_the_catalog {
+        var data = TestSupport.temp_dir("automations-load")
+        var sha = DrogonSupport.monorepo(data, DrogonSupport.files("x64"))
+        var copy = Monorepo.copy_dir(data)
+
+        DrogonSupport.reset()
+
+        are_equal(Catalog.commit(), "")
+        are_equal(Catalog.read(copy, sha).index, DrogonSupport.index(["extract-orders", "extract-orders-audit"], ["linux-test", "linux-dotnet8-x64", "linux-dotnet8-arm64"]))
+        are_equal(Catalog.read(copy, sha).files.map((file) -> file.path), [
+            "automations/extract-orders-audit/dracarys.json",
+            "automations/extract-orders/dracarys.json",
+            "profiles/linux-dotnet8-arm64.json",
+            "profiles/linux-dotnet8-x64.json",
+            "profiles/linux-test.json"
+        ])
+
+        var plan = Catalog.load(copy, sha, ["extract-orders"], ["linux-test", "linux-dotnet8-x64"], "2026-12-03T13:00:00Z")
+
+        are_equal(plan.problems, [])
+        are_equal(CatalogCase.catalog(), {commit_sha: sha, loaded_at: "2026-12-03T13:00:00Z"})
+        are_equal(Catalog.commit(), sha)
+        are_equal(CatalogCase.automations(), [
+            {id: "extract-orders", profile_id: "linux-test", kind: "console", path: "automations/extract-orders", enabled: 1, source_version: sha},
+            {id: "extract-orders-audit", profile_id: "linux-test", kind: "console", path: "automations/extract-orders-audit", enabled: 0, source_version: sha}
+        ])
+        are_equal(CatalogCase.profiles().map((row) -> {id: row.id, enabled: row.enabled, requires_desktop: row.requires_desktop}), [
+            {id: "linux-dotnet8-arm64", enabled: 0, requires_desktop: 0},
+            {id: "linux-dotnet8-x64", enabled: 1, requires_desktop: 0},
+            {id: "linux-test", enabled: 1, requires_desktop: 0}
+        ])
+        are_equal(Catalog.enabled_automations(), ["extract-orders"])
+        are_equal(Catalog.profile("linux-dotnet8-x64").architecture, "x64")
+        is_null(Catalog.profile("missing"))
+        are_equal(Sqlite.queryValue("SELECT manifest FROM automation WHERE id = 'extract-orders'").project, "extract-orders.csproj")
+        are_equal(Catalog.describe(plan), "catalog loaded from ${sha}: 2 automation(s), 3 profile(s); enabled: extract-orders")
+
+        TestSupport.discard("automations-load")
+    }
+
+    describe a_new_commit_replaces_the_catalog_and_removes_what_left_it {
+        var data = TestSupport.temp_dir("automations-reload")
+        var a = DrogonSupport.monorepo(data, DrogonSupport.files("x64"))
+        var copy = Monorepo.copy_dir(data)
+
+        DrogonSupport.reset()
+        Catalog.load(copy, a, ["extract-orders", "extract-orders-audit"], ["linux-test"], "2026-12-03T13:00:00Z")
+
+        DrogonSupport.git(["rm", "--quiet", "-r", "automations/extract-orders-audit", "profiles/linux-dotnet8-arm64.json"], copy)
+
+        var b = DrogonSupport.commit(data, {
+            "dracarys.json": DrogonSupport.index(["extract-orders"], ["linux-test", "linux-dotnet8-x64"]),
+            "automations/extract-orders/dracarys.json": DrogonSupport.manifest("extract-orders", "linux-dotnet8-x64")
+        }, "B")
+        var plan = Catalog.load(copy, b, ["extract-orders", "extract-orders-audit"], ["linux-test"], "2026-12-03T14:00:00Z")
+
+        are_equal(plan.problems, ["DROGON_ENABLED_AUTOMATIONS: extract-orders-audit is not in the catalog"])
+        are_equal(CatalogCase.catalog(), {commit_sha: b, loaded_at: "2026-12-03T14:00:00Z"})
+        are_equal(CatalogCase.automations().map((row) -> {id: row.id, profile_id: row.profile_id, enabled: row.enabled, source_version: row.source_version}), [
+            {id: "extract-orders", profile_id: "linux-dotnet8-x64", enabled: 0, source_version: b}
+        ])
+        are_equal(CatalogCase.profiles().map((row) -> row.id), ["linux-dotnet8-x64", "linux-test"])
+
+        TestSupport.discard("automations-reload")
+    }
+    describe read_takes_only_what_the_index_lists {
+        var data = TestSupport.temp_dir("automations-unlisted")
+        var files = DrogonSupport.files("x64") with {
+            "automations/unlisted/dracarys.json": DrogonSupport.manifest("unlisted", "linux-test"),
+            "profiles/unlisted.json": DrogonSupport.profile("linux", "x64", "Microsoft.NETCore.App 8.0", "8.0.100"),
+            "tools/nightly/extract-orders-nightly/dracarys.json": DrogonSupport.manifest("extract-orders-nightly", "linux-test")
+        }
+        var index = json.stringify({
+            automations: {
+                "extract-orders": "automations/extract-orders/dracarys.json",
+                "extract-orders-nightly": "tools/nightly/extract-orders-nightly/dracarys.json",
+                "missing": "automations/missing/dracarys.json"
+            },
+            profiles: {"linux-test": "profiles/linux-test.json"}
+        })
+        var sha = DrogonSupport.monorepo(data, files with { "dracarys.json": index })
+        var copy = Monorepo.copy_dir(data)
+
+        DrogonSupport.reset()
+
+        are_equal(Catalog.read(copy, sha).files.map((file) -> file.path), [
+            "automations/extract-orders/dracarys.json",
+            "profiles/linux-test.json",
+            "tools/nightly/extract-orders-nightly/dracarys.json"
+        ])
+
+        var plan = Catalog.load(copy, sha, ["extract-orders", "extract-orders-nightly"], ["linux-test"], "2026-12-03T13:00:00Z")
+
+        are_equal(plan.problems, ["automations/missing/dracarys.json: listed in dracarys.json but not in the commit"])
+        are_equal(CatalogCase.automations().map((row) -> {id: row.id, path: row.path, enabled: row.enabled}), [
+            {id: "extract-orders", path: "automations/extract-orders", enabled: 1},
+            {id: "extract-orders-nightly", path: "tools/nightly/extract-orders-nightly", enabled: 1}
+        ])
+        are_equal(CatalogCase.profiles().map((row) -> row.id), ["linux-test"])
+
+        TestSupport.discard("automations-unlisted")
+    }
+
+    describe a_commit_without_a_valid_index_keeps_the_previous_catalog {
+        var data = TestSupport.temp_dir("automations-no-index")
+        var a = DrogonSupport.monorepo(data, DrogonSupport.files("x64"))
+        var copy = Monorepo.copy_dir(data)
+
+        DrogonSupport.reset()
+        Catalog.load(copy, a, ["extract-orders"], ["linux-test"], "2026-12-03T13:00:00Z")
+
+        var invalid = DrogonSupport.commit(data, {"dracarys.json": "{\"automations\": {}}"}, "B")
+        var refused = Catalog.load(copy, invalid, ["extract-orders"], ["linux-test"], "2026-12-03T14:00:00Z")
+
+        is_false(refused.loadable)
+        are_equal(refused.problems, ["dracarys.json: missing field profiles"])
+
+        DrogonSupport.git(["rm", "--quiet", "dracarys.json"], copy)
+
+        var missing = DrogonSupport.commit(data, {}, "C")
+
+        are_equal(Catalog.read(copy, missing), {index: null, files: []})
+        are_equal(Catalog.load(copy, missing, ["extract-orders"], ["linux-test"], "2026-12-03T15:00:00Z").problems, ["dracarys.json is not in version ${missing}"])
+        are_equal(CatalogCase.catalog(), {commit_sha: a, loaded_at: "2026-12-03T13:00:00Z"})
+        are_equal(CatalogCase.automations().map((row) -> {id: row.id, enabled: row.enabled, source_version: row.source_version}), [
+            {id: "extract-orders", enabled: 1, source_version: a},
+            {id: "extract-orders-audit", enabled: 0, source_version: a}
+        ])
+        are_equal(Catalog.enabled_automations(), ["extract-orders"])
+
+        TestSupport.discard("automations-no-index")
+    }
+
+    describe without_any_valid_index_there_is_no_catalog {
+        var data = TestSupport.temp_dir("automations-never")
+        var sha = DrogonSupport.monorepo(data, DrogonSupport.files("x64") with { "dracarys.json": "not json" })
+
+        DrogonSupport.reset()
+
+        var plan = Catalog.load(Monorepo.copy_dir(data), sha, ["extract-orders"], ["linux-test"], "2026-12-03T13:00:00Z")
+
+        are_equal(plan.problems, ["dracarys.json: not a JSON object"])
+        are_equal(Catalog.commit(), "")
+        is_null(CatalogCase.catalog())
+        are_equal(CatalogCase.automations(), [])
+        are_equal(CatalogCase.profiles(), [])
+
+        TestSupport.discard("automations-never")
+    }
+}

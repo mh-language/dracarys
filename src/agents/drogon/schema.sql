@@ -22,7 +22,8 @@
 --   The relations live in the column names (<table>_id).
 -- - The names and values of command follow doc/openapi.yaml (Execution schema).
 
--- Execution profiles read from profiles/<id>.json in the available version.
+-- Execution profiles listed in the index (dracarys.json at the monorepo root)
+-- of the available version; id is the key of the profile in the index.
 CREATE TABLE IF NOT EXISTS profile (
     id               TEXT PRIMARY KEY,
     os               TEXT NOT NULL,                  -- linux or windows
@@ -35,20 +36,22 @@ CREATE TABLE IF NOT EXISTS profile (
     enabled          INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1))
 );
 
--- Automations read from automations/<id>/dracarys.json in the available version.
+-- Automations listed in the index of the available version, read from the
+-- manifest (dracarys.json) at the path the index gives.
 -- enabled comes from DROGON_ENABLED_AUTOMATIONS and DROGON_ENABLED_PROFILES.
 CREATE TABLE IF NOT EXISTS automation (
     id             TEXT PRIMARY KEY,
     profile_id     TEXT NOT NULL,
     kind           TEXT NOT NULL,                    -- console or winforms
-    path           TEXT NOT NULL,                    -- automations/<id> in the monorepo
+    path           TEXT NOT NULL,                    -- folder of the manifest in the monorepo
     manifest       JSON NOT NULL CHECK (json_type(manifest) IS 'object'),
     enabled        INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
     source_version TEXT NOT NULL                     -- commit the manifest was read from
 );
 
 -- A single row: the commit of the loaded catalog. Without it, the API answers
--- 503 CATALOG_UNAVAILABLE. The column is called commit_sha because COMMIT is
+-- 503 CATALOG_UNAVAILABLE. A commit without a valid index never gets here: the
+-- previous catalog stays. The column is called commit_sha because COMMIT is
 -- an SQLite reserved word.
 CREATE TABLE IF NOT EXISTS catalog (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
@@ -93,13 +96,13 @@ CREATE TABLE IF NOT EXISTS command (
 
     -- Output. result follows ExecutionResult from the OpenAPI (summary,
     -- exit_code, data, failure {code, message}, issue_url).
-    -- schedule_key = <automation>@<YYYY-MM-DDTHH:MM local>, only on scheduled ones.
     result               JSON,
     failure_class        TEXT,
-    schedule_key         TEXT,
 
     CONSTRAINT command_operation CHECK (operation IN ('executions', 'validations')),
-    CONSTRAINT command_origin CHECK (origin IN ('manual', 'scheduled', 'validation')),
+    -- manual comes from POST /v1/executions and validation from POST
+    -- /v1/internal/validations: Drogon has no schedule of its own.
+    CONSTRAINT command_origin CHECK (origin IN ('manual', 'validation')),
     CONSTRAINT command_origin_of_operation CHECK ((operation = 'validations') = (origin = 'validation')),
     CONSTRAINT command_status CHECK (status IN ('pending', 'running', 'succeeded', 'failed')),
     CONSTRAINT command_parameters CHECK (json_type(parameters) IS 'object'),
@@ -112,7 +115,6 @@ CREATE TABLE IF NOT EXISTS command (
     CONSTRAINT command_validation CHECK (origin <> 'validation' OR (candidate_version_id IS NOT NULL AND profile_id IS NOT NULL AND issue_number IS NOT NULL)),
     CONSTRAINT command_issue CHECK (issue_number IS NULL OR issue_number >= 1),
     CONSTRAINT command_failure_class CHECK (failure_class IS NULL OR (status = 'failed' AND failure_class IN ('transient', 'fixable', 'no_action'))),
-    CONSTRAINT command_schedule CHECK ((origin = 'scheduled') = (schedule_key IS NOT NULL)),
     CONSTRAINT command_dates CHECK (
         created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z'
         AND (started_at IS NULL OR started_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z')
@@ -132,9 +134,6 @@ CREATE INDEX IF NOT EXISTS command_deadline ON command (status, reserved_until);
 -- Idempotency per operation (F02-T05). NULLs are distinct: commands without
 -- a key do not conflict.
 CREATE UNIQUE INDEX IF NOT EXISTS command_idempotency ON command (operation, idempotency_key);
-
--- One command per scheduled trigger: INSERT ... ON CONFLICT(schedule_key) DO NOTHING (F06-T03).
-CREATE UNIQUE INDEX IF NOT EXISTS command_schedule_key ON command (schedule_key);
 
 -- Attempts of each command. The open attempt has no outcome; the one of an
 -- orphaned command becomes interrupted.

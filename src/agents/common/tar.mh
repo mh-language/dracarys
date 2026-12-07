@@ -1,0 +1,40 @@
+// Tar: tar files in one place for every caller (Git.materialize_paths, the
+// candidates of Drogon's validation, F05-T03, and the tests that build them).
+//
+// - The archive is always a file (git archive -o <file>.tar, or a candidate
+//   tar), never a pipe.
+// - Only the flags common to GNU tar and bsdtar: -x -f <file> -C <dir> and
+//   -c -f <file>.
+// - The executable is chosen in program() alone: bsdtar, and tar on Windows,
+//   whose tar.exe is bsdtar (there is no bsdtar.exe). GNU tar is not used: under
+//   Rosetta (an amd64 image on arm64) it cannot create nested folders (openat2:
+//   Function not implemented), and bsdtar can (user's decision of 2026-12-06).
+//   macOS has /usr/bin/bsdtar, so the host tests run the same program as the image.
+import {Shell, ShellOptions} from "shell.mh"
+
+export tool Tar {
+    // The tar executable of this host.
+    program(): string -> self.program_for(os.platform())
+
+    // Pure rule of program().
+    program_for(platform: string): string -> if (platform == "windows") "tar" else "bsdtar"
+
+    extract_argv(file: string, target: string): string[] -> [self.program(), "-x", "-f", file, "-C", target]
+
+    create_argv(file: string, paths: string[]): string[] -> [self.program(), "-c", "-f", file, "--", ...paths]
+
+    // Extracts the tar file into target (created when missing). Throws on failure.
+    extract(file: string, target: string, options: ShellOptions): bool {
+        dir.create(target)
+        Shell.must_run(self.extract_argv(file, target), options)
+
+        return true
+    }
+
+    // Writes the tar file with the paths, relative to options.cwd. Throws on failure.
+    create(file: string, paths: string[], options: ShellOptions): bool {
+        Shell.must_run(self.create_argv(file, paths), options)
+
+        return true
+    }
+}

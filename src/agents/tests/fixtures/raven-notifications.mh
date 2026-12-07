@@ -1,0 +1,23 @@
+// Fixture of the E2E of the notifications (Phase 07). It runs inside the
+// raven-a2a-drogon service, which carries RAVEN_DB:
+//
+//     docker compose -f src/tests/e2e/compose.test.yml exec -T raven-a2a-drogon \
+//         mhl run /opt/dracarys/agents/tests/fixtures/raven-notifications.mh \
+//         --env-file /dev/null --state-dir /tmp/raven-notifications
+//
+// It opens the Three-Eyed Raven's database and prints one line,
+// "raven: <json>", with every notification received and every link between an
+// issue and an execution.
+import {Sqlite} from "../../common/db.mh"
+import {RavenNotifications} from "../../raven/lib/notifications.mh"
+
+/// Prints the Raven's notifications and issue links (E2E only).
+workflow RavenNotificationsDump {
+    step Print {
+        RavenNotifications.open()
+
+        var notifications = Sqlite.query("SELECT notification_id, sender, operation, payload, status, response, received_at FROM notification ORDER BY received_at, notification_id")
+
+        log("raven: ${json.stringify({notifications: notifications, links: RavenNotifications.links()})}")
+    }
+}

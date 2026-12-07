@@ -1,0 +1,219 @@
+// Tests of versions.mh (F05-E02, F05-T03): the pinning rule and the
+// materialization of a commit or a candidate in the command's work directory.
+import {Versions} from "../lib/versions.mh"
+import {Monorepo} from "../../common/automations.mh"
+import {TestSupport} from "../../tests/support.mh"
+import {DrogonSupport} from "../../tests/drogon-support.mh"
+
+test versions {
+    describe a_pinned_version_stays_and_the_rest_follows_the_origin {
+        var manual = {id: "c1", origin: "manual", executed_version: null, candidate_version_id: null}
+        var validation = {id: "c2", origin: "validation", executed_version: null, candidate_version_id: "cand-7"}
+
+        are_equal(Versions.pin(manual, "abc123"), "abc123")
+        is_null(Versions.pin(manual, null))
+        are_equal(Versions.pin(manual with { executed_version: "old999" }, "abc123"), "old999")
+        are_equal(Versions.pin(manual with { executed_version: "old999" }, null), "old999")
+        are_equal(Versions.pin(validation, "abc123"), "cand-7")
+        are_equal(Versions.pin(validation, null), "cand-7")
+        are_equal(Versions.pin(validation with { executed_version: "cand-7" }, null), "cand-7")
+    }
+
+    describe ids_that_enter_paths_are_checked {
+        is_true(Versions.is_command_id("01938f2e-7a7b-7cc1-9d2e-1f2a3b4c5d6e"))
+        is_true(Versions.is_command_id("c1"))
+        is_false(Versions.is_command_id(""))
+        is_false(Versions.is_command_id("-c1"))
+        is_false(Versions.is_command_id("../c1"))
+        is_false(Versions.is_command_id("c 1"))
+        is_true(Versions.is_candidate_id("cand-7"))
+        is_false(Versions.is_candidate_id(""))
+        is_false(Versions.is_candidate_id(".."))
+        is_false(Versions.is_candidate_id("a/b"))
+        is_false(Versions.is_candidate_id("a\\b"))
+
+        var message = ""
+
+        try {
+            Versions.work_paths("/data", "../etc")
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("invalid command id"))
+    }
+
+    describe the_work_paths_live_under_the_command_folder {
+        var paths = Versions.work_paths("/data", "c1")
+
+        are_equal(paths, {root: "/data/work/c1", source: "/data/work/c1/source", build: "/data/work/c1/build", parameters: "/data/work/c1/parameters.json", result: "/data/work/c1/result.json"})
+        are_equal(Versions.candidate_file("/data", "cand-7"), "/data/candidates/cand-7.tar")
+        are_equal(Versions.automation_dir(paths, "automations/extract-orders"), "/data/work/c1/source/automations/extract-orders")
+        are_equal(Versions.automation_dir(paths, "tools/nightly/extract-orders"), "/data/work/c1/source/tools/nightly/extract-orders")
+    }
+
+    describe a_commit_materializes_only_the_index_the_automation_and_the_listed_profiles {
+        var data = TestSupport.temp_dir("drogon-versions")
+        var files = DrogonSupport.files(DrogonSupport.host_arch()) with { "profiles/unlisted.json": "{}\n" }
+        var sha = DrogonSupport.monorepo(data, files)
+        var command = {id: "c1", origin: "manual", automation_id: "extract-orders"}
+        var paths = Versions.work_paths(data, "c1")
+
+        fs.write(fs.join(paths.root, "stale.txt"), "left by an earlier process\n")
+
+        are_equal(Versions.materialize(data, command, sha, "60s"), {ok: true, code: "", message: ""})
+        are_equal(fs.read(fs.join(paths.source, "dracarys.json")), files.get("dracarys.json"))
+        are_equal(fs.read(fs.join(paths.source, "automations", "extract-orders", "Program.cs")), "// version A\n")
+        are_equal(dir.list(fs.join(paths.source, "profiles")).size(), 3)
+        is_true(fs.exists(fs.join(paths.source, "profiles", "linux-test.json")))
+        is_false(fs.exists(fs.join(paths.source, "profiles", "unlisted.json")))
+        is_false(dir.exists(fs.join(paths.source, "automations", "extract-orders-audit")))
+        is_false(fs.exists(fs.join(paths.source, "README.md")))
+        is_false(fs.exists(fs.join(paths.root, "stale.txt")))
+
+        TestSupport.discard("drogon-versions")
+    }
+
+    describe a_running_command_keeps_the_tree_of_its_version_when_the_available_moves {
+        var data = TestSupport.temp_dir("drogon-versions")
+        var first = DrogonSupport.monorepo(data, DrogonSupport.files(DrogonSupport.host_arch()))
+        var command = {id: "c1", origin: "manual", automation_id: "extract-orders"}
+        var paths = Versions.work_paths(data, "c1")
+
+        Versions.materialize(data, command, first, "60s")
+
+        var second = DrogonSupport.commit(data, {"automations/extract-orders/Program.cs": "// version B\n"}, "B")
+
+        are_not_equal(first, second)
+        are_equal(fs.read(fs.join(paths.source, "automations", "extract-orders", "Program.cs")), "// version A\n")
+
+        Versions.materialize(data, command, first, "60s")
+        are_equal(fs.read(fs.join(paths.source, "automations", "extract-orders", "Program.cs")), "// version A\n")
+
+        Versions.materialize(data, {id: "c2", origin: "manual", automation_id: "extract-orders"}, second, "60s")
+        are_equal(fs.read(fs.join(Versions.work_paths(data, "c2").source, "automations", "extract-orders", "Program.cs")), "// version B\n")
+
+        TestSupport.discard("drogon-versions")
+    }
+
+    describe an_automation_missing_from_the_version_is_unknown {
+        var data = TestSupport.temp_dir("drogon-versions")
+        var sha = DrogonSupport.monorepo(data, DrogonSupport.files(DrogonSupport.host_arch()))
+        var result = Versions.materialize(data, {id: "c1", origin: "manual", automation_id: "import-invoices"}, sha, "60s")
+
+        are_equal(result.code, "AUTOMATION_UNKNOWN")
+        are_equal(result.message, "automation import-invoices is not in version ${sha}")
+        is_false(result.ok)
+
+        TestSupport.discard("drogon-versions")
+    }
+
+    describe the_index_locates_an_automation_outside_automations {
+        var data = TestSupport.temp_dir("drogon-versions")
+        var index = json.stringify({automations: {"extract-orders": "tools/nightly/extract-orders/dracarys.json"}, profiles: {"linux-test": "platform/linux.json"}})
+        var sha = DrogonSupport.monorepo(data, {
+            "dracarys.json": index,
+            "tools/nightly/extract-orders/dracarys.json": DrogonSupport.manifest("extract-orders", "linux-test"),
+            "tools/nightly/extract-orders/Program.cs": "// nightly\n",
+            "tools/nightly/other/Program.cs": "// not this one\n",
+            "platform/linux.json": DrogonSupport.profile("linux", DrogonSupport.host_arch(), "Microsoft.NETCore.App 8.0", "8.0.100")
+        })
+        var paths = Versions.work_paths(data, "c1")
+
+        are_equal(Versions.materialize(data, {id: "c1", origin: "manual", automation_id: "extract-orders"}, sha, "60s"), {ok: true, code: "", message: ""})
+        are_equal(fs.read(fs.join(paths.source, "tools", "nightly", "extract-orders", "Program.cs")), "// nightly\n")
+        is_true(fs.exists(fs.join(paths.source, "platform", "linux.json")))
+        is_false(dir.exists(fs.join(paths.source, "tools", "nightly", "other")))
+
+        TestSupport.discard("drogon-versions")
+    }
+
+    describe an_automation_that_the_index_does_not_list_or_whose_folder_is_missing_is_unknown {
+        var data = TestSupport.temp_dir("drogon-versions")
+        var index = DrogonSupport.index(["extract-orders", "gone"], ["linux-test"])
+        var sha = DrogonSupport.monorepo(data, DrogonSupport.files(DrogonSupport.host_arch()) with { "dracarys.json": index })
+        var unlisted = Versions.materialize(data, {id: "c1", origin: "manual", automation_id: "extract-orders-audit"}, sha, "60s")
+        var gone = Versions.materialize(data, {id: "c2", origin: "manual", automation_id: "gone"}, sha, "60s")
+
+        are_equal(unlisted, {ok: false, code: "AUTOMATION_UNKNOWN", message: "automation extract-orders-audit is not in version ${sha}"})
+        are_equal(gone, {ok: false, code: "AUTOMATION_UNKNOWN", message: "automation gone is not in version ${sha}"})
+
+        TestSupport.discard("drogon-versions")
+    }
+
+    describe a_version_without_a_valid_index_breaks_the_contract {
+        var data = TestSupport.temp_dir("drogon-versions")
+        var invalid = DrogonSupport.monorepo(data, DrogonSupport.files(DrogonSupport.host_arch()) with { "dracarys.json": "{\"automations\": {}}" })
+        var command = {id: "c1", origin: "manual", automation_id: "extract-orders"}
+
+        are_equal(Versions.materialize(data, command, invalid, "60s"), {ok: false, code: "INVALID_MANIFEST", message: "dracarys.json: missing field profiles"})
+
+        DrogonSupport.git(["rm", "--quiet", "dracarys.json"], Monorepo.copy_dir(data))
+
+        var missing = DrogonSupport.commit(data, {}, "B")
+
+        are_equal(Versions.materialize(data, command, missing, "60s"), {ok: false, code: "INVALID_MANIFEST", message: "dracarys.json is not in version ${missing}"})
+
+        TestSupport.discard("drogon-versions")
+    }
+
+    describe a_version_that_cannot_be_read_is_unavailable {
+        var data = TestSupport.temp_dir("drogon-versions")
+
+        DrogonSupport.monorepo(data, DrogonSupport.files(DrogonSupport.host_arch()))
+
+        var result = Versions.materialize(data, {id: "c1", origin: "manual", automation_id: "extract-orders"}, "0123456789abcdef0123456789abcdef01234567", "60s")
+        var without_copy = Versions.materialize(fs.join(data, "nothing"), {id: "c1", origin: "manual", automation_id: "extract-orders"}, "0123456789abcdef0123456789abcdef01234567", "60s")
+
+        are_equal(result.code, "VERSION_UNAVAILABLE")
+        is_true(result.message.starts_with("version 0123456789abcdef0123456789abcdef01234567 could not be materialized: "))
+        are_equal(without_copy.code, "VERSION_UNAVAILABLE")
+
+        TestSupport.discard("drogon-versions")
+    }
+
+    describe a_validation_extracts_its_candidate {
+        var data = TestSupport.temp_dir("drogon-versions")
+        var command = {id: "c1", origin: "validation", automation_id: "extract-orders", candidate_version_id: "cand-7"}
+
+        DrogonSupport.monorepo(data, DrogonSupport.files(DrogonSupport.host_arch()))
+        dir.create(fs.join(data, "candidates"))
+        DrogonSupport.candidate_tar(data, Versions.candidate_file(data, "cand-7"))
+
+        are_equal(Versions.materialize(data, command, "cand-7", "60s"), {ok: true, code: "", message: ""})
+        is_true(fs.exists(fs.join(Versions.work_paths(data, "c1").source, "automations", "extract-orders", "dracarys.json")))
+
+        TestSupport.discard("drogon-versions")
+    }
+
+    describe a_missing_or_invalid_candidate_is_unavailable {
+        var data = TestSupport.temp_dir("drogon-versions")
+        var missing = Versions.materialize(data, {id: "c1", origin: "validation", automation_id: "extract-orders"}, "cand-8", "60s")
+        var invalid = Versions.materialize(data, {id: "c1", origin: "validation", automation_id: "extract-orders"}, "..", "60s")
+
+        dir.create(fs.join(data, "candidates"))
+        fs.write(Versions.candidate_file(data, "cand-9"), "not a tar\n")
+
+        var broken = Versions.materialize(data, {id: "c1", origin: "validation", automation_id: "extract-orders"}, "cand-9", "60s")
+
+        are_equal(missing, {ok: false, code: "VERSION_UNAVAILABLE", message: "candidate cand-8 not found"})
+        are_equal(invalid, {ok: false, code: "VERSION_UNAVAILABLE", message: "candidate .. not found"})
+        are_equal(broken.code, "VERSION_UNAVAILABLE")
+        is_true(broken.message.starts_with("version cand-9 could not be materialized: "))
+
+        TestSupport.discard("drogon-versions")
+    }
+
+    describe discard_removes_the_work_directory {
+        var data = TestSupport.temp_dir("drogon-versions")
+        var paths = Versions.work_paths(data, "c1")
+
+        fs.write(fs.join(paths.build, "out.dll"), "x")
+
+        is_true(Versions.discard(data, "c1"))
+        is_false(dir.exists(paths.root))
+        is_true(Versions.discard(data, "c1"))
+
+        TestSupport.discard("drogon-versions")
+    }
+}

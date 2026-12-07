@@ -1,5 +1,5 @@
-// Git: clone, fetch, update, SHAs, refs, materialization of a version and
-// push, on top of Shell.
+// Git: clone, fetch, update, SHAs, refs, reading and materialization of a
+// version and push, on top of Shell.
 //
 // - Every command with a remote resets the inherited credential helpers with an
 //   empty helper and only then sets the Dracarys helper, which reads the token from
@@ -16,6 +16,7 @@
 //   classifying) and GIT_TERMINAL_PROMPT=0 (no password prompt on the terminal). On
 //   Windows, the equivalent form is left to Phase 11.
 import {Shell, ShellResult} from "shell.mh"
+import {Tar} from "tar.mh"
 
 /// A working copy. credential is the NAME of the variable with the token ("" without
 /// credential). The commands' timeout comes from the timeout_variable variable; empty,
@@ -95,10 +96,16 @@ export tool Git {
         return true
     }
 
-    // Extracts the commit's tree into target, with git archive and tar -xf. The
-    // target is emptied first, so the step can run again.
-    materialize(repo: Repository, sha: string, target: string): bool {
+    // Extracts the commit's tree into target: git archive -o <target>.tar, then
+    // Tar.extract of the file. The target is emptied first, so the step can run again.
+    materialize(repo: Repository, sha: string, target: string): bool -> self.materialize_paths(repo, sha, [], target)
+
+    // Like materialize, limited to the given paths of the commit (the whole tree
+    // when paths is empty). Each path must exist in the commit, or git archive
+    // fails: entries() tells which ones do.
+    materialize_paths(repo: Repository, sha: string, paths: string[], target: string): bool {
         self.require_sha(sha)
+        self.require_paths(paths)
 
         var destination = self.absolute(self.without_trailing_slash(target))
 
@@ -110,12 +117,42 @@ export tool Git {
         dir.clear(destination)
 
         var archive = "${destination}.tar"
+        var selection = if (paths.is_empty()) [] else ["--", ...paths]
 
-        self.must_run_local(repo, ["archive", "--format=tar", "-o", archive, sha], "archive")
-        Shell.must_run(["tar", "-xf", archive, "-C", destination], {timeout: repo?.timeout ?? "", timeout_variable: repo?.timeout_variable ?? ""})
+        self.must_run_local(repo, ["archive", "--format=tar", "-o", archive, sha, ...selection], "archive")
+        Tar.extract(archive, destination, {timeout: repo?.timeout ?? "", timeout_variable: repo?.timeout_variable ?? ""})
         fs.delete(archive)
 
         return true
+    }
+
+    // The entries of the commit's tree among the given paths (git ls-tree
+    // --name-only): a path that does not exist in the commit is left out.
+    entries(repo: Repository, sha: string, paths: string[]): string[] {
+        self.require_sha(sha)
+        self.require_paths(paths)
+
+        var result = self.must_run_local(repo, ["ls-tree", "--name-only", sha, "--", ...paths], "ls-tree")
+
+        return self.lines(result.stdout)
+    }
+
+    // Every file of the commit under the given paths, at any depth (git ls-tree -r).
+    files(repo: Repository, sha: string, paths: string[]): string[] {
+        self.require_sha(sha)
+        self.require_paths(paths)
+
+        var result = self.must_run_local(repo, ["ls-tree", "-r", "--name-only", sha, "--", ...paths], "ls-tree")
+
+        return self.lines(result.stdout)
+    }
+
+    // The content of a file of the commit (git cat-file blob <sha>:<path>).
+    blob(repo: Repository, sha: string, path: string): string {
+        self.require_sha(sha)
+        self.require_paths([path])
+
+        return self.must_run_local(repo, ["cat-file", "blob", "${sha}:${path}"], "cat-file").stdout
     }
 
     // git push --porcelain [--force-with-lease=<lease>] <remote> <refspec>. A
@@ -256,6 +293,20 @@ export tool Git {
 
         return true
     }
+
+    // Paths of a commit: relative, without "..", and never an option.
+    require_paths(paths: string[]): bool {
+        var invalid = paths.filter((path) -> path.is_empty() || path.starts_with("-") || path.starts_with("/") || path.split("/").contains(".."))
+
+        if (!invalid.is_empty()) {
+            fail("GIT_PERMANENT: invalid path in the commit")
+        }
+
+        return true
+    }
+
+    // The non-empty lines of an output.
+    lines(text: string): string[] -> text.split("\n").map((line) -> line.trim()).filter((line) -> !line.is_empty())
 
     require_sha(sha: string): bool {
         if (!sha.matches("[0-9a-f]{40}")) {

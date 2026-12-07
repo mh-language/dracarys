@@ -18,7 +18,7 @@ Os três agentes chamariam o Three-Eyed Raven. Toda solicitação inclui o monor
 | --- | --- | --- |
 | Drogon | Número da issue e identificador da execução que falhou. | Confirma o registro do vínculo entre issue e execução. |
 | Gendry | Número da issue, branches de origem e destino, commit validado e evidências da validação. | Confere o commit publicado, abre ou recupera o PR e devolve seu número e URL. |
-| Samwell Tarly | Identificador da automação, identificador da release, tag e commit. | Sincroniza a versão publicada e confirma o consumo da release. |
+| Samwell Tarly | Identificador da automação, branches de origem e destino, commit verificado, descrição da migração e resultados das verificações. | Confere o commit publicado, abre ou recupera o PR de migração e devolve seu número e URL. |
 
 ### Exemplo do fluxo de correção
 
@@ -54,12 +54,14 @@ sequenceDiagram
 
 O identificador da tarefa A2A serve para acompanhar a tentativa de transporte. Para retomar a operação de negócio, o monitor usa a notificação persistida e a reserva compartilhada por issue. Se o GitHub tiver criado o PR e a resposta se perder, o monitor recupera o PR existente antes de confirmar a operação. O Gendry marca a issue como **Em revisão** após receber a confirmação com número e URL.
 
+Uma tarefa `failed` ou `rejected` é uma recusa definitiva, e o remetente encerra a entrega. Uma falha passageira do monitor, como o banco ocupado (`SQLITE_BUSY`), não é recusa: a skill a captura e conclui a tarefa com `{status: "retry", reason}`. O remetente mantém a entrega pendente e a reenvia com o mesmo identificador de notificação, respeitando o backoff das entregas. A regra vale para todas as skills do monitor.
+
 ## Critérios para adotar A2A
 
 1. Um workflow em MHL envia dados tipados, recebe o identificador da tarefa e consulta o resultado esperado em Docker local com GitHub simulado.
 2. Após perda da confirmação, reinício do servidor ou reenvio simultâneo, a mesma solicitação devolve o mesmo número e URL. A contagem de PRs da candidata fica em um.
-3. A entrada interna aceita a operação de PR apenas do Gendry autorizado para aquele monorepo. Uma branch que passou a apontar para outro commit deve voltar para validação.
-4. Com o fluxo de correção validado, aplicar o mesmo mecanismo de envio e confirmação às notificações de issue e de release.
+3. A entrada interna aceita a operação de PR apenas dos remetentes autorizados para aquele monorepo, o Gendry e o Samwell Tarly. Uma branch que passou a apontar para outro commit deve voltar para validação.
+4. Com o fluxo de correção validado, aplicar o mesmo mecanismo de envio e confirmação às notificações de issue e ao pull request de migração.
 
 ## Solicitação aos mantenedores do MHL
 

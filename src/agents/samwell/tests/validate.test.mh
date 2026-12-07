@@ -1,0 +1,100 @@
+// Tests of the pure rule of samwell/validate.mh (F01-T08, F01-T10). The process
+// (mhl run with env -i) is in tests/startup.test.mh.
+import {SamwellConfig} from "../validate.mh"
+import {Config} from "../../common/config.mh"
+import {TestConfigs} from "../../tests/configs.mh"
+
+test validate_samwell {
+    describe declares_the_f01_t08_variables_in_order {
+        are_equal(Config.names(SamwellConfig.declaration()), [
+            "DRACARYS_INSTANCE_ID",
+            "DRACARYS_DATA_DIR",
+            "DRACARYS_MONOREPO_URL",
+            "DRACARYS_MONOREPO",
+            "GITHUB_API_URL",
+            "SAMWELL_DB",
+            "SAMWELL_ENABLED",
+            "SAMWELL_DAILY_TIME",
+            "SAMWELL_TIME_ZONE",
+            "SAMWELL_ELIGIBLE_AUTOMATIONS",
+            "SAMWELL_TARGET_DOTNET",
+            "SAMWELL_VALIDATION_PROFILES",
+            "SAMWELL_AI_MODE",
+            "SAMWELL_AI_PROVIDER",
+            "SAMWELL_AI_MODEL",
+            "SAMWELL_GITHUB_TOKEN",
+            "SAMWELL_RAVEN_URL",
+            "SAMWELL_RAVEN_TOKEN"
+        ])
+        are_equal(TestConfigs.duplicates(SamwellConfig.declaration()), [])
+    }
+
+    describe valid_config_has_no_problems {
+        are_equal(SamwellConfig.problems(TestConfigs.samwell()), [])
+    }
+
+    describe empty_environment_reports_every_required_one_in_order {
+        var declaration = SamwellConfig.declaration()
+        var expected = TestConfigs.required(declaration).map((name) -> "${name}: missing")
+
+        are_equal(SamwellConfig.problems({}), expected)
+        are_equal(expected.size(), 13)
+    }
+
+    describe each_required_one_missing_or_empty_is_reported_alone {
+        var declaration = SamwellConfig.declaration()
+        var valid = TestConfigs.samwell()
+
+        are_equal(TestConfigs.divergent_missing(declaration, valid), [])
+        are_equal(TestConfigs.divergent_empty(declaration, valid), [])
+    }
+
+    describe missing_optional_ones_use_the_default {
+        var declaration = SamwellConfig.declaration()
+        var defaults = declaration.filter((variable) -> !variable.required).map((variable) -> "${variable.name}=${variable.default}")
+
+        are_equal(defaults, [
+            "GITHUB_API_URL=https://api.github.com",
+            "SAMWELL_ENABLED=false",
+            "SAMWELL_AI_MODE=CLI",
+            "SAMWELL_AI_PROVIDER=claude",
+            "SAMWELL_AI_MODEL="
+        ])
+        are_equal(TestConfigs.divergent_optional(declaration, TestConfigs.samwell()), [])
+    }
+
+    describe invalid_formats_cite_the_expected_format {
+        var declaration = SamwellConfig.declaration()
+        var valid = TestConfigs.samwell()
+        var target = "expected format: modern .NET TargetFramework netX.Y (for example, net10.0)"
+        var cases = [
+            {name: "SAMWELL_ENABLED", value: "1", problem: "expected format: true or false"},
+            {name: "SAMWELL_DAILY_TIME", value: "10h", problem: "expected format: HH:MM, from 00:00 to 23:59"},
+            {name: "SAMWELL_TIME_ZONE", value: "GMT-3", problem: "expected format: existing IANA time zone (for example, America/Sao_Paulo)"},
+            {name: "SAMWELL_ELIGIBLE_AUTOMATIONS", value: ",", problem: "expected format: comma-separated list with no empty items"},
+            {name: "SAMWELL_TARGET_DOTNET", value: "10", problem: target},
+            {name: "SAMWELL_TARGET_DOTNET", value: "net48", problem: target},
+            {name: "SAMWELL_TARGET_DOTNET", value: "net10.0-windows", problem: target},
+            {name: "SAMWELL_AI_PROVIDER", value: "Claude", problem: "expected format: one of claude, codex, copilot, anthropic, openai"},
+            {name: "SAMWELL_RAVEN_URL", value: "raven", problem: "expected format: URL https:// or http://"}
+        ]
+        var divergent = cases.filter((item) -> TestConfigs.problems_with(declaration, valid, item.name, item.value) != ["${item.name}: ${item.problem}"])
+
+        are_equal(divergent, [])
+    }
+
+    describe target_accepts_modern_dotnet_versions {
+        var valid = TestConfigs.samwell()
+
+        for (var value in ["net8.0", "net10.0", "net12.0"]) {
+            are_equal(SamwellConfig.problems(TestConfigs.with_value(valid, "SAMWELL_TARGET_DOTNET", value)), [])
+        }
+    }
+
+    describe credentials_are_sensitive_and_end_in_token {
+        var declaration = SamwellConfig.declaration()
+
+        are_equal(TestConfigs.divergent_credentials(declaration), [])
+        are_equal(declaration.filter((variable) -> variable.sensitive).map((variable) -> variable.name), ["SAMWELL_GITHUB_TOKEN", "SAMWELL_RAVEN_TOKEN"])
+    }
+}

@@ -92,7 +92,7 @@ test documented_variables {
             .unique()
         var cited = outside[1].split("\n").filter((line) -> line.starts_with("| `")).map((line) -> VariablesDoc.strip_backticks(line.split("|")[1].trim()))
 
-        are_equal(cited, ["ANTHROPIC_API_KEY", "CODEX_API_KEY", "COPILOT_GITHUB_TOKEN", "OPENAI_API_KEY", "MHL_SERVE_TOKEN", "MHL_BUNDLED_EXTENSIONS", "DRACARYS_CLOCK_OFFSET", "DRACARYS_TEST_TIMEOUT", "DRACARYS_TEST_SCENARIO", "DRACARYS_TEST_AGENT", "DRACARYS_MAX_CYCLES"])
+        are_equal(cited, ["ANTHROPIC_API_KEY", "CODEX_API_KEY", "COPILOT_GITHUB_TOKEN", "OPENAI_API_KEY", "MHL_SERVE_TOKEN", "MHL_BUNDLED_EXTENSIONS", "DRACARYS_CLOCK_OFFSET", "DRACARYS_TEST_TIMEOUT", "DRACARYS_TEST_SCENARIO", "DRACARYS_TEST_AGENT", "DRACARYS_MAX_CYCLES", "DRACARYS_TEST_PLATFORM"])
         are_equal(cited.filter((name) -> declared.contains(name)), [])
     }
 
@@ -100,6 +100,6 @@ test documented_variables {
         var declaration = [...DrogonConfig.declaration(), {name: "DROGON_NEW", kind: DrogonConfig.declaration()[0].kind, required: true, default: "", sensitive: false}]
 
         are_equal(VariablesDoc.differences("Drogon", declaration), ["declared but not documented: DROGON_NEW"])
-        are_equal(VariablesDoc.differences("Drogon", DrogonConfig.declaration().filter((variable) -> variable.name != "DROGON_TIME_ZONE")), ["documented but not declared: DROGON_TIME_ZONE"])
+        are_equal(VariablesDoc.differences("Drogon", DrogonConfig.declaration().filter((variable) -> variable.name != "DROGON_BUILD_TIMEOUT")), ["documented but not declared: DROGON_BUILD_TIMEOUT"])
     }
 }

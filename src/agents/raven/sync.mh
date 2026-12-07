@@ -10,14 +10,14 @@
 //   DRACARYS_MAX_CYCLES), applies the schema and closes the runs left in_progress.
 //   An invalid configuration ends the process with 1 before the first run. Hooks
 //   do not run under mhl test and Name.run refuses a loop, so the loop is covered
-//   by process tests (raven/sync.test.mh).
+//   by process tests (raven/tests/sync.test.mh).
 // - Each iteration runs one sync inside try: a failure is logged and the loop
 //   goes on, so an iteration never takes the process down.
 // - DRACARYS_MAX_CYCLES (tests only) ends the run with break after that many
 //   iterations, with exit code 0. The header has no max: the loop runs until the
 //   process is stopped, and this break is what keeps lint from warning that the
 //   loop has no way to stop.
-import {SyncLoop} from "sync-tools.mh"
+import {SyncLoop} from "lib/sync-tools.mh"
 
 /// Keeps the local copy of the monorepo in sync with RAVEN_BRANCH and publishes the
 /// version available to Drogon in refs/dracarys/available. A failure keeps the last

@@ -1,0 +1,18 @@
+/// Probe: wrong token.
+extension a2a Raven {
+    url: env("PROBE_URL")
+    headers: {
+        "Authorization": "Bearer wrong-token-value"
+    }
+}
+
+workflow WrongToken {
+    step Send {
+        try {
+            var r = Raven.send("Register")
+            log("5 wrong token: ${r}")
+        } catch (e) {
+            log("5 wrong token error: ${e}")
+        }
+    }
+}

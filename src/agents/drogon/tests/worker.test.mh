@@ -1,0 +1,140 @@
+// Process tests of worker.mh (F05-E05, F05-T08), the execution process: real
+// mhl run processes over a copy of the monorepo and Drogon's test database,
+// shared through DROGON_DB. The process runs without credentials and validates
+// only the variables it uses. The profile check uses the real dotnet of the host
+// (F05-CA03); the other tests put the fake dotnet and timeout first in PATH.
+import {Db, Agent, Sqlite} from "../../common/db.mh"
+import {Commands} from "../lib/execution.mh"
+import {DrogonLoop} from "../drogon.mh"
+import {Versions} from "../lib/versions.mh"
+import {TestSupport} from "../../tests/support.mh"
+import {DrogonSupport} from "../../tests/drogon-support.mh"
+
+tool WorkerFixture {
+    // A data directory with the copy, the fake executables, an empty database and
+    // the environment of the execution process: no credentials, as the loop starts it.
+    setup(): any {
+        var data = TestSupport.temp_dir("drogon-worker")
+        var sha = DrogonSupport.monorepo(data, DrogonSupport.files(DrogonSupport.host_arch()))
+        var bin = DrogonSupport.fake_bin(fs.join(data, "fake"))
+        var full = DrogonSupport.environment(data)
+        var environment = {}
+
+        for (var name in full.keys().filter((key) -> !key.ends_with("_TOKEN"))) {
+            environment[name] = full.get(name, "")
+        }
+
+        DrogonSupport.reset()
+
+        return {data: data, bin: bin, sha: sha, environment: environment with { DRACARYS_TEST_PLATFORM: "linux" }}
+    }
+
+    // Inserts and reserves the command as the loop does. Returns the deadline.
+    reserve(f: any, row: any): string {
+        DrogonSupport.insert(row)
+
+        var now = Db.now()
+        var cfg = DrogonSupport.config(f.data, f.bin)
+
+        return Commands.reserve([row.automation_id], 10, Commands.deadline(now, cfg), now, true)[0].reserved_until
+    }
+
+    // Runs worker.mh for the command. Returns {exit_code, output}.
+    execute(f: any, environment: any, id: string, deadline: string): any {
+        var result = DrogonSupport.run_worker(environment, DrogonLoop.state_dir(f.data, id), id, deadline)
+
+        return {exit_code: result.exit_code, output: "${result.stdout}\n${result.stderr}"}
+    }
+
+    // PATH with the fake dotnet and timeout first.
+    fake_path(f: any): string -> "${f.bin}:${env("PATH")}"
+
+    has_runtime_8(): bool {
+        var result = cmd.exec(["sh", "-c", "dotnet --list-runtimes 2>/dev/null"], timeout: 60s)
+
+        return result.stdout.contains("Microsoft.NETCore.App 8.0.")
+    }
+}
+
+test drogon_worker {
+    describe the_execution_process_runs_a_command_without_credentials {
+        var f = WorkerFixture.setup()
+        var deadline = WorkerFixture.reserve(f, DrogonSupport.manual("c1", "extract-orders", "2026-12-06T10:00:00Z"))
+        var result = WorkerFixture.execute(f, f.environment with { PATH: WorkerFixture.fake_path(f) }, "c1", deadline)
+
+        are_equal(result.exit_code, 0)
+        is_true(result.output.contains("attempt 1: exit 0; stdout: ; stderr: "))
+        is_true(result.output.contains("command c1: succeeded after 1 attempt(s) on ${f.sha}"))
+        is_false(f.environment.keys().any((key) -> key.contains("TOKEN")))
+        are_equal(DrogonSupport.command("c1").result, {summary: "Extracted the orders.", exit_code: 0, data: {parameters: {reference_date: "2026-12-03"}}})
+        are_equal(DrogonSupport.calls(f.bin, "timeout.log").size(), 1)
+
+        TestSupport.discard("drogon-worker")
+    }
+
+    describe an_invalid_configuration_ends_the_process_without_touching_the_command {
+        var f = WorkerFixture.setup()
+        var deadline = WorkerFixture.reserve(f, DrogonSupport.manual("c1", "extract-orders", "2026-12-06T10:00:00Z"))
+        var result = WorkerFixture.execute(f, f.environment with { PATH: WorkerFixture.fake_path(f), DROGON_MAX_ATTEMPTS: "0", DROGON_ATTEMPT_TIMEOUT: "2 seconds" }, "c1", deadline)
+
+        are_equal(result.exit_code, 1)
+        is_true(result.output.contains("DROGON_MAX_ATTEMPTS"))
+        is_true(result.output.contains("DROGON_ATTEMPT_TIMEOUT"))
+        are_equal([DrogonSupport.status("c1"), DrogonSupport.command("c1").executed_version], ["running", null])
+        are_equal(DrogonSupport.calls(f.bin, "calls.log"), [])
+
+        TestSupport.discard("drogon-worker")
+    }
+
+    describe a_deadline_that_is_not_the_reservation_writes_nothing {
+        var f = WorkerFixture.setup()
+        var deadline = WorkerFixture.reserve(f, DrogonSupport.manual("c1", "extract-orders", "2026-12-06T10:00:00Z"))
+        var result = WorkerFixture.execute(f, f.environment with { PATH: WorkerFixture.fake_path(f) }, "c1", "2026-12-06T09:00:00Z")
+        var row = DrogonSupport.command("c1")
+
+        are_equal(result.exit_code, 0)
+        is_true(result.output.contains("command c1: reservation lost; the command is not reserved until 2026-12-06T09:00:00Z discarded"))
+        are_equal([row.status, row.reserved_until, row.executed_version], ["running", deadline, null])
+
+        TestSupport.discard("drogon-worker")
+    }
+
+    // F05-CA03 (EX-06): with the real dotnet of the host, a profile that requires
+    // a runtime or an architecture missing on the instance ends the command with
+    // PROFILE_INCOMPATIBLE and the missing requirement; the automation never starts.
+    describe a_missing_runtime_or_architecture_ends_the_command_as_incompatible {
+        var f = WorkerFixture.setup()
+        var other = if (DrogonSupport.host_arch() == "arm64") "x64" else "arm64"
+        var environment = f.environment with { PATH: env("PATH") }
+
+        if (WorkerFixture.has_runtime_8()) {
+            incomplete("the host has Microsoft.NETCore.App 8.0: the missing runtime is not reproducible here")
+        } else {
+            var first = WorkerFixture.reserve(f, DrogonSupport.manual("c1", "extract-orders", "2026-12-06T10:00:00Z"))
+
+            are_equal(WorkerFixture.execute(f, environment, "c1", first).exit_code, 0)
+            are_equal(DrogonSupport.command("c1").result, {summary: "The execution profile is not compatible with this instance.", failure: {code: "PROFILE_INCOMPATIBLE", message: "runtime Microsoft.NETCore.App 8.0 not installed"}})
+        }
+
+        DrogonSupport.commit(f.data, {"automations/extract-orders/dracarys.json": DrogonSupport.manifest("extract-orders", "linux-dotnet8-${other}")}, "B")
+
+        var second = WorkerFixture.reserve(f, DrogonSupport.manual("c2", "extract-orders", "2026-12-06T10:00:01Z"))
+
+        are_equal(WorkerFixture.execute(f, environment, "c2", second).exit_code, 0)
+        are_equal(DrogonSupport.command("c2").result.failure, {code: "PROFILE_INCOMPATIBLE", message: "architecture ${other} required; this instance runs ${DrogonSupport.host_arch()}"})
+
+        // Without DRACARYS_TEST_PLATFORM, the operating system is the host's.
+        var third = WorkerFixture.reserve(f, DrogonSupport.manual("c3", "extract-orders", "2026-12-06T10:00:02Z"))
+
+        are_equal(WorkerFixture.execute(f, environment with { DRACARYS_TEST_PLATFORM: "" }, "c3", third).exit_code, 0)
+        are_equal(DrogonSupport.command("c3").result.failure.message, "operating system linux required; this instance runs ${os.platform()}")
+
+        for (var id in ["c2", "c3"]) {
+            are_equal([DrogonSupport.status(id), DrogonSupport.command(id).attempts], ["failed", 0])
+            are_equal(DrogonSupport.attempts(id), [])
+            is_false(dir.exists(Versions.work_paths(f.data, id).build))
+        }
+
+        TestSupport.discard("drogon-worker")
+    }
+}

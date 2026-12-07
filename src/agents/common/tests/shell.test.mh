@@ -1,0 +1,263 @@
+// Tests of common/shell.mh (F01-T03, F01-T10, F01-CA06).
+import {Shell} from "../shell.mh"
+import {CommonVariables} from "../variables.mh"
+import {TestSupport} from "../../tests/support.mh"
+
+test shell {
+    describe must_run_returns_the_output {
+        var result = Shell.must_run(["echo", "hi"], {})
+
+        are_equal(result.stdout.trim(), "hi")
+        are_equal(result.exit_code, 0)
+        are_equal(result.failure, "")
+    }
+
+    describe must_run_fails_with_the_command_and_the_stderr_when_the_exit_is_3 {
+        var message = ""
+
+        try {
+            Shell.must_run(["sh", "-c", "echo nope >&2; exit 3"], {})
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("command failed (exit 3)"))
+        is_true(message.contains("sh -c echo nope >&2; exit 3"))
+        is_true(message.contains("nope"))
+    }
+
+    describe must_run_uses_the_stdout_when_the_stderr_is_empty {
+        var message = ""
+
+        try {
+            Shell.must_run(["sh", "-c", "echo error-on-stdout; exit 1"], {})
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("error-on-stdout"))
+    }
+
+    describe try_run_returns_a_non_zero_exit_as_a_value {
+        var result = Shell.try_run(["sh", "-c", "echo failed >&2; exit 3"], {})
+
+        are_equal(result.exit_code, 3)
+        are_equal(result.stderr.trim(), "failed")
+        are_equal(result.failure, "")
+    }
+
+    describe timeout_ends_the_call_near_the_limit {
+        var start = time.now()
+        var result = Shell.try_run(["sleep", "5"], {timeout: "1s"})
+        var elapsed = time.diff(time.now(), start)
+
+        are_equal(result.exit_code, -1)
+        are_equal(result.failure, "TIMEOUT")
+        are_equal(result.stderr, "timeout of 1s exceeded")
+        less_than_or_equal(elapsed, 2)
+    }
+
+    describe timeout_kills_the_children_that_the_command_started {
+        var start = time.now()
+        var result = Shell.try_run(["sh", "-c", "sleep 5 & sleep 5"], {timeout: "1s"})
+        var elapsed = time.diff(time.now(), start)
+
+        are_equal(result.failure, "TIMEOUT")
+        are_equal(result.exit_code, -1)
+        less_than_or_equal(elapsed, 2)
+    }
+
+    describe from_result_maps_timed_out_to_timeout {
+        are_equal(Shell.from_result({stdout: "partial", stderr: "", exit_code: -1, timed_out: true}, "5s"), {stdout: "", stderr: "timeout of 5s exceeded", exit_code: -1, failure: "TIMEOUT"})
+        are_equal(Shell.from_result({stdout: "out", stderr: "err", exit_code: 3, timed_out: false}, "5s"), {stdout: "out", stderr: "err", exit_code: 3, failure: ""})
+        are_equal(Shell.from_result({stdout: "out", stderr: "", exit_code: 0}, "5s"), {stdout: "out", stderr: "", exit_code: 0, failure: ""})
+    }
+
+    describe must_run_throws_on_timeout {
+        var message = ""
+
+        try {
+            Shell.must_run(["sleep", "5"], {timeout: "1s"})
+        } catch (e) {
+            message = "${e}"
+        }
+
+        are_equal(message, "command failed (timeout of 1s exceeded): sleep 5")
+    }
+
+    describe timeout_from_env_ends_near_1s {
+        var root = TestSupport.agents_root()
+        var state = TestSupport.temp_dir("shell-process")
+        var start = time.now()
+        var result = TestSupport.run_mhl(fs.join(root, "tests", "fixtures", "shell-timeout.mh"), ["DRACARYS_TEST_TIMEOUT=1s"], state)
+        var elapsed = time.diff(time.now(), start)
+
+        are_equal(result.exit_code, 1)
+        is_true(result.stderr.contains("command failed (timeout of 1s exceeded): sleep 5"))
+        less_than_or_equal(elapsed, 3)
+
+        TestSupport.discard("shell-process")
+    }
+
+    describe timeout_without_the_variable_uses_the_default_and_without_default_fails {
+        are_equal(Shell.resolve_timeout("X_TIMEOUT", "2s", "5s"), "2s")
+        are_equal(Shell.resolve_timeout("X_TIMEOUT", " 2s ", "5s"), "2s")
+        are_equal(Shell.resolve_timeout("X_TIMEOUT", "", "5s"), "5s")
+        are_equal(Shell.resolve_timeout("", "", ""), "60s")
+
+        var message = ""
+
+        try {
+            Shell.resolve_timeout("X_TIMEOUT", "", "")
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("X_TIMEOUT: missing"))
+    }
+
+    describe timeout_reads_the_named_variable {
+        are_equal(Shell.timeout_from({timeout_variable: "DRACARYS_TEST_UNDEFINED_VARIABLE", timeout: "7s"}), "7s")
+        are_equal(Shell.timeout_from({}), "60s")
+    }
+
+    describe missing_executable_becomes_its_own_code {
+        var result = Shell.try_run(["dracarys-missing-executable"], {})
+
+        are_equal(result.exit_code, -2)
+        are_equal(result.failure, "EXECUTABLE_NOT_FOUND")
+        are_equal(result.stderr, "executable not found: dracarys-missing-executable")
+
+        var path = Shell.try_run(["/does/not/exist/dracarys-executable"], {})
+
+        are_equal(path.failure, "EXECUTABLE_NOT_FOUND")
+    }
+
+    describe must_run_throws_with_missing_executable {
+        var message = ""
+
+        try {
+            Shell.must_run(["dracarys-missing-executable", "a"], {})
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("executable not found: dracarys-missing-executable"))
+    }
+
+    describe missing_cwd_becomes_its_own_code {
+        var result = Shell.try_run(["pwd"], {cwd: "/does/not/exist/dracarys"})
+
+        are_equal(result.exit_code, -3)
+        are_equal(result.failure, "CWD_NOT_FOUND")
+    }
+
+    describe cwd_is_applied {
+        are_equal(Shell.must_run(["pwd"], {cwd: "/"}).stdout.trim(), "/")
+    }
+
+    describe invalid_timeout_does_not_cite_the_value {
+        var result = Shell.try_run(["true"], {timeout: "abc"})
+
+        are_equal(result.exit_code, -4)
+        are_equal(result.failure, "START_FAILED")
+        are_equal(result.stderr, "invalid timeout duration")
+        is_false(result.stderr.contains("abc"))
+    }
+
+    describe sensitive_omits_the_arguments_from_the_message {
+        var message = ""
+
+        try {
+            Shell.must_run(["sh", "-c", "exit 2", "reserved-argument"], {sensitive: true})
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("sh (arguments omitted)"))
+        is_false(message.contains("reserved-argument"))
+    }
+
+    describe children_do_not_receive_the_credentials_unless_kept {
+        var root = TestSupport.agents_root()
+        var state = TestSupport.temp_dir("shell-env")
+        var fixture = fs.join(root, "tests", "fixtures", "shell-env.mh")
+        var result = TestSupport.run_mhl_with_env(fixture, {"DROGON_GITHUB_TOKEN": "fixture-secret-1", "GH_TOKEN": "fixture-secret-2"}, state)
+        var lines = result.stdout.split("\n")
+        var home = env("HOME")
+
+        are_equal(result.exit_code, 0)
+        includes(lines, "dropped: [][][${home}]")
+        includes(lines, "kept: [fixture-secret-1][][${home}]")
+        is_false(result.stdout.contains("fixture-secret-2"))
+
+        TestSupport.discard("shell-env")
+    }
+
+    describe removed_credentials_is_the_list_minus_env_keep {
+        var all = CommonVariables.credential_names()
+
+        are_equal(Shell.removed_credentials([]), all)
+        are_equal(Shell.removed_credentials(["RAVEN_GITHUB_TOKEN"]), all.filter((name) -> name != "RAVEN_GITHUB_TOKEN"))
+        are_equal(Shell.removed_credentials(all), [])
+        includes(all, "GITHUB_TOKEN")
+        includes(all, "GH_TOKEN")
+    }
+
+    describe env_keep_outside_the_list_fails {
+        var message = ""
+
+        try {
+            Shell.try_run(["true"], {env_keep: ["HOME", "DROGON_GITHUB_TOKEN", "X_GITHUB_PAT"]})
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("env_keep: not a credential of CommonVariables.credential_names: HOME, X_GITHUB_PAT"))
+    }
+
+    describe tail_keeps_short_text {
+        are_equal(Shell.tail("abc", 10), "abc")
+        are_equal(Shell.tail("", 10), "")
+    }
+
+    describe tail_cuts_from_the_end_within_the_limit {
+        var excerpt = Shell.tail("0123456789abcdef", 10)
+
+        are_equal(excerpt, "…9abcdef")
+        less_than_or_equal(excerpt.size(), 10)
+    }
+
+    describe tail_does_not_cut_a_character_in_half {
+        var text = "Grüße Grüße Grüße Grüße"
+
+        for (var limit in [8, 9, 10, 11, 12]) {
+            var excerpt = Shell.tail(text, limit)
+
+            is_true(Shell.is_valid_utf8(excerpt))
+            less_than_or_equal(excerpt.size(), limit)
+            is_true(excerpt.starts_with("…"))
+        }
+    }
+
+    describe output_excerpt_stays_at_64_kib {
+        var large = Shell.must_run(["sh", "-c", "head -c 200000 /dev/zero | tr '\\0' a"], {}).stdout
+
+        are_equal(large.size(), 200000)
+        are_equal(Shell.excerpt(large).size(), 65536)
+        are_equal(Shell.excerpt("small"), "small")
+    }
+
+    describe summary_limits_the_message {
+        var long = Shell.must_run(["sh", "-c", "head -c 5000 /dev/zero | tr '\\0' b"], {}).stdout
+
+        less_than_or_equal(Shell.summary(long).size(), 2000)
+        are_equal(Shell.summary("  short \n"), "short")
+    }
+
+    describe describe_command_joins_the_argv {
+        are_equal(Shell.describe_command(["git", "status"], false), "git status")
+        are_equal(Shell.describe_command(["git", "status"], true), "git (arguments omitted)")
+        are_equal(Shell.describe_command([], true), " (arguments omitted)")
+    }
+}

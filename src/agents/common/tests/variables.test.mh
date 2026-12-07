@@ -1,0 +1,97 @@
+// Tests of common/variables.mh (F01-T08, F01-T10).
+import {CommonVariables} from "../variables.mh"
+import {Config} from "../config.mh"
+import {TestConfigs} from "../../tests/configs.mh"
+
+test common_variables {
+    describe declares_the_five_common_ones {
+        var declaration = CommonVariables.declaration()
+
+        are_equal(Config.names(declaration), ["DRACARYS_INSTANCE_ID", "DRACARYS_DATA_DIR", "DRACARYS_MONOREPO_URL", "DRACARYS_MONOREPO", "GITHUB_API_URL"])
+        are_equal(declaration.filter((variable) -> !variable.required).map((variable) -> variable.default), ["https://api.github.com"])
+    }
+
+    describe absolute_path_on_linux_and_on_windows {
+        var variable = CommonVariables.absolute_path("X_DB")
+
+        for (var value in ["/var/lib/dracarys", "/", "C:\\ProgramData\\Dracarys", "d:/dracarys/x.db"]) {
+            are_equal(Config.problem(variable, value), "")
+        }
+
+        for (var value in ["data", "./data", "../data", "~/data", "C:data", "\\data"]) {
+            are_equal(Config.problem(variable, value), "expected format: absolute path (for example, /var/lib/dracarys or C:\\Dracarys)")
+        }
+    }
+
+    describe instance_identifier {
+        var variable = CommonVariables.identifier("DRACARYS_INSTANCE_ID")
+        var long = "a" + "b".replace("b", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+        are_equal(long.size(), 63)
+
+        for (var value in ["instance-a", "ec2.sa-east-1_01", "A", long]) {
+            are_equal(Config.problem(variable, value), "")
+        }
+
+        for (var value in ["-a", ".a", "with space", "a/b", "${long}c", "instänce"]) {
+            are_not_equal(Config.problem(variable, value), "")
+        }
+    }
+
+    describe repository_owner_slash_repo {
+        var variable = CommonVariables.repository("DRACARYS_MONOREPO")
+
+        for (var value in ["owner/repo", "org-1/mono.repo_x", "a/b"]) {
+            are_equal(Config.problem(variable, value), "")
+        }
+
+        for (var value in ["repo", "owner/", "/repo", "owner/repo/x", "https://github.com/owner/repo", "-owner/repo"]) {
+            are_equal(Config.problem(variable, value), "expected format: owner/repo")
+        }
+    }
+
+    describe credential_requires_the_token_suffix {
+        var token = CommonVariables.credential("X_GITHUB_TOKEN")
+
+        is_true(token.sensitive)
+        is_true(token.required)
+
+        var message = ""
+
+        try {
+            CommonVariables.credential("X_GITHUB_PAT")
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("credential without the _TOKEN suffix: X_GITHUB_PAT"))
+    }
+
+    describe credential_names_is_the_single_list {
+        var names = CommonVariables.credential_names()
+
+        are_equal(names, [
+            "DROGON_GITHUB_TOKEN",
+            "DROGON_RAVEN_TOKEN",
+            "RAVEN_GITHUB_TOKEN",
+            "GENDRY_GITHUB_TOKEN",
+            "GENDRY_RAVEN_TOKEN",
+            "SAMWELL_GITHUB_TOKEN",
+            "SAMWELL_RAVEN_TOKEN",
+            "MHL_SERVE_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "COPILOT_GITHUB_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN"
+        ])
+        are_equal(names.unique(), names)
+    }
+
+    describe a_declared_credential_outside_the_list_is_divergent {
+        var declaration = [Config.credential("X_GITHUB_TOKEN"), Config.credential("DROGON_GITHUB_TOKEN"), Config.text("Y_TOKEN"), Config.text("PLAIN")]
+
+        are_equal(TestConfigs.divergent_credentials(declaration), ["X_GITHUB_TOKEN", "Y_TOKEN"])
+    }
+}

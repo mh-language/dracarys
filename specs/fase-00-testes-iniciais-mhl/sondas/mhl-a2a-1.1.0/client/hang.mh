@@ -1,0 +1,16 @@
+/// A server that takes the connection and never answers: how long until the
+/// call gives up, with no way to set the deadline.
+extension a2a Hang {
+    url: env("HANG_URL")
+    headers: {
+        "Authorization": "Bearer " + env("PROBE_TOKEN", sensitive: true)
+    }
+}
+
+workflow HangProbe {
+    step NoWait {
+        var before = time.now()
+        var r = Hang.send(skill: "Wait", wait: false, on_error: "result")
+        log("1 hang: after ${time.diff(time.now(), before)}s kind=${r.kind} reason=${r?.reason} code=${r?.code} message=${r?.message}")
+    }
+}

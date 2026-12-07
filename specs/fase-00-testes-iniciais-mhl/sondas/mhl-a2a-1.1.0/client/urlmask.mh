@@ -1,0 +1,18 @@
+/// The url from env() with and without a default; the call fails (nothing listens).
+extension a2a Masked {
+    url: env("PROBE_URL")
+}
+
+extension a2a Plain {
+    url: env("PROBE_URL", default: "")
+}
+
+workflow UrlMask {
+    step Calls {
+        var a = Masked.send(skill: "Wait", wait: false, on_error: "result")
+        log("masked: ${a.message}")
+        log("masked later text: calling http://127.0.0.1:18793/ again")
+        var b = Plain.send(skill: "Wait", wait: false, on_error: "result")
+        log("default: ${b.message}")
+    }
+}

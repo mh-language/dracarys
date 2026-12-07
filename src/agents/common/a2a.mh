@@ -1,0 +1,234 @@
+// A2a: the client of the Three-Eyed Raven's A2A servers, JSON-RPC over http.post
+// (F07-E03), without the mhl.a2a package. The envelope is the one confirmed in
+// Phase 00 (F00-T10, doc/investigacao-mhl-3.md):
+//
+// - message/send carries the skill in params.message.metadata.skill and the
+//   typed input in params.message.metadata.input; the server answers at once
+//   with the task, usually submitted;
+// - tasks/get {id} returns the task; when it is completed, the skill's output is
+//   JSON text in artifacts[0].parts[0].text;
+// - a wrong or missing token is HTTP 401; an unknown skill or an undeclared
+//   input is the JSON-RPC error -32602; an input of the wrong type becomes a
+//   failed task, with the reason in status.message; a task the server does not
+//   know (for example, after a restart, which loses every task) is -32001.
+//
+// The server does not deduplicate by messageId: a resend runs the skill again,
+// so the idempotency lives in the skill, by notification_id, which every resend
+// repeats. The target carries the URL and the NAME of the token variable; the
+// token is read here, at the point of use, with sensitive: true, and goes only in
+// the Authorization header. The timeout of each call comes from env, as in the
+// commands (Shell.timeout_from). interpret(response) is the pure rule that turns
+// a response into an outcome; a transport failure (the exception of http.post)
+// is an outcome too, never an exception.
+import {Config} from "config.mh"
+import {Shell} from "shell.mh"
+
+/// An A2A server. url is the JSON-RPC endpoint; credential is the NAME of the
+/// variable with the token, never the value. The timeout of each call comes from
+/// the variable named in timeout_variable and, when it is empty, from timeout.
+export type A2aTarget = { url: string, credential: string, timeout_variable?: string, timeout?: string }
+
+/// What one http.post gave: the status and the body, or error (not empty) for a
+/// transport failure.
+export type A2aResponse = { status: number, body: string, error: string }
+
+/// The outcome of a response:
+/// - Completed: the task is completed; response is the skill's output;
+/// - InProgress: the task is submitted or working; ask again with tasks/get;
+/// - Unauthorized: HTTP 401, a configuration error of the token;
+/// - Refused: JSON-RPC -32602, or a failed or rejected task: a final refusal;
+/// - UnknownTask: JSON-RPC -32001, the server lost the task: resend;
+/// - Transport: http.post raised (connection refused, timeout, DNS);
+/// - Unexpected: any other answer.
+export enum A2aOutcomeKind { Completed, InProgress, Unauthorized, Refused, UnknownTask, Transport, Unexpected }
+
+/// The outcome of a response. task is the task id, when there is one; response,
+/// the skill's output of a completed task; reason, the explanation of the other
+/// kinds.
+export type A2aOutcome = { kind: A2aOutcomeKind, task: string, response: any, reason: string }
+
+export tool A2a {
+    // message/send of the skill with the input and the notification id, which
+    // goes into the input as notification_id.
+    send(target: A2aTarget, skill: string, input: any, notification_id: string): A2aResponse -> self.post(target, self.send_envelope(skill, input, notification_id))
+
+    // tasks/get of a task.
+    get_task(target: A2aTarget, task: string): A2aResponse -> self.post(target, self.get_envelope(task))
+
+    // The envelope of message/send. The JSON-RPC id and the messageId are new on
+    // each call: the server does not use them to deduplicate.
+    send_envelope(skill: string, input: any, notification_id: string): any {
+        if (!skill.matches("[A-Za-z][A-Za-z0-9]*")) {
+            fail("A2A: invalid skill name")
+        }
+
+        if (notification_id.trim().is_empty()) {
+            fail("A2A: the notification id is empty")
+        }
+
+        var metadata = {skill: skill, input: input with { notification_id: notification_id }}
+        var message = {role: "user", messageId: uuid.v7(), parts: [{kind: "text", text: skill}], metadata: metadata}
+
+        return {jsonrpc: "2.0", id: uuid.v7(), method: "message/send", params: {message: message}}
+    }
+
+    // The envelope of tasks/get.
+    get_envelope(task: string): any {
+        if (task.trim().is_empty()) {
+            fail("A2A: the task id is empty")
+        }
+
+        return {jsonrpc: "2.0", id: uuid.v7(), method: "tasks/get", params: {id: task}}
+    }
+
+    // One http.post to the target with its token and timeout, read at the point of use.
+    post(target: A2aTarget, envelope: any): A2aResponse {
+        var timeout = Shell.timeout_from({timeout_variable: target?.timeout_variable ?? "", timeout: target?.timeout ?? ""})
+
+        return self.exchange(target.url, self.token(target), timeout, envelope)
+    }
+
+    // The HTTP exchange. A transport failure comes back in error, with the URL
+    // but never the token.
+    exchange(url: string, token: string, timeout: string, envelope: any): A2aResponse {
+        try {
+            var r = http.post(url: url, auth: {bearer: token}, body: envelope, timeout: timeout)
+
+            return {status: r.status, body: r.body ?? "", error: ""}
+        } catch (e) {
+            return {status: 0, body: "", error: Shell.summary("${e}")}
+        }
+    }
+
+    // The token of the target's credential, read with sensitive: true.
+    token(target: A2aTarget): string {
+        var name = target?.credential ?? ""
+
+        if (name.is_empty()) {
+            fail("A2A: the target has no credential variable")
+        }
+
+        var value = Config.env_value(Config.credential(name)).trim()
+
+        if (value.is_empty()) {
+            fail("${name}: missing")
+        }
+
+        return value
+    }
+
+    // Pure rule: the outcome of a response of message/send or tasks/get.
+    interpret(response: A2aResponse): A2aOutcome {
+        if (!response.error.is_empty()) {
+            return self.outcome(A2aOutcomeKind.Transport, "", null, response.error)
+        }
+
+        if (response.status == 401) {
+            return self.outcome(A2aOutcomeKind.Unauthorized, "", null, "HTTP 401: the server refused the token")
+        }
+
+        if (response.status != 200) {
+            return self.outcome(A2aOutcomeKind.Unexpected, "", null, "HTTP ${response.status}: ${Shell.summary(response.body)}")
+        }
+
+        var body = self.parse(response.body)
+
+        if (!is_object(body)) {
+            return self.outcome(A2aOutcomeKind.Unexpected, "", null, "the response is not a JSON-RPC object")
+        }
+
+        var error = body.get("error", null)
+
+        if (error != null) {
+            return self.error_outcome(error)
+        }
+
+        var task = body.get("result", null)
+
+        if (!is_object(task)) {
+            return self.outcome(A2aOutcomeKind.Unexpected, "", null, "the response has neither result nor error")
+        }
+
+        return self.task_outcome(task)
+    }
+
+    // A JSON-RPC error: -32602 is a refusal, -32001 an unknown task.
+    error_outcome(error: any): A2aOutcome {
+        var code = error?.code ?? 0
+        var message = "${error?.message ?? ""}"
+
+        if (code == -32602) {
+            return self.outcome(A2aOutcomeKind.Refused, "", null, "JSON-RPC -32602: ${message}")
+        }
+
+        if (code == -32001) {
+            return self.outcome(A2aOutcomeKind.UnknownTask, "", null, "JSON-RPC -32001: ${message}")
+        }
+
+        return self.outcome(A2aOutcomeKind.Unexpected, "", null, "JSON-RPC ${code}: ${message}")
+    }
+
+    // A task, by its state.
+    task_outcome(task: any): A2aOutcome {
+        var id = "${task.get("id", "") ?? ""}"
+        var state = "${task?.status?.state ?? ""}"
+
+        if (state == "completed") {
+            return self.completed(id, task)
+        }
+
+        if (state == "submitted" || state == "working") {
+            return self.outcome(A2aOutcomeKind.InProgress, id, null, state)
+        }
+
+        if (state == "failed" || state == "rejected") {
+            var text = self.first_text(task?.status?.message?.parts ?? [])
+            var reason = if (text.is_empty()) "the task ${state}" else text
+
+            return self.outcome(A2aOutcomeKind.Refused, id, null, "task ${state}: ${reason}")
+        }
+
+        return self.outcome(A2aOutcomeKind.Unexpected, id, null, "task in state ${if (state.is_empty()) "unknown" else state}")
+    }
+
+    // A completed task: the skill's output is the JSON text of the first part of
+    // the first artifact.
+    completed(id: string, task: any): A2aOutcome {
+        var artifacts = task.get("artifacts", [])
+        var parts = if (is_array(artifacts) && !artifacts.is_empty()) artifacts[0]?.parts ?? [] else []
+        var text = self.first_text(parts)
+        var output = self.parse(text)
+
+        if (!is_object(output)) {
+            return self.outcome(A2aOutcomeKind.Unexpected, id, null, "the result of the completed task is not a JSON object")
+        }
+
+        return self.outcome(A2aOutcomeKind.Completed, id, output, "completed")
+    }
+
+    // The text of the first part, or "".
+    first_text(parts: any): string {
+        if (!is_array(parts) || parts.is_empty()) {
+            return ""
+        }
+
+        var text = parts[0]?.text ?? ""
+
+        return if (is_string(text)) text else ""
+    }
+
+    // JSON text, or null when it is not JSON.
+    parse(text: string): any {
+        if (text.trim().is_empty()) {
+            return null
+        }
+
+        try {
+            return json.parse(text)
+        } catch (e) {
+            return null
+        }
+    }
+
+    outcome(kind: A2aOutcomeKind, task: string, response: any, reason: string): A2aOutcome -> {kind: kind, task: task, response: response, reason: reason}
+}

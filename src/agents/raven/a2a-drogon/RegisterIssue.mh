@@ -1,0 +1,20 @@
+// The only skill of the raven-a2a-drogon server (F07-T06), which serves Drogon
+// alone, with Drogon's token in MHL_SERVE_TOKEN:
+//
+//     mhl serve a2a --addr :8710 raven/a2a-drogon
+//
+// This directory holds this file only: every workflow declared here becomes a
+// skill of the server. The logic lives in ../lib/notifications.mh.
+import {RavenNotifications, RegisterIssueInput, RegisterIssueOutput} from "../lib/notifications.mh"
+
+/// Registers the link between a fix issue that Drogon opened and the failed execution, once per notification_id: a resend with the same notification_id gets the same answer, {status: "registered"}. Refuses a monorepo other than the instance's, ids that are not UUIDs and an issue number below 1. When the Raven's database is busy or locked, answers {status: "retry", reason}: send the same notification_id again later. Never opens nor changes an issue.
+export workflow RegisterIssue(req: RegisterIssueInput): RegisterIssueOutput {
+    // The whole answer, so that registered carries no reason field.
+    var answer = {status: ""}
+
+    output: answer
+
+    step Register {
+        self.answer = RavenNotifications.answer_register_issue(req, RavenNotifications.monorepo())
+    }
+}

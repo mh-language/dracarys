@@ -1,0 +1,141 @@
+// Process tests of the sync loop, raven/sync.mh (F04-T04, F04-CA07, F04-CA08).
+// Hooks do not run under mhl test and Name.run refuses a loop workflow, so each
+// case runs `mhl run raven/sync.mh` with a controlled environment (the env: option
+// of cmd.exec), --env-file /dev/null and its own --state-dir, against a local bare
+// repository. The database of each case is its own file, read by a separate
+// process (tests/fixtures/sync-runs.mh).
+import {SyncSupport} from "../../tests/sync-support.mh"
+import {TestSupport} from "../../tests/support.mh"
+import {Shell} from "../../common/shell.mh"
+
+tool SyncLoopCase {
+    // A case directory with an origin at A: {root, data, db, state, a}.
+    prepare(name: string): any {
+        var root = TestSupport.temp_dir(name)
+        var a = SyncSupport.origin(root)
+
+        dir.create(fs.join(root, "db"))
+
+        return {root: root, data: fs.join(root, "data"), db: fs.join(root, "db", "raven.db"), state: fs.join(root, "state"), a: a}
+    }
+
+    environment(c: any): any -> SyncSupport.environment(c.data, c.db, SyncSupport.url(c.root))
+
+    // The values that must not appear anywhere: the token of the environment.
+    leaks(result: any, c: any, runs: any[]): string[] -> TestSupport.occurrences(["ghp_k9q2_raven_process"], {stdout: result.stdout, stderr: result.stderr, runs: json.stringify(runs)}, c.state)
+
+    // The startup message on stderr, after the agreed prefix.
+    message(stderr: string): string {
+        var parts = stderr.trim().split("invalid configuration at startup: ")
+
+        return if (parts.size() == 2) parts[1] else ""
+    }
+}
+
+test sync_loop {
+    describe f04_ca08_max_cycles_2_ends_with_0_after_two_recorded_runs {
+        var c = SyncLoopCase.prepare("sync-loop-cycles")
+        var result = SyncSupport.run_loop(SyncLoopCase.environment(c) with { DRACARYS_MAX_CYCLES: "2" }, c.state)
+        var runs = SyncSupport.runs(c.db, fs.join(c.root, "dump"))
+
+        are_equal(result.exit_code, 0)
+        is_true(result.stdout.contains("raven sync started; interrupted runs closed: 0"))
+        is_true(result.stdout.contains("sync run 1: succeeded after 1 attempt(s) (clone); available: ${c.a}"))
+        is_true(result.stdout.contains("sync run 2: succeeded after 1 attempt(s) (fetch); available: ${c.a}"))
+        is_true(result.stdout.contains("loop \"RavenSync\" ran 2 iteration(s), stopped: break"))
+        are_equal(runs.map((row) -> {id: row.id, status: row.status, commit_sha: row.commit_sha, attempts: row.attempts}), [
+            {id: 1, status: "succeeded", commit_sha: c.a, attempts: 1},
+            {id: 2, status: "succeeded", commit_sha: c.a, attempts: 1}
+        ])
+        are_equal(SyncSupport.rev(fs.join(c.data, "monorepo"), "refs/dracarys/available"), c.a)
+        are_equal(SyncLoopCase.leaks(result, c, runs), [])
+
+        TestSupport.discard("sync-loop-cycles")
+    }
+
+    describe a_failed_run_is_recorded_and_the_process_still_ends_with_0 {
+        var c = SyncLoopCase.prepare("sync-loop-failure")
+        var environment = SyncLoopCase.environment(c) with { DRACARYS_MONOREPO_URL: "file://${fs.join(c.root, "missing.git")}" }
+        var result = SyncSupport.run_loop(environment, c.state)
+        var runs = SyncSupport.runs(c.db, fs.join(c.root, "dump"))
+
+        are_equal(result.exit_code, 0)
+        is_true(result.stdout.contains("sync run 1: failed at clone after 1 attempt(s) (clone); available: none: monorepo unavailable for execution: GIT_PERMANENT: git clone failed"))
+        are_equal(runs.size(), 1)
+        are_equal({status: runs[0].status, failed_operation: runs[0].failed_operation}, {status: "failed", failed_operation: "clone"})
+        is_false(fs.exists(fs.join(c.data, "monorepo")))
+
+        TestSupport.discard("sync-loop-failure")
+    }
+
+    describe f04_ca07_an_unexpected_error_in_one_iteration_does_not_end_the_process {
+        if (SyncSupport.is_root()) {
+            incomplete("running as root: a directory without permission can still be read")
+        } else {
+            var c = SyncLoopCase.prepare("sync-loop-unexpected")
+            var base = fs.join(c.root, "background")
+            var environment = SyncLoopCase.environment(c) with { DRACARYS_MAX_CYCLES: "2", RAVEN_INTERVAL: "2s" }
+
+            dir.create(c.data)
+            Shell.must_run(["chmod", "000", c.data], {timeout: "10s"})
+            SyncSupport.start(environment, c.state, base)
+
+            var first = SyncSupport.wait_for("${base}.log", "sync iteration failed", 60)
+
+            Shell.must_run(["chmod", "755", c.data], {timeout: "10s"})
+
+            var ended = SyncSupport.wait_for("${base}.exit", "\n", 60)
+            var log = fs.read("${base}.log")
+            var runs = SyncSupport.runs(c.db, fs.join(c.root, "dump"))
+
+            is_true(first)
+            is_true(ended)
+            are_equal(fs.read("${base}.exit").trim(), "0")
+            is_true(log.contains("sync iteration failed: sync run 1 failed at unknown"))
+            is_true(log.contains("sync run 2: succeeded after 1 attempt(s) (clone); available: ${c.a}"))
+            are_equal(runs.map((row) -> {status: row.status, failed_operation: row.failed_operation}), [
+                {status: "failed", failed_operation: "unknown"},
+                {status: "succeeded", failed_operation: null}
+            ])
+
+            TestSupport.discard("sync-loop-unexpected")
+        }
+    }
+
+    describe invalid_configuration_ends_with_1_before_the_first_run {
+        var c = SyncLoopCase.prepare("sync-loop-invalid")
+        var environment = SyncLoopCase.environment(c) with { RAVEN_INTERVAL: "5 minutes", RAVEN_BRANCH: "" }
+        var result = SyncSupport.run_loop(environment, c.state)
+
+        are_equal(result.exit_code, 1)
+        are_equal(SyncLoopCase.message(result.stderr), "RAVEN_BRANCH: missing; RAVEN_INTERVAL: expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)")
+        is_false(result.stderr.contains("5 minutes"))
+        is_false(fs.exists(c.db))
+        is_false(fs.exists(c.data))
+
+        TestSupport.discard("sync-loop-invalid")
+    }
+
+    describe max_cycles_is_validated_at_startup {
+        var c = SyncLoopCase.prepare("sync-loop-max")
+        var result = SyncSupport.run_loop(SyncLoopCase.environment(c) with { DRACARYS_MAX_CYCLES: "0" }, c.state)
+
+        are_equal(result.exit_code, 1)
+        are_equal(SyncLoopCase.message(result.stderr), "DRACARYS_MAX_CYCLES: expected format: integer greater than or equal to 1")
+
+        TestSupport.discard("sync-loop-max")
+    }
+
+    describe a_monorepo_url_with_embedded_credentials_is_refused_at_startup {
+        var c = SyncLoopCase.prepare("sync-loop-url")
+        var environment = SyncLoopCase.environment(c) with { DRACARYS_MONOREPO_URL: "https://x-access-token:ghp_k9q2_embedded@github.com/owner/repo.git" }
+        var result = SyncSupport.run_loop(environment, c.state)
+
+        are_equal(result.exit_code, 1)
+        are_equal(SyncLoopCase.message(result.stderr), "DRACARYS_MONOREPO_URL: credentials embedded in the URL are not accepted")
+        are_equal(TestSupport.occurrences(["ghp_k9q2_embedded", "x-access-token"], {stdout: result.stdout, stderr: result.stderr}, c.state), [])
+        is_false(fs.exists(c.db))
+
+        TestSupport.discard("sync-loop-url")
+    }
+}

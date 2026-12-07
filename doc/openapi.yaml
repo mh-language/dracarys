@@ -306,11 +306,14 @@ components:
           $ref: '#/components/schemas/AutomationId'
         origin:
           type: string
-          enum: [manual, scheduled, validation]
+          enum: [manual, validation]
+          description: |
+            manual for a request through POST /v1/executions, validation for a candidate
+            validation through POST /v1/internal/validations.
         status:
           type: string
           enum: [pending, running, succeeded, failed]
-          description: An execution with a retry scheduled is still in a non-terminal state.
+          description: An execution waiting for a retry is still in a non-terminal state.
         created_at:
           type: string
           format: date-time

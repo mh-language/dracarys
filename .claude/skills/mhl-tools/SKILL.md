@@ -190,8 +190,9 @@ mhl extension install mhl.a2a
 ```
 
 Without the package, `mhl lint` warns on the declaration and every call fails, naming that
-command. Other kinds come from installed adapters the same way
-(`extension data Cache from "mhl.data.redis" {...}`).
+command. The database and state packages are official too and install by the id their
+`from` names (`extension data Cache from "mhl.data.redis" {...}` needs
+`mhl extension install mhl.data.redis`); other kinds come from installed adapters the same way.
 
 ```mh
 extension mcp Issues {
@@ -237,7 +238,22 @@ var catalog = Tracker.list_tools()
 var reply = Translator.send("Translate 'hello' to French")
 
 log(reply.text, reply.context_id)
+
+// A typed skill of `mhl serve a2a`: its inputs go as metadata, its output
+// comes back as `data`. wait: false returns the task without polling.
+var task = Translator.send(skill: "Register", input: {issue_number: 42}, wait: false)
+var later = Translator.get_task(task.task_id, on_error: "result")
+if (later.kind == "error") {
+    log(later.reason, later.code)    // "rpc" -32001: the server lost the task
+} else {
+    log(later.data)
+}
 ```
+
+`catch (e)` binds an extension failure as text only. To act on an A2A error code, pass
+`on_error: "result"`: the failure comes back as `{kind: "error", method, reason, code,
+http_status, message, task_id, state}` (`reason`: `rpc`, `http`, `transport`,
+`invalid_response`, `poll_timeout`, `interrupted`). These options need `mhl.a2a` 1.1.0.
 
 Each call is stateless. `.call` on MCP takes the tool name and an arguments object. A
 server asking for interactive input (`input_required`) is rejected, so design around
@@ -253,6 +269,8 @@ one-shot calls.
 | Anywhere in a step or tool | returns `""` silently |
 | `env("KEY", "default")` or `env("KEY", default: "x")`, anywhere | returns the default, no fail-closed |
 
+A blank value (whitespace only) fails closed like an unset one in the fail-closed positions.
+
 Masking (`[REDACTED]` in every later output and error, a reference or mask in checkpoints)
 applies to a value read from the environment, never to a default:
 
@@ -261,7 +279,10 @@ applies to a value read from the environment, never to a default:
   `CLIENT`, `ENCRYPT` or `SIGNING`; and the value has 6+ characters and is not a number or
   `true`/`false`/`yes`/`no`/`null`/`none`. `GITHUB_TOKEN`, `OPENAI_API_KEY` are masked;
   `DB_SENHA`, `GITHUB_PAT`, `SORT_KEY` are not, nor a 5-character token.
-- **Explicit** with `env("DB_SENHA", sensitive: true)`: any name, any length.
+- **Explicit** with `env("DB_SENHA", sensitive: true)`: any name, any length, except a
+  blank value, which is never masked. A short value masks every occurrence of that text,
+  in output and in the string variables a checkpoint saves (a `--resume` reads them back
+  masked), so keep `sensitive: true` for real secrets.
 - **Always** for `env("KEY")` in agent `command`/`args`/`env` and extension properties,
   with or without `sensitive: true`.
 

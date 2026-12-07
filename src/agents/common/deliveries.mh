@@ -1,0 +1,250 @@
+// Deliveries: the pending A2A notifications of a sender (Drogon, Gendry,
+// Samwell) to the Three-Eyed Raven (F07-E04): RegisterIssue from Drogon and
+// OpenPullRequest from Gendry and Samwell (the migration by pull request
+// removed RegisterRelease; the delivery table drops it in F09-T01). The table delivery lives in the
+// sender's own SQLite (the same DDL in the three schemas); the caller opens it
+// with Db.open(Agent.<sender>) before calling here.
+//
+// - record writes the delivery, pending, before any send, with a new
+//   notification_id (UUID v7). Every resend repeats that id, and the skill on the
+//   Raven is idempotent by it: the A2A server does not deduplicate.
+// - process sends the due pending deliveries (message/send) and asks the server
+//   about the sent ones (tasks/get), and writes each transition:
+//   - a completed task whose answer ends the operation (terminal_statuses): the
+//     delivery becomes terminal with the answer;
+//   - a completed task whose answer asks to wait (waiting_statuses: retry, which
+//     every skill of the Raven gives on a transient failure, such as its
+//     database busy): back to pending, without becoming terminal, with error
+//     "retry: <reason>"; it is resent with the same notification_id after the
+//     backoff (F07-T11);
+//   - a completed task with any other answer: terminal, with the error;
+//   - a submitted or working task: sent, with the task id;
+//   - a task the server does not know (JSON-RPC -32001, for example after a
+//     restart of the server): resent at once with the same notification_id;
+//   - a refusal (JSON-RPC -32602, a failed or rejected task): terminal, with the
+//     reason in error;
+//   - HTTP 401: a configuration error of the token. The delivery stays pending
+//     with error "unauthorized: …" and is not resent automatically; the sender's
+//     next start (release_unauthorized) gives it one more try, since a fixed
+//     token needs a restart anyway;
+//   - a transport failure: nothing changes but the error, and the sender tries
+//     again in a later iteration;
+//   - anything else: back to pending, to be resent.
+// - attempts counts the message/send calls. A pending delivery is due when
+//   backoff_seconds(attempts) have passed since updated_at: 0 before the first
+//   send, then 1, 2, 4, … seconds, up to 300. A sent delivery is asked about on
+//   every call.
+// - Each write is conditional on the status read, so a delivery is never moved
+//   from a status it no longer has.
+import {Sqlite} from "db.mh"
+import {Shell} from "shell.mh"
+import {A2a, A2aTarget, A2aOutcome, A2aOutcomeKind} from "a2a.mh"
+
+/// The new values of a delivery after an outcome.
+export type DeliveryChange = { status: string, a2a_task?: string, attempts: number, response?: any, error?: string }
+
+/// One transition of a delivery, for the sender's log. from and to are the
+/// statuses; kind is the outcome (A2aOutcomeKind, as text); reason explains it;
+/// resent is true when the server had lost the task and the delivery was sent
+/// again with the same notification_id.
+export type DeliveryStep = { notification_id: string, operation: string, from: string, to: string, kind: string, reason: string, response?: any, error?: string, resent?: bool }
+
+export tool Deliveries {
+    // The A2A skills of the Three-Eyed Raven that a sender notifies.
+    operations(): string[] -> ["RegisterIssue", "OpenPullRequest"]
+
+    // The statuses of a skill's answer that end the delivery.
+    terminal_statuses(operation: string): string[] -> match operation {
+        "RegisterIssue" -> ["registered"]
+        "OpenPullRequest" -> ["opened", "revalidate"]
+        _ -> []
+    }
+
+    // The statuses of a skill's answer that keep the delivery pending, to be
+    // resent with the same notification_id: retry, in every skill of the Raven.
+    waiting_statuses(operation: string): string[] -> match operation {
+        "RegisterIssue" -> ["retry"]
+        "OpenPullRequest" -> ["retry"]
+        _ -> []
+    }
+
+    // Writes a pending delivery, before any send. Returns its notification_id.
+    record(operation: string, payload: any, now: string): string {
+        if (!self.operations().contains(operation)) {
+            fail("unknown delivery operation: ${operation}")
+        }
+
+        if (!is_object(payload)) {
+            fail("the payload of a delivery must be an object")
+        }
+
+        var id = uuid.v7()
+
+        Sqlite.exec("INSERT INTO delivery (notification_id, operation, payload, status, attempts, created_at, updated_at) VALUES (?1, ?2, ?3, 'pending', 0, ?4, ?4)", id, operation, payload, now)
+
+        return id
+    }
+
+    find(notification_id: string): any -> Sqlite.queryRow("SELECT notification_id, operation, payload, status, a2a_task, attempts, response, error, created_at, updated_at FROM delivery WHERE notification_id = ?1", notification_id)
+
+    // The deliveries that are not terminal, oldest first.
+    open(): any[] -> Sqlite.query("SELECT notification_id, operation, payload, status, a2a_task, attempts, response, error, created_at, updated_at FROM delivery WHERE status IN ('pending', 'sent') ORDER BY created_at, notification_id")
+
+    // The deliveries to process now.
+    due(now: string): any[] -> self.open().filter((row) -> self.is_due(row, now))
+
+    // Pure rule: a sent delivery is always due (its task is asked about); a
+    // pending one, when it is not held by a 401 and its backoff has passed.
+    is_due(row: any, now: string): bool {
+        if (row.status == "sent") {
+            return true
+        }
+
+        if (row.status != "pending" || self.is_held(row)) {
+            return false
+        }
+
+        return time.diff(now, row.updated_at) >= self.backoff_seconds(row.attempts)
+    }
+
+    // A delivery refused with HTTP 401 waits for the sender's next start.
+    is_held(row: any): bool -> "${row?.error ?? ""}".starts_with("unauthorized:")
+
+    // Seconds to wait after the last send: 0 before the first one, then 1, 2, 4,
+    // …, up to 300.
+    backoff_seconds(attempts: number): number {
+        if (attempts <= 0) {
+            return 0
+        }
+
+        var seconds = 1
+        var n = 1
+
+        while (n < attempts && seconds < 300) {
+            seconds = seconds * 2
+            n = n + 1
+        }
+
+        return if (seconds > 300) 300 else seconds
+    }
+
+    // Processes every due delivery against the target. Returns one step per
+    // delivery processed.
+    process(target: A2aTarget, now: string): DeliveryStep[] {
+        var steps = []
+
+        for (var row in self.due(now)) {
+            steps = steps.append(self.process_one(target, row, now))
+        }
+
+        return steps
+    }
+
+    // A sent delivery is asked about; a task the server does not know is resent
+    // at once, with the same notification_id. A pending one is sent.
+    process_one(target: A2aTarget, row: any, now: string): DeliveryStep {
+        if (row.status == "sent") {
+            var polled = A2a.interpret(A2a.get_task(target, row.a2a_task ?? ""))
+
+            if (polled.kind != A2aOutcomeKind.UnknownTask) {
+                return self.apply(row, polled, false, now)
+            }
+
+            var resent = A2a.interpret(A2a.send(target, row.operation, row.payload, row.notification_id))
+            var step = self.apply(row, resent, true, now)
+
+            return step with { reason: "${polled.reason}; resent with the same notification_id: ${step.reason}", resent: true }
+        }
+
+        return self.apply(row, A2a.interpret(A2a.send(target, row.operation, row.payload, row.notification_id)), true, now)
+    }
+
+    // Writes the change of an outcome and returns the step.
+    apply(row: any, outcome: A2aOutcome, sent: bool, now: string): DeliveryStep {
+        var change = self.change(row, outcome, sent)
+
+        self.save(row, change, now)
+
+        return {
+            notification_id: row.notification_id,
+            operation: row.operation,
+            from: row.status,
+            to: change.status,
+            kind: "${outcome.kind}",
+            reason: outcome.reason,
+            response: change?.response,
+            error: change?.error
+        }
+    }
+
+    // Pure rule: the new values of the delivery after the outcome. sent is true
+    // when the outcome answers a message/send, which counts as an attempt.
+    change(row: any, outcome: A2aOutcome, sent: bool): DeliveryChange {
+        var attempts = if (sent) row.attempts + 1 else row.attempts
+        var task = if (outcome.task.is_empty()) row?.a2a_task else outcome.task
+
+        return match outcome.kind {
+            A2aOutcomeKind.Completed -> self.answered(row, outcome, task, attempts)
+            A2aOutcomeKind.InProgress -> {status: "sent", a2a_task: task, attempts: attempts, response: row?.response, error: null}
+            A2aOutcomeKind.Refused -> {status: "terminal", a2a_task: task, attempts: attempts, response: row?.response, error: "refused: ${outcome.reason}"}
+            A2aOutcomeKind.Unauthorized -> {status: "pending", a2a_task: null, attempts: attempts, response: row?.response, error: "unauthorized: ${outcome.reason}"}
+            A2aOutcomeKind.UnknownTask -> {status: "pending", a2a_task: null, attempts: attempts, response: row?.response, error: "unknown task: ${outcome.reason}"}
+            A2aOutcomeKind.Transport -> {status: row.status, a2a_task: row?.a2a_task, attempts: attempts, response: row?.response, error: "transport: ${outcome.reason}"}
+            A2aOutcomeKind.Unexpected -> {status: "pending", a2a_task: null, attempts: attempts, response: row?.response, error: "unexpected: ${outcome.reason}"}
+        }
+    }
+
+    // A completed task: terminal, with the answer; pending again, without the
+    // task, when the answer asks to wait; terminal with the error when the answer
+    // is not one of the operation's.
+    answered(row: any, outcome: A2aOutcome, task: string, attempts: number): DeliveryChange {
+        var status = "${outcome.response?.status ?? ""}"
+
+        if (self.terminal_statuses(row.operation).contains(status)) {
+            return {status: "terminal", a2a_task: task, attempts: attempts, response: outcome.response, error: null}
+        }
+
+        if (self.waiting_statuses(row.operation).contains(status)) {
+            return {status: "pending", a2a_task: null, attempts: attempts, response: row?.response, error: "${status}: ${self.waiting_reason(outcome.response)}"}
+        }
+
+        return {status: "terminal", a2a_task: task, attempts: attempts, response: outcome.response, error: "unexpected answer of ${row.operation}: ${Shell.summary(json.stringify(outcome.response))}"}
+    }
+
+    // The reason of a waiting answer, short, or a default when it has none.
+    waiting_reason(response: any): string {
+        var reason = response?.reason
+
+        if (!is_string(reason) || reason.trim().is_empty()) {
+            return "the skill asked to send again later"
+        }
+
+        return Shell.summary(reason)
+    }
+
+    // Writes the change, only while the delivery still has the status read.
+    save(row: any, change: DeliveryChange, now: string): bool {
+        var sql = "UPDATE delivery SET status = ?2, a2a_task = ?3, attempts = ?4, response = ?5, error = ?6, updated_at = ?7 WHERE notification_id = ?1 AND status = ?8"
+
+        return Sqlite.exec(sql, row.notification_id, change.status, change?.a2a_task, change.attempts, change?.response, change?.error, now, row.status) == 1
+    }
+
+    // At the sender's start: the deliveries held by a 401 get one more try.
+    // Returns how many.
+    release_unauthorized(now: string): number -> Sqlite.exec("UPDATE delivery SET error = NULL, updated_at = ?1 WHERE status = 'pending' AND error LIKE 'unauthorized:%'", now)
+
+    // A line of the sender's log for a step.
+    describe(step: DeliveryStep): string {
+        var head = "delivery ${step.notification_id} (${step.operation}): ${step.from} -> ${step.to}"
+
+        if (step.to == "terminal" && (step?.error ?? "").is_empty()) {
+            return "${head}: ${json.stringify(step?.response)}"
+        }
+
+        if (!(step?.error ?? "").is_empty()) {
+            return "${head}: ${step.error}"
+        }
+
+        return "${head}: ${step.reason}"
+    }
+}

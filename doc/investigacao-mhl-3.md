@@ -2,7 +2,7 @@
 
 Testes da [Fase 00](../specs/fase-00-testes-iniciais-mhl/spec.md). Cada item registra a pergunta, o programa de teste, o comando, a saída observada e a consequência para o [plano](../specs/plano.md). Os programas ficam em [`specs/fase-00-testes-iniciais-mhl/sondas/`](../specs/fase-00-testes-iniciais-mhl/sondas/), um diretório por tarefa. Para reproduzir, rode o comando indicado a partir do diretório do teste, com o estado e as saídas num diretório temporário (veja "Reprodução" no resumo).
 
-As seis limitações que viraram [solicitações](solicitacoes-mhl/) foram resolvidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1; veja a [verificação do MHL 3.1.0](#verificação-do-mhl-310-e-do-mhldatasqlite-101).
+As seis limitações que viraram [solicitações](solicitacoes-mhl/) foram resolvidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1; veja a [verificação do MHL 3.1.0](#verificação-do-mhl-310-e-do-mhldatasqlite-101). As solicitações 7 e 8, abertas depois dela, foram resolvidas no MHL 3.2.0 e no `mhl.a2a` 1.1.0; veja a [verificação do MHL 3.2.0](#verificação-do-mhl-320-e-do-mhla2a-110).
 
 Os arquivos e as saídas das sondas mantêm os nomes da época, em português. As consequências citam os nomes atuais do código, em inglês, conforme o [glossário](glossario.md).
 
@@ -746,11 +746,71 @@ sem o cabeçalho → "";  sem --principal-header → "";  sem token ou token err
 - O estouro de `timeout:` no `cmd.exec` e no `cmd.exec_all` mata o grupo com SIGKILL, sem a carência que o `timeout -k` dá. No Windows a árvore também é encerrada direto. A carência do runtime (`DefaultKillGrace`, 10 s) só vale para agentes.
 - O `--principal-header` confia no cabeçalho de quem tem o token. Com um token só, qualquer remetente pode se declarar outro. A identidade forte continua sendo um token por remetente, ou um gateway que fixe o cabeçalho.
 - O lint não acusa argumento nomeado desconhecido em `env()`; a execução acusa.
-- `env(nome, sensitive: true)` mascara o valor qualquer que seja o tamanho, inclusive em branco. Com `X_TOKEN=" "`, todo espaço da saída seguinte vira `[REDACTED]` (`Validate[REDACTED]a[REDACTED]step:`); com `X_TOKEN="a"`, toda letra `a` (`v[REDACTED]lue`). Programa: `mask/blank.mh`. O código contorna com `Config.env_value`, que só relê com `sensitive: true` um valor que não está em branco; um valor de 1 a 5 caracteres ainda desfigura a saída. [Solicitação](solicitacoes-mhl/sensivel-em-valor-curto.md).
+- `env(nome, sensitive: true)` mascara o valor qualquer que seja o tamanho, inclusive em branco. Com `X_TOKEN=" "`, todo espaço da saída seguinte vira `[REDACTED]` (`Validate[REDACTED]a[REDACTED]step:`); com `X_TOKEN="a"`, toda letra `a` (`v[REDACTED]lue`). Programa: `mask/blank.mh`. O código contorna com `Config.env_value`, que só relê com `sensitive: true` um valor que não está em branco; um valor de 1 a 5 caracteres ainda desfigura a saída. [Solicitação](solicitacoes-mhl/resolvidas/sensivel-em-valor-curto.md), resolvida no [MHL 3.2.0](#verificação-do-mhl-320-e-do-mhla2a-110).
 - Uma `tool` com um método chamado `run` passa no lint, mas qualquer chamada a ela falha na execução com `undefined variable "<Tool>"`. Programa: `run-method/run-method.mh`. O projeto não tem método com esse nome; basta evitá-lo.
 - A base de fusos embutida só entra quando o sistema não tem a sua: o runtime chama o `time.LoadLocation` do Go, que procura antes em `/usr/share/zoneinfo`. Os resultados de conversão são os mesmos, mas no macOS, cujo disco não diferencia maiúsculas, `america/sao_paulo` é aceito; no `alpine:3.20` (sem `zoneinfo`) e no `debian:bookworm-slim` (com `tzdata`), é recusado. `Brazil/East`, `EST5EDT`, `UTC` e `Etc/UTC` são aceitos nos três; `Brazil/Sao_Paulo`, `GMT-3` e `America/Nowhere` são recusados nos três. Programa: `tz/names.mh`.
 
 **Consequência.** A adoção do 3.1.0 e os contornos que ela permite remover estão em "Bloqueios e decisões" do [`progresso.md`](../specs/progresso.md#bloqueios-e-decisões).
+
+## Verificação do MHL 3.2.0 e do `mhl.a2a` 1.1.0
+
+**Pergunta.** O MHL 3.2.0 e o `mhl.a2a` 1.1.0, publicados em 2026-12-07, atendem as solicitações [7](solicitacoes-mhl/resolvidas/sensivel-em-valor-curto.md) e [8](solicitacoes-mhl/resolvidas/cliente-a2a.md)? O projeto continua passando com o 3.2.0?
+
+**Versões.**
+- `mhl version` → `mhl 3.2.0`, do `mhl-3.2.0-darwin-arm64.tar.gz` da release `v3.2.0`, com sha256 `46a05332dc5f5f2aa82ea63ca5f63dfcb739b38c35da5d8be77804bd6a5a4023`, que confere com o `checksums.txt`. O binário ficou numa pasta de rascunho; o `~/.mhl/bin/mhl` do projeto continua no 3.1.0.
+- `mhl.a2a` 1.1.0, da release `packages-v1.2.0`: `…/packages-v1.2.0/mhl-a2a.tar.gz#sha256=052e0b8a73b6ef6b6ecea0ed9717cddedd5692c305d3dbccdf0a052ce761bcfe`.
+  - O 3.2.0 ainda lista a `packages-v1.1.1`: `mhl extension install mhl.a2a` instala o 1.0.0.
+  - O 1.1.0 só entra pela URL e com `--allow-unofficial`, porque desde o 3.2.0 os ids `mhl.*` são reservados aos pacotes listados. O lock o marca com `"unofficial": true`.
+  - O código da linguagem já lista a `packages-v1.2.0`, mas isso só chega numa release seguinte do runtime.
+- As skills do 3.2.0 em `~/dev/mhl-lang/skills` diferem das copiadas em `.claude/skills` em três arquivos:
+  - `mhl-tools/SKILL.md` documenta o `send` tipado, o `on_error: "result"` e a regra do valor curto;
+  - `mhl-agents/SKILL.md` diz que `env()` em `command` e `args` recusa também o valor em branco;
+  - `mhl-language/references/stdlib.md` acrescenta `uuid.is_valid` e as opções do `mhl.a2a`.
+
+**Programas.** Em [`specs/fase-00-testes-iniciais-mhl/sondas/mhl-3.2.0/`](../specs/fase-00-testes-iniciais-mhl/sondas/mhl-3.2.0/), com o README que diz como rodar:
+- `mask/blank.mh` e `mask/long.mh`, para a solicitação 7;
+- `a2a/client/criteria.mh` contra `a2a/server/` (skills `Register`, tipada, e `Wait`, de 3 s), para os critérios 1 a 3 da solicitação 8;
+- `a2a/client/plain.mh` contra `a2a/server-wait/` (só `Wait`), para o critério 4.
+
+**Saída observada.**
+```text
+# mask/: X_TOKEN lido com sensitive: true
+X_TOKEN=' '        → value size: 1;  Validate a step: after   (nada mascarado)
+X_TOKEN=''         → value size: 0;  Validate a step: after
+X_TOKEN='a'        → v[REDACTED]lue size: 1;  V[REDACTED]lid[REDACTED]te [REDACTED] step: [REDACTED]fter
+                     (o mesmo que no 3.1.0; a regra agora está documentada na skill mhl-tools)
+X_TOKEN='abcdef123' (long.mh) → token is [REDACTED]
+
+# a2a/client/criteria.mh, contra mhl serve a2a (3.2.0) com Register e Wait
+1 typed: state=completed data={"issue":42,"status":"registered"}
+2 no-wait: returned after 0s state=submitted task_id_set=true
+2 get_task after 4s: state=completed data={"label":"y","status":"done"}
+3 unknown task: kind=error reason=rpc code=-32001
+3 wrong token: kind=error reason=http code=401 http=401
+3 server down: kind=error reason=transport code=0
+4 plain send error (two skills, as before): … message.metadata.skill is required … (code -32602)
+
+# a2a/client/plain.mh, contra o servidor com só Wait
+4 plain send after 3s: state=completed data={"label":"x","status":"done"}
+4 token echo: [REDACTED]
+```
+
+**Projeto.** Com o 3.2.0 à frente no `PATH` e o bundle do `mhl.data.sqlite` 1.0.1: `mhl lint src/agents` e `mhl lint src/tests` → `No problems found.`; `mhl test src/agents` → `1872 passed, 0 failed`. O código não põe `env()` em `command` nem em `args` de agente, então a recusa do valor em branco não o afeta.
+
+**Conclusões.**
+- A solicitação 7 foi atendida. Um valor em branco não é mais mascarado. Um valor curto continua trocado onde aparecer, mas a skill `mhl-tools` documenta a regra, que é a segunda forma aceita pelo critério 2. O contorno `Config.env_value` saiu com a adoção do 3.2.0.
+- A solicitação 8 foi atendida pelo `mhl.a2a` 1.1.0 com o servidor do 3.2.0, que devolve a saída também como dado (`data`).
+- Três pontos pesam antes de trocar o `common/a2a.mh` pelo pacote:
+  - **Instalação.** Até uma release do runtime listar a `packages-v1.2.0`, o 1.1.0 exige `--allow-unofficial`, inclusive no `mhl extension bundle` da imagem.
+  - **Timeout.** Cada requisição tem um prazo fixo de 60 s (`defaultTimeout`, em `client.go`), sem propriedade na declaração. O `DROGON_HTTP_TIMEOUT` deixaria de valer para o A2A.
+  - **Token.** O pacote lê o token no `headers:` da declaração `extension a2a`, fora de uma `tool`, e a regra de credenciais do `AGENTS.md` pede a leitura dentro de uma `tool`. A [sonda](../specs/fase-00-testes-iniciais-mhl/sondas/mhl-a2a-1.1.0/#token-no-headers-da-declaração) mostrou que os riscos que a regra evita não acontecem:
+    - o checkpoint guarda o resultado do `send` e o Agent Card, sem o token;
+    - o log e os erros mostram `[REDACTED]`;
+    - o processo da extensão recebe só as variáveis do manifesto (proxy e certificados), e o token chega a ele pelo protocolo, sem passar por argv.
+
+    O conflito é com a letra da regra, que precisa citar o `headers:` de extensão quando o pacote for adotado. Há um efeito colateral: sem valor padrão, um `env()` em propriedade de extensão é tratado como credencial, então a URL do Raven, lida com `url: env(...)`, vira `[REDACTED]` em toda saída seguinte, inclusive nos erros de entrega. O contorno é `env(..., default: "")`, que perde a recusa automática da variável ausente; o pedido entrou na [solicitação 9](solicitacoes-mhl/timeout-do-cliente-a2a.md).
+
+**Consequência.** O projeto adotou o MHL 3.2.0 em 2026-12-07 (decisão do usuário): runtime do host, imagem, skills e `Config.env_value`, que deixou de reler a variável. O `common/a2a.mh` continua, e o prazo fixo virou a [solicitação 9](solicitacoes-mhl/timeout-do-cliente-a2a.md).
 
 ## Processo em segundo plano (Drogon contínuo)
 

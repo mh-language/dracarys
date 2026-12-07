@@ -8,8 +8,9 @@
 //   on session_start of the loops.
 // - A credential is read with env(name, sensitive: true), so the runtime masks its
 //   value in every later output and in checkpoints, whatever its name and length
-//   (MHL 3.1.0). A blank value is not marked: it counts as missing, and masking
-//   " " would hide every space of the later output, startup message included.
+//   (MHL 3.1.0). Since MHL 3.2.0 the runtime never masks a blank value, which
+//   counts as missing here. A value of 1 to 5 characters is still masked wherever
+//   its text appears, so a short credential garbles the later output.
 // - An empty variable (or one with only spaces) counts as missing: env() cannot
 //   tell the two apart (F00-T03).
 // - No message cites the received value.
@@ -226,17 +227,9 @@ export tool Config {
         return if (value.is_empty()) variable.default else value
     }
 
-    // The variable's text in the environment. A sensitive one with a non-blank
-    // value is read again with sensitive: true, which marks the value for masking.
-    env_value(variable: Variable): string {
-        var value = env(variable.name)
-
-        if (!variable.sensitive || value.trim().is_empty()) {
-            return value
-        }
-
-        return env(variable.name, sensitive: true)
-    }
+    // The variable's text in the environment. A sensitive one is read with
+    // sensitive: true, which marks a non-blank value for masking (MHL 3.2.0).
+    env_value(variable: Variable): string -> if (variable.sensitive) env(variable.name, sensitive: true) else env(variable.name)
 
     names(declaration: Variable[]): string[] -> declaration.map((variable) -> variable.name)
 

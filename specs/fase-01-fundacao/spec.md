@@ -64,7 +64,7 @@ Fase 00 concluída, com as premissas confirmadas ou os ajustes aprovados.
       - entrada: parameters JSON, idempotency_key, content_hash, key_expires_at;
       - datas: created_at, started_at, finished_at;
       - execução: attempts, reserved_until, executed_version, candidate_version_id, profile_id, issue_number;
-      - saída: result JSON, failure_class, schedule_key UNIQUE;
+      - saída: result JSON, failure_class (a coluna `schedule_key` UNIQUE saiu em 2026-12-06, com o agendamento);
     - `attempt` (command_id, number, started_at, ended_at, outcome, failure_code, message, exit_code);
     - `delivery`, a fila de notificações da Fase 07.
   - **Raven:** `sync_run` (id, started_at, ended_at, status, branch, commit_sha, failed_operation, error, attempts), `notification` (notification_id PK, sender, operation, payload JSON, status, response JSON, received_at, updated_at), `issue_execution_link`, `pull_request` e `release`.
@@ -74,7 +74,7 @@ Fase 00 concluída, com as premissas confirmadas ou os ajustes aprovados.
   - **Comuns:** `DRACARYS_INSTANCE_ID`, `DRACARYS_DATA_DIR` (diretório persistente), `DRACARYS_MONOREPO_URL`, `DRACARYS_MONOREPO` (`owner/repo`) e `GITHUB_API_URL` (padrão `https://api.github.com`).
   - **Drogon:**
     - banco e catálogo: `DROGON_DB`, `DROGON_ENABLED_AUTOMATIONS`, `DROGON_ENABLED_PROFILES`;
-    - agendamento: `DROGON_SCHEDULER_ENABLED` e `DROGON_TIME_ZONE` (o crontab fica fora das variáveis, montado por configuração no `supercronic`);
+    - agendamento: nenhuma variável desde 2026-12-06, quando o Dracarys deixou de agendar execuções (antes, `DROGON_SCHEDULER_ENABLED` e `DROGON_TIME_ZONE`);
     - execução: `DROGON_MAX_ATTEMPTS`, `DROGON_MAX_CONCURRENT`, `DROGON_ATTEMPT_TIMEOUT`, `DROGON_TIMEOUT_GRACE`, `DROGON_BUILD_TIMEOUT`;
     - triagem: `DROGON_RETRY_FAILURES`, `DROGON_ISSUE_FAILURES`;
     - credencial e monitor: `DROGON_GITHUB_TOKEN`, `DROGON_RAVEN_URL`, `DROGON_RAVEN_TOKEN`.
@@ -99,7 +99,7 @@ Fase 00 concluída, com as premissas confirmadas ou os ajustes aprovados.
   - A2A com um servidor por remetente;
   - credencial de IA do Samwell;
   - IA padrão Claude Code;
-  - agendamento pelo sistema operacional: o `supercronic` do contêiner, com crontab por configuração, ou o Agendador de Tarefas acordam ciclos do Drogon, que deixa de ser daemon;
+  - agendamento pelo sistema operacional: o `supercronic` do contêiner, com crontab por configuração, ou o Agendador de Tarefas acordam ciclos do Drogon, que deixa de ser daemon (substituída em 2026-12-06 pelo Drogon contínuo e, no mesmo dia, pela decisão "Sem agendamento");
   - contrato da automação por arquivos;
   - dublês de teste em C#;
   - um serviço por processo no compose;

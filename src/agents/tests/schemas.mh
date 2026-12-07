@@ -24,7 +24,7 @@ export tool Schemas {
     }
 
     indexes(agent: Agent): string[] -> match agent {
-        Agent.Drogon -> ["command_deadline", "command_idempotency", "command_queue", "command_schedule_key", "delivery_status"]
+        Agent.Drogon -> ["command_deadline", "command_idempotency", "command_queue", "delivery_status"]
         Agent.Raven -> ["issue_execution_link_execution", "notification_operation", "pull_request_candidate", "pull_request_issue", "release_status", "release_tag", "sync_run_status"]
         Agent.Gendry -> ["candidate_attempt", "delivery_status", "fix_attempt_open", "handoff_issue", "issue_state", "validation_candidate", "validation_execution"]
         Agent.Samwell -> ["cycle_automation", "cycle_date", "delivery_status", "migration_validation_cycle", "publication_automation", "publication_tag"]

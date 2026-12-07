@@ -1,0 +1,35 @@
+// Fixture of F07-CA02 (src/tests/e2e/issues.test.mh). It runs in a one-off
+// container of the drogon service, while drogon is stopped:
+//
+//     docker compose -f src/tests/e2e/compose.test.yml run --rm --no-deps -T drogon \
+//         mhl run /opt/dracarys/agents/tests/fixtures/drogon-issue.mh \
+//         --env-file /dev/null --state-dir /tmp/drogon-issue --input command=<id>
+//
+// It does what Drogon's main loop does for a fixable command before writing the
+// issue in it (DrogonLoop.issue_of: the search of an open issue that names the
+// execution, then the creation) and stops there, without DrogonIssues.record:
+// the state of a Drogon killed between the creation of the issue and the write
+// of its number. It prints "issue: {number, html_url, created}".
+import {Db, Agent} from "../../common/db.mh"
+import {DrogonIssues} from "../../drogon/lib/issues.mh"
+import {DrogonLoop} from "../../drogon/drogon.mh"
+
+/// Opens the fix issue of a command as Drogon would, without writing it in the command (E2E only).
+workflow DrogonIssueWithoutRecord {
+    /// Id of a failed, fixable command without an issue.
+    input command: string
+
+    step Open {
+        Db.open(Agent.Drogon)
+
+        var row = DrogonIssues.find_command(command)
+
+        if (row == null || row.failure_class != "fixable" || row.issue_number != null) {
+            fail("command ${command} is not a fixable failure without an issue")
+        }
+
+        var opened = DrogonLoop.issue_of(DrogonLoop.settings(), row)
+
+        log("issue: ${json.stringify({number: opened.issue.number, html_url: opened.issue.html_url, created: opened.created})}")
+    }
+}

@@ -1,21 +1,222 @@
-# E2E stack of the Dracarys tests. First version (F04-T06): only the FakeGitHub,
-# for the Three-Eyed Raven's sync scenarios (sync.test.mh). F05-T10 completes it
-# with the gateway, the API, the Drogon, the Raven's sync and the FakeTargetApp.
+# E2E stack of the Dracarys tests, from the repository root. Drogon's execution
+# scenarios (F05-T11) and the issues and notifications scenarios (F07-T09) each
+# need a fresh stack on each run:
+#
+#   docker compose -f src/tests/e2e/compose.test.yml down -v
+#   docker compose -f src/tests/e2e/compose.test.yml up -d --build
+#   mhl test src/tests/e2e/execution.test.mh     (or issues.test.mh)
+#   docker compose -f src/tests/e2e/compose.test.yml down -v
+#
+# execution.test.mh moves the remote's main from A to B and then to a commit C,
+# and the Raven never goes back (pull --ff-only), so a second run starts again
+# from `down -v`.
+#
+# The Three-Eyed Raven's sync scenarios (F04-T06) need only the FakeGitHub:
 #
 #   docker compose -f src/tests/e2e/compose.test.yml up -d --build fake-github
 #   mhl test src/tests/e2e/sync.test.mh
-#   docker compose -f src/tests/e2e/compose.test.yml down
+#   docker compose -f src/tests/e2e/compose.test.yml down -v
 #
-# - The bare repositories come from a host directory mounted at /srv/git, laid out
-#   as <owner>/<repo>.git: FAKE_GITHUB_REPOS_DIR (an absolute path), by default
-#   src/tests/e2e/repos, outside git. The tests build them there with
-#   test-monorepo/build.mh. On Linux, create the directory before `up`, so that it
-#   belongs to the user who runs the tests and not to root.
-# - The port is published only on 127.0.0.1: FAKE_GITHUB_PORT, 18080 by default.
-# - The tokens are the fake's defaults (token-raven has contents:read).
+# Order of the two suites: sync.test.mh before the `up` of the whole stack or
+# after its `down -v`, never with raven-sync up. The FakeGitHub counts the
+# injected git faults (and their skip) across every authenticated client, so
+# the stack's Raven, which fetches every RAVEN_INTERVAL, would consume them.
+# execution.test.mh and issues.test.mh inject no git fault (issues.test.mh
+# injects only REST faults, on the creation of issues).
+#
+# Services (F05-T10, F05-E07):
+# - nginx: the external gateway, outside the Dracarys image, in front of the api.
+#   The tests call the API only through it, at 127.0.0.1:E2E_GATEWAY_PORT.
+# - api, drogon and raven-sync: the Dracarys image (src/deployment/docker/Dockerfile),
+#   linux/amd64 to match the profile linux-dotnet8-x64 of extract-orders, with
+#   the .NET 10 SDK and the real .NET 8 runtime (no roll forward). They share the
+#   named volume dracarys-data at /var/lib/dracarys (DRACARYS_DATA_DIR): the
+#   databases, the Raven's copy of the monorepo (monorepo/), the work of each
+#   command (work/), the logs and the --state-dir of each service (state/).
+# - validate-raven and validate-drogon: the startup validation, which must end
+#   with 0 before raven-sync, raven-a2a-drogon and drogon start
+#   (service_completed_successfully).
+# - raven-a2a-drogon (F07-T07): the Three-Eyed Raven's A2A server for Drogon,
+#   `mhl serve a2a --addr :8710 /opt/dracarys/agents/raven/a2a-drogon`, whose only
+#   skill is RegisterIssue. One server per sender: its token, in MHL_SERVE_TOKEN
+#   (never --token, which would put the value in argv), is the DROGON_RAVEN_TOKEN
+#   of drogon. It writes to the Raven's database (RAVEN_DB) in the shared volume.
+# - prepare-monorepo: builds the test monorepo with test-monorepo/build.mh into
+#   the bare repository e2e/monorepo of the FakeGitHub (commit A on main, B on
+#   fixture-b, the SHAs in fixture.json), before raven-sync. Each `up` rebuilds
+#   it, so the remote starts at A; `down -v` also discards the Raven's copy.
+# - fake-github and fake-target-app: the C# doubles of src/tests (Phase 03).
+#
+# Every daemon runs with --env-file /dev/null and its own --state-dir, without
+# --resume. drogon has init: true, so that the container's init reaps the
+# worker processes that drogon/drogon.mh starts in the background (without it
+# they become zombies; probe mhl-3.1.0/detach/).
+#
+# Ports, published only on 127.0.0.1:
+# - E2E_GATEWAY_PORT, 18000 by default: the gateway;
+# - FAKE_GITHUB_PORT, 18080 by default: the FakeGitHub (REST, git over HTTP, /_control);
+# - FAKE_TARGET_APP_PORT, 18081 by default: the FakeTargetApp, whose /_control
+#   the tests use to change the layout and the mode;
+# - RAVEN_A2A_DROGON_PORT, 18710 by default: raven-a2a-drogon, which
+#   issues.test.mh calls with the right token and with a wrong one.
+#
+# The bare repositories come from a host directory mounted at /srv/git, laid out
+# as <owner>/<repo>.git: FAKE_GITHUB_REPOS_DIR (an absolute path), by default
+# src/tests/e2e/repos, outside git. On Linux, create the directory before `up`,
+# so that it belongs to the user who runs the tests (uid 1000 writes it from the
+# Dracarys image) and not to root.
+#
+# The Drogon policy is the test policy of doc/fixtures-de-teste.md: limit 1, at
+# most 2 attempts, 2 s per attempt, retry TIMEOUT and APPLICATION_UNAVAILABLE,
+# open an issue for ELEMENT_NOT_FOUND, only extract-orders and linux-dotnet8-x64
+# enabled. DROGON_MAX_CONCURRENT, DROGON_ATTEMPT_TIMEOUT,
+# DROGON_ENABLED_AUTOMATIONS and DROGON_ENABLED_PROFILES can be overridden from
+# the host environment of `docker compose up`. execution.test.mh recreates only
+# drogon with them (`up -d --force-recreate --no-deps drogon`, with no command
+# running): DROGON_ATTEMPT_TIMEOUT=30s for the barrier scenarios (EX-07, MO-03),
+# and extract-orders-audit with the profile linux-dotnet7-x64 for EX-06.
+# No scenario depends on the recovery of orphaned commands, so
+# DROGON_BUILD_TIMEOUT keeps its 10m (a reservation deadline of about 686 s).
+#
+# The tokens are the doubles' defaults (token-raven has contents:read,
+# token-drogon opens issues) and the shared secret of raven-a2a-drogon
+# (token-raven-a2a-drogon). No real credential goes here.
 name: dracarys-e2e
 
+x-dracarys-image: &dracarys-image
+  build:
+    context: ../../..
+    dockerfile: src/deployment/docker/Dockerfile
+    args:
+      DRACARYS_DOTNET_SDK_VERSION: "10.0"
+      DRACARYS_DOTNET_RUNTIMES: "8.0"
+  image: dracarys/dracarys:test
+  platform: linux/amd64
+
+x-common-environment: &common-environment
+  DRACARYS_INSTANCE_ID: e2e-1
+  DRACARYS_DATA_DIR: /var/lib/dracarys
+  DRACARYS_MONOREPO_URL: http://fake-github:8080/e2e/monorepo.git
+  DRACARYS_MONOREPO: e2e/monorepo
+  GITHUB_API_URL: http://fake-github:8080
+
+x-raven-environment: &raven-environment
+  <<: *common-environment
+  RAVEN_DB: /var/lib/dracarys/raven.db
+  RAVEN_BRANCH: main
+  RAVEN_INTERVAL: 2s
+  RAVEN_MAX_ATTEMPTS: "2"
+  RAVEN_ATTEMPT_TIMEOUT: 60s
+  RAVEN_RETRY_FAILURES: GIT_TRANSIENT
+  RAVEN_GITHUB_TOKEN: token-raven
+
+x-drogon-environment: &drogon-environment
+  <<: *common-environment
+  DROGON_DB: /var/lib/dracarys/drogon.db
+  DROGON_ENABLED_AUTOMATIONS: ${DROGON_ENABLED_AUTOMATIONS:-extract-orders}
+  DROGON_ENABLED_PROFILES: ${DROGON_ENABLED_PROFILES:-linux-dotnet8-x64}
+  DROGON_MAX_ATTEMPTS: "2"
+  DROGON_MAX_CONCURRENT: ${DROGON_MAX_CONCURRENT:-1}
+  DROGON_ATTEMPT_TIMEOUT: ${DROGON_ATTEMPT_TIMEOUT:-2s}
+  DROGON_TIMEOUT_GRACE: 1s
+  DROGON_BUILD_TIMEOUT: 10m
+  DROGON_RETRY_FAILURES: TIMEOUT,APPLICATION_UNAVAILABLE
+  DROGON_ISSUE_FAILURES: ELEMENT_NOT_FOUND
+  DROGON_GITHUB_TOKEN: token-drogon
+  # The Three-Eyed Raven's A2A server for Drogon (Phase 07); the token is the
+  # MHL_SERVE_TOKEN of raven-a2a-drogon.
+  DROGON_RAVEN_URL: http://raven-a2a-drogon:8710
+  DROGON_RAVEN_TOKEN: token-raven-a2a-drogon
+  DROGON_HTTP_TIMEOUT: 10s
+  # Read by the automations (AUTOMATION-CONTRACT.md), which the worker processes
+  # start with the Drogon's environment minus the credentials.
+  DRACARYS_TARGET_URL: http://fake-target-app:8080
+
 services:
+  nginx:
+    image: nginx:1.30-alpine
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "127.0.0.1:${E2E_GATEWAY_PORT:-18000}:8080"
+    depends_on:
+      - api
+
+  api:
+    <<: *dracarys-image
+    command: ["dotnet", "/opt/dracarys/api/Dracarys.Api.dll"]
+    working_dir: /opt/dracarys/api
+    environment:
+      DRACARYS_API_DB: /var/lib/dracarys/drogon.db
+      DRACARYS_DATA_DIR: /var/lib/dracarys
+      ASPNETCORE_URLS: http://+:8080
+    volumes:
+      - dracarys-data:/var/lib/dracarys
+
+  validate-drogon:
+    <<: *dracarys-image
+    command: ["mhl", "run", "/opt/dracarys/agents/drogon/validate.mh", "--env-file", "/dev/null", "--state-dir", "/tmp/validate-drogon"]
+    environment: *drogon-environment
+
+  drogon:
+    <<: *dracarys-image
+    command: ["mhl", "run", "/opt/dracarys/agents/drogon/drogon.mh", "--env-file", "/dev/null", "--state-dir", "/var/lib/dracarys/state/drogon"]
+    init: true
+    environment: *drogon-environment
+    volumes:
+      - dracarys-data:/var/lib/dracarys
+    depends_on:
+      validate-drogon:
+        condition: service_completed_successfully
+      raven-sync:
+        condition: service_started
+      raven-a2a-drogon:
+        condition: service_started
+      fake-target-app:
+        condition: service_started
+
+  validate-raven:
+    <<: *dracarys-image
+    command: ["mhl", "run", "/opt/dracarys/agents/raven/validate.mh", "--env-file", "/dev/null", "--state-dir", "/tmp/validate-raven"]
+    environment: *raven-environment
+
+  raven-sync:
+    <<: *dracarys-image
+    command: ["mhl", "run", "/opt/dracarys/agents/raven/sync.mh", "--env-file", "/dev/null", "--state-dir", "/var/lib/dracarys/state/raven-sync"]
+    environment: *raven-environment
+    volumes:
+      - dracarys-data:/var/lib/dracarys
+    depends_on:
+      validate-raven:
+        condition: service_completed_successfully
+      prepare-monorepo:
+        condition: service_completed_successfully
+      fake-github:
+        condition: service_started
+
+  raven-a2a-drogon:
+    <<: *dracarys-image
+    command: ["mhl", "serve", "a2a", "--addr", ":8710", "/opt/dracarys/agents/raven/a2a-drogon"]
+    environment:
+      <<: *raven-environment
+      MHL_SERVE_TOKEN: token-raven-a2a-drogon
+    volumes:
+      - dracarys-data:/var/lib/dracarys
+    ports:
+      - "127.0.0.1:${RAVEN_A2A_DROGON_PORT:-18710}:8710"
+    depends_on:
+      validate-raven:
+        condition: service_completed_successfully
+
+  prepare-monorepo:
+    <<: *dracarys-image
+    command: ["mhl", "run", "/opt/dracarys/tests/test-monorepo/build.mh", "--input", "target=/srv/git/e2e/monorepo.git", "--input", "source=/opt/dracarys/tests/test-monorepo", "--env-file", "/dev/null", "--state-dir", "/tmp/prepare-monorepo"]
+    volumes:
+      # src/tests next to the image's /opt/dracarys/agents, so that the relative
+      # imports of build.mh (../../agents/common/...) resolve.
+      - ..:/opt/dracarys/tests:ro
+      - ${FAKE_GITHUB_REPOS_DIR:-./repos}:/srv/git
+
   fake-github:
     build:
       context: ..
@@ -27,3 +228,14 @@ services:
       - ${FAKE_GITHUB_REPOS_DIR:-./repos}:/srv/git
     ports:
       - "127.0.0.1:${FAKE_GITHUB_PORT:-18080}:8080"
+
+  fake-target-app:
+    build:
+      context: ..
+      dockerfile: FakeTargetApp/Dockerfile
+    image: dracarys/fake-target-app:test
+    ports:
+      - "127.0.0.1:${FAKE_TARGET_APP_PORT:-18081}:8080"
+
+volumes:
+  dracarys-data:

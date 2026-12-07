@@ -21,8 +21,6 @@ export tool TestConfigs {
         DROGON_DB: "/var/lib/dracarys-k9q2/drogon-k9q2.db",
         DROGON_ENABLED_AUTOMATIONS: "extract-orders-k9q2, extract-orders-audit-k9q2",
         DROGON_ENABLED_PROFILES: "linux-dotnet8-k9q2",
-        DROGON_SCHEDULER_ENABLED: "true",
-        DROGON_TIME_ZONE: "America/Sao_Paulo",
         DROGON_MAX_ATTEMPTS: "918273645",
         DROGON_MAX_CONCURRENT: "827364519",
         DROGON_ATTEMPT_TIMEOUT: "7919s",
@@ -32,7 +30,8 @@ export tool TestConfigs {
         DROGON_ISSUE_FAILURES: "ELEMENT_NOT_FOUND_K9Q2",
         DROGON_GITHUB_TOKEN: "ghp_k9q2_drogon_github",
         DROGON_RAVEN_URL: "https://raven-k9q2.invalid:8710",
-        DROGON_RAVEN_TOKEN: "secret_k9q2_drogon_raven"
+        DROGON_RAVEN_TOKEN: "secret_k9q2_drogon_raven",
+        DROGON_HTTP_TIMEOUT: "7883s"
     }
 
     raven(): any -> self.common() with {

@@ -20,9 +20,9 @@ MO-01, MO-02, MO-04 (as duas variantes), MO-05 e MO-06. O MO-03 fecha na Fase 05
 ## Entregas
 | ID | Entrega | Caminho |
 |---|---|---|
-| F04-E01 | Ferramentas de sincronização: estado da cópia, clone, comparação, atualização, publicação da versão e classificação de falha | `src/agents/raven/sync-tools.mh` |
+| F04-E01 | Ferramentas de sincronização: estado da cópia, clone, comparação, atualização, publicação da versão e classificação de falha | `src/agents/raven/lib/sync-tools.mh` |
 | F04-E02 | Loop de sincronização (daemon) | `src/agents/raven/sync.mh` |
-| F04-E03 | Testes MHL das ferramentas e testes de processo do loop | `src/agents/raven/*.test.mh` |
+| F04-E03 | Testes MHL das ferramentas e testes de processo do loop | `src/agents/raven/tests/*.test.mh` |
 | F04-E04 | Cenários MO no E2E | `src/tests/e2e/sync.test.mh` |
 
 ## Tarefas
@@ -100,5 +100,5 @@ mhl test src/tests/e2e/sync.test.mh
 ```
 
 ## Fora do escopo e pendências
-- A sincronização das releases de migração (passo 5) fica na Fase 09.
+- A sincronização das releases de migração (passo 5) ficava na Fase 09 e saiu em 2026-12-06: a migração passou a ser entregue por pull request.
 - As notificações recebidas pelo Raven ficam nas Fases 07 e 08.
