@@ -8,12 +8,13 @@ namespace Dracarys.Fakes.GitHub;
 public sealed record RequiredPermission(Permission Value);
 
 /// <summary>
-/// The minimal GitHub REST API used by the agents (F03-T06), every route under
+/// The minimal GitHub REST API used by the agents (F03-T06, F09-T01), every route under
 /// /repos/{owner}/{repo}: issues (create, list by label and state, get, edit, labels and
 /// comments), labels, pulls (create, with 422 "A pull request already exists" for the same open
-/// head and base, list by head, get and edit), git/ref/{ref} and releases (create, get by tag and
-/// list). The state lives in memory; refs, tags and branches come from the bare repository on
-/// disk, when it exists. Errors follow the GitHub format: {"message", "documentation_url",
+/// head and base, list by state, head and base, get and edit, with merged and merged_at) and
+/// git/ref/{ref}. The state lives in memory; refs, tags and branches come from the bare repository
+/// on disk, when it exists. Merging a pull request is a control route (<see cref="ControlApi"/>),
+/// as a person merges it. Errors follow the GitHub format: {"message", "documentation_url",
 /// "status", "errors"?}.
 /// </summary>
 public static partial class RestApi
@@ -28,7 +29,6 @@ public static partial class RestApi
 
         MapIssues(repository);
         MapPulls(repository);
-        MapReleases(repository);
 
         repository.MapGet("/git/ref/{**name}", GetRefAsync).Requires(Permission.ContentsRead);
     }
@@ -236,6 +236,5 @@ public static partial class RestApi
         }).ToArray()),
         ["labels"] = new JsonArray(repository.Labels.Select(label => (JsonNode)LabelView(context, repository, label)).ToArray()),
         ["pulls"] = new JsonArray(repository.Pulls.Select(pull => (JsonNode)PullView(context, repository, pull)).ToArray()),
-        ["releases"] = new JsonArray(repository.Releases.Select(release => (JsonNode)ReleaseView(context, repository, release)).ToArray()),
     };
 }

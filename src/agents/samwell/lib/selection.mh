@@ -1,0 +1,507 @@
+// Samwell's selection of the legacy automations (F09-T03, F09-E03): the
+// candidates of the day's cycle, in order, each with its source commit. The
+// cycle reserves the first one (MigrationCycle.candidates, CycleRules.choose).
+//
+// The selection runs at the commit of the tip of SAMWELL_BASE_BRANCH that the
+// cycle has just fetched into its base copy and checked
+// (MigrationCycle.check_profile). It starts from SAMWELL_ELIGIBLE_AUTOMATIONS,
+// each id once, in its order:
+// 1. The index dracarys.json of the commit gives the manifest, whose folder is
+//    the automation folder, and the manifest gives the project (relative to
+//    the folder). An id that the index does not list (Unlisted), an invalid
+//    entry or manifest, or a project that the commit does not have (Invalid)
+//    leaves out only that automation.
+// 2. The project is legacy when it targets the .NET Framework, of any version
+//    (TargetFrameworkVersion v1.0 to v4.8.1 in the old format, or a TFM net11
+//    to net481), .NET Core (netcoreappX.Y) or a modern .NET (netX.Y) older
+//    than SAMWELL_TARGET_DOTNET. With several frameworks (TargetFrameworks, or
+//    the elements repeated under conditions) the oldest counts, and any .NET
+//    Framework is older than any .NET Core or modern .NET. A project at the
+//    target or later is never selected (Current, MI-08); one without a
+//    framework that the selection recognizes is left out (Unrecognized). Only
+//    the project of the manifest counts, the one Drogon builds and runs; the
+//    other projects of the solution belong to the assessment (F09-T04). The
+//    project is read as text: XML comments are left out, the names of the
+//    elements are case-insensitive, as in MSBuild, a platform suffix (-windows)
+//    does not change the version, and a value with a property reference ($(…))
+//    is not read, since the selection does not evaluate MSBuild.
+// 3. The source commit of a legacy automation is the last commit of the base
+//    branch that changed its folder, by first parents (Git.last_change).
+// 4. A legacy automation is left out (MI-09) when:
+//    - a migration pull request of it is open, for any commit: a head
+//      migration/<automation>/… of the repository (OpenPullRequest);
+//    - a pull request of the branch of its source commit,
+//      migration/<automation>/<first 12 characters>, was closed without merge
+//      (ClosedPullRequest);
+//    - the remote has refs/dracarys/migration-blocks/<automation>/<first 12
+//      characters>, written by the history of a blocked cycle (F09-T10)
+//      (Blocked).
+//    A new commit in the folder is a new source commit, so the automation is
+//    eligible again.
+// 5. The order: the .NET Framework first and, in each group, the id.
+//
+// GitHub is asked only when there is a legacy automation: the open pull
+// requests of the repository once (every page), then the closed ones of the
+// branch of each candidate (the head filter). A failure of GitHub or of git
+// fails the whole selection, and the cycle holds the date for 60 s
+// (MigrationCycle.pass_with): without the pull requests, the human decision
+// could not be respected.
+//
+// The rules are pure (SelectionRules); the reads are in MigrationSelection.
+// The token reaches GitHub only inside GitHub.request, from the variable named
+// in SelectionSettings.github.credential, and git only through the credential
+// helper of the control repository. Log lines: SelectionRules.skipped_line and
+// candidates_line, written by MigrationSelection.note with the date of the
+// cycle (doc/glossario.md, "Seleção (F09-T03)").
+import {Git, Repository} from "../../common/git.mh"
+import {GitHub, GitHubRepository, GitHubPull} from "../../common/github.mh"
+import {MonorepoCopy, AutomationContract, AutomationLocation} from "../../common/automations.mh"
+
+/// What the selection reads from the configuration: SAMWELL_ELIGIBLE_AUTOMATIONS,
+/// SAMWELL_BASE_BRANCH, SAMWELL_TARGET_DOTNET (netX.Y) and the repository on
+/// GitHub (GITHUB_API_URL, DRACARYS_MONOREPO and the NAME of
+/// SAMWELL_GITHUB_TOKEN, never its value).
+export type SelectionSettings = { eligible: string[], base_branch: string, target_dotnet: string, github: GitHubRepository }
+
+/// A target framework of a project: the moniker as the project writes it, in
+/// lowercase (v3.5, net48, netcoreapp2.1, net6.0-windows); net_framework is
+/// true for the .NET Framework and false for .NET Core and modern .NET;
+/// version is [major, minor, patch].
+export type DotnetFramework = { moniker: string, net_framework: bool, version: number[] }
+
+/// A legacy automation: its folder and its project (paths in the monorepo),
+/// its source commit ("" until it is read) and the oldest framework of the
+/// project (null until it is read).
+export type LegacyAutomation = { automation_id: string, folder: string, project: string, source_commit: string, framework: DotnetFramework }
+
+/// Why an automation of SAMWELL_ELIGIBLE_AUTOMATIONS is not a candidate:
+/// - Unlisted: the index of the commit does not list it;
+/// - Invalid: its entry of the index, its manifest or its project is missing
+///   or invalid;
+/// - Unrecognized: its project declares no framework that the selection
+///   recognizes;
+/// - Current: its project targets SAMWELL_TARGET_DOTNET or a later .NET;
+/// - OpenPullRequest: a migration pull request of it is open;
+/// - ClosedPullRequest: the pull request of the branch of its source commit
+///   was closed without merge;
+/// - Blocked: its source commit has the block ref.
+export enum SelectionSkip { Unlisted, Invalid, Unrecognized, Current, OpenPullRequest, ClosedPullRequest, Blocked }
+
+/// An automation left out of the selection, and the reason in words.
+export type SkippedAutomation = { automation_id: string, skip: SelectionSkip, reason: string }
+
+/// What the reading of one automation gave (steps 1 to 3): a legacy candidate,
+/// before the exclusions of step 4, or the reason it is left out; the other is
+/// null.
+export type SourceVerdict = { automation_id: string, candidate?: LegacyAutomation, skipped?: SkippedAutomation }
+
+/// What GitHub and the remote say of a legacy automation (step 4): its
+/// migration pull requests (the open ones, of any commit, and those of the
+/// branch of its source commit) and whether its block ref exists.
+export type MigrationFacts = { automation_id: string, pulls: GitHubPull[], blocked: bool }
+
+/// The selection at a commit of the base branch: the candidates in order and
+/// the automations left out, in the order of SAMWELL_ELIGIBLE_AUTOMATIONS.
+export type SelectionReport = { commit: string, candidates: LegacyAutomation[], skipped: SkippedAutomation[] }
+
+export tool SelectionRules {
+    // --- Names ---------------------------------------------------------------------
+
+    // The first 12 characters of a commit, in the branch and the block ref.
+    short_commit(commit: string): string {
+        if (!commit.matches("[0-9a-f]{40}")) {
+            fail("selection: a 40-character commit is expected")
+        }
+
+        return commit.substring(0, 12)
+    }
+
+    branch_prefix(automation: string): string -> "migration/${automation}/"
+
+    // The migration branch of a source commit: migration/<automation>/<12 characters>.
+    migration_branch(automation: string, commit: string): string -> "${self.branch_prefix(automation)}${self.short_commit(commit)}"
+
+    // The block ref of a source commit, written by the history (F09-T10).
+    block_ref(automation: string, commit: string): string -> "refs/dracarys/migration-blocks/${automation}/${self.short_commit(commit)}"
+
+    // --- Frameworks of a project ---------------------------------------------------------
+
+    // The text without its XML comments; an unclosed comment runs to the end.
+    without_comments(text: string): string {
+        var parts = text.split("<!--")
+        var kept = parts[0]
+
+        for (var part in parts[1..]) {
+            var closed = part.split("-->")
+
+            if (closed.size() > 1) {
+                kept = "${kept} ${closed[1..].join("-->")}"
+            }
+        }
+
+        return kept
+    }
+
+    // The contents of the elements of the name, in the order of the text: <name>
+    // or <name with attributes>, up to </name>. Another element whose name
+    // starts with the same letters (<targetframeworkversion> for
+    // targetframework) and a self-closing element give nothing. A ">" inside a
+    // double-quoted attribute does not end the tag.
+    elements(text: string, name: string): string[] {
+        var found = []
+
+        for (var part in text.split("<${name}")[1..]) {
+            var pieces = part.split(">")
+            var head = pieces[0]
+            var taken = 1
+
+            while (taken < pieces.size() && (head.split("\"").size() - 1) % 2 == 1) {
+                head = "${head}>${pieces[taken]}"
+                taken = taken + 1
+            }
+
+            var named = head.is_empty() || self.is_space(head.substring(0, 1))
+            var rest = pieces[taken..].join(">")
+            var closing = rest.split("</${name}")
+
+            if (named && taken < pieces.size() && !head.ends_with("/") && closing.size() > 1) {
+                found = found.append(closing[0])
+            }
+        }
+
+        return found
+    }
+
+    is_space(text: string): bool -> [" ", "\t", "\n", "\r"].contains(text)
+
+    // The monikers that the project declares, in lowercase, each once:
+    // TargetFrameworkVersion, TargetFramework and each item of
+    // TargetFrameworks (split by ;). A value with a property reference is left
+    // out.
+    monikers(text: string): string[] {
+        var lower = self.without_comments(text).to_lower()
+        var values = [...self.elements(lower, "targetframeworkversion"), ...self.elements(lower, "targetframework"), ...self.elements(lower, "targetframeworks").flat_map((value) -> value.split(";"))]
+
+        return values.map((value) -> value.trim()).filter((value) -> !value.is_empty() && !value.contains("$(")).unique()
+    }
+
+    // A moniker as a DotnetFramework, or null when the selection does not
+    // recognize it. A suffix after "-" (net8.0-windows, net40-client) does not
+    // change the version.
+    framework(moniker: string): DotnetFramework {
+        var name = moniker.trim().to_lower()
+        var core = name.split("-")[0]
+
+        if (core.matches("v[1-4]\\.[0-9]+(\\.[0-9]+)?")) {
+            return {moniker: name, net_framework: true, version: self.version_of(core.substring(1, core.size()).split("."))}
+        }
+
+        if (core.matches("net[1-4][0-9]{1,2}")) {
+            var digits = core.substring(3, core.size())
+            var parts = [digits.substring(0, 1), digits.substring(1, 2)]
+
+            return {moniker: name, net_framework: true, version: self.version_of(if (digits.size() == 3) [...parts, digits.substring(2, 3)] else parts)}
+        }
+
+        if (core.matches("netcoreapp[1-9]\\.[0-9]+")) {
+            return {moniker: name, net_framework: false, version: self.version_of(core.substring(10, core.size()).split("."))}
+        }
+
+        if (core.matches("net([5-9]|[1-9][0-9]+)\\.[0-9]+")) {
+            return {moniker: name, net_framework: false, version: self.version_of(core.substring(3, core.size()).split("."))}
+        }
+
+        return null
+    }
+
+    // [major, minor, patch] of up to three digit groups.
+    version_of(parts: string[]): number[] {
+        var numbers = parts.map((part) -> self.number(part))
+
+        while (numbers.size() < 3) {
+            numbers = numbers.append(0)
+        }
+
+        return numbers
+    }
+
+    // A group of digits as a number.
+    number(text: string): number {
+        if (!text.matches("[0-9]+")) {
+            fail("selection: version digits expected")
+        }
+
+        var digits = text
+
+        while (digits.size() > 1 && digits.starts_with("0")) {
+            digits = digits.substring(1, digits.size())
+        }
+
+        return json.parse(digits)
+    }
+
+    // -1, 0 or 1 as the version a is lower than, equal to or higher than b.
+    compare(a: number[], b: number[]): number {
+        var result = 0
+
+        for (var index in [0, 1, 2]) {
+            if (result == 0 && a[index] != b[index]) {
+                result = if (a[index] < b[index]) -1 else 1
+            }
+        }
+
+        return result
+    }
+
+    // Pure rule: a is older than b. Any .NET Framework is older than any .NET
+    // Core or modern .NET; in a family, the lower version.
+    is_older(a: DotnetFramework, b: DotnetFramework): bool {
+        if (a.net_framework != b.net_framework) {
+            return a.net_framework
+        }
+
+        return self.compare(a.version, b.version) < 0
+    }
+
+    // The oldest of the frameworks, or null without any.
+    oldest(frameworks: DotnetFramework[]): DotnetFramework -> frameworks.reduce((older, item) -> if (older == null || self.is_older(item, older)) item else older, null)
+
+    // SAMWELL_TARGET_DOTNET as a DotnetFramework: a modern .NET, net5.0 or later.
+    target(dotnet: string): DotnetFramework {
+        var found = self.framework(dotnet)
+
+        if (found == null || found.net_framework || dotnet.contains("netcoreapp") || dotnet.contains("-")) {
+            fail("SAMWELL_TARGET_DOTNET: ${dotnet} is not a modern .NET netX.Y (net5.0 or later)")
+        }
+
+        return found
+    }
+
+    // Pure rule of step 2: the .NET Framework of any version, or a .NET Core or
+    // modern .NET older than the target.
+    is_legacy(framework: DotnetFramework, target: DotnetFramework): bool -> framework.net_framework || self.compare(framework.version, target.version) < 0
+
+    // --- Verdicts of steps 1 to 3 ------------------------------------------------------
+
+    skipped(automation: string, skip: SelectionSkip, reason: string): SourceVerdict -> {automation_id: automation, candidate: null, skipped: {automation_id: automation, skip: skip, reason: reason}}
+
+    // An automation that the index does not locate (AutomationContract.locate):
+    // not listed, or an invalid index or entry.
+    location_verdict(settings: SelectionSettings, automation: string, location: AutomationLocation, commit: string): SourceVerdict {
+        if (location.code == "AUTOMATION_UNKNOWN") {
+            return self.skipped(automation, SelectionSkip.Unlisted, "it is not in the index ${AutomationContract.index_file()} of ${settings.base_branch} (commit ${commit})")
+        }
+
+        return self.skipped(automation, SelectionSkip.Invalid, location.message)
+    }
+
+    // The problem of the manifest that the index lists for the automation, ""
+    // when it is valid. text is null when the commit does not have the file.
+    manifest_problem(automation: string, path: string, text: string): string {
+        if (text == null) {
+            return "${path}: listed in ${AutomationContract.index_file()} but not in the commit"
+        }
+
+        var problems = AutomationContract.manifest_problems(automation, AutomationContract.parse(text))
+
+        return if (problems.is_empty()) "" else "${path}: ${problems.join("; ")}"
+    }
+
+    // Pure rule of step 2 on the project of the manifest. place has the
+    // automation, its folder and its project; text is the project (null when
+    // the commit does not have it). A legacy project is a candidate, still
+    // without the source commit.
+    project_verdict(settings: SelectionSettings, place: LegacyAutomation, text: string): SourceVerdict {
+        var automation = place.automation_id
+
+        if (text == null) {
+            return self.skipped(automation, SelectionSkip.Invalid, "${place.project}: the project of the manifest is not in the commit")
+        }
+
+        var oldest = self.oldest(self.monikers(text).map((moniker) -> self.framework(moniker)).filter((item) -> item != null))
+
+        if (oldest == null) {
+            return self.skipped(automation, SelectionSkip.Unrecognized, "${place.project}: no target framework that the selection recognizes (TargetFrameworkVersion, TargetFramework or TargetFrameworks)")
+        }
+
+        if (!self.is_legacy(oldest, self.target(settings.target_dotnet))) {
+            return self.skipped(automation, SelectionSkip.Current, "${place.project} targets ${oldest.moniker}, not older than SAMWELL_TARGET_DOTNET (${settings.target_dotnet})")
+        }
+
+        return {automation_id: automation, candidate: place with { framework: oldest }, skipped: null}
+    }
+
+    // Step 3: the candidate with its source commit, the last change of its
+    // folder ("" when no commit changed it, which a listed folder always has).
+    source_verdict(verdict: SourceVerdict, commit: string, source: string): SourceVerdict {
+        if (source.is_empty()) {
+            return self.skipped(verdict.automation_id, SelectionSkip.Invalid, "no commit up to ${commit} changed ${verdict.candidate.folder}")
+        }
+
+        return verdict with { candidate: verdict.candidate with { source_commit: source } }
+    }
+
+    // --- Exclusions of step 4 and order -----------------------------------------------
+
+    // A pull request whose head is a branch of the repository itself (GitHub
+    // also lists the heads of forks).
+    is_own_head(pull: GitHubPull, owner: string): bool -> pull.head_label.is_empty() || pull.head_label.to_lower() == "${owner}:${pull.head}".to_lower()
+
+    // Pure rule of step 4: why the candidate is left out, or null when it
+    // stays. An open migration pull request of any commit comes first, then a
+    // pull request of the branch of the source commit closed without merge,
+    // then the block ref. owner is the owner of DRACARYS_MONOREPO.
+    exclusion(candidate: LegacyAutomation, facts: MigrationFacts, owner: string): SkippedAutomation {
+        var automation = candidate.automation_id
+        var prefix = self.branch_prefix(automation)
+        var branch = self.migration_branch(automation, candidate.source_commit)
+        var own = facts.pulls.filter((pull) -> self.is_own_head(pull, owner)).sort_by((pull) -> pull.number)
+        var open = own.find((pull) -> pull.state == "open" && pull.head.starts_with(prefix))
+        var closed = own.find((pull) -> pull.state == "closed" && !pull.merged && pull.head == branch)
+
+        if (open != null) {
+            return {automation_id: automation, skip: SelectionSkip.OpenPullRequest, reason: "pull request #${open.number} of ${open.head} is open"}
+        }
+
+        if (closed != null) {
+            return {automation_id: automation, skip: SelectionSkip.ClosedPullRequest, reason: "pull request #${closed.number} of ${branch} was closed without merge at the source commit"}
+        }
+
+        if (facts.blocked) {
+            return {automation_id: automation, skip: SelectionSkip.Blocked, reason: "${self.block_ref(automation, candidate.source_commit)} blocks the source commit"}
+        }
+
+        return null
+    }
+
+    // Pure rule of step 5: the .NET Framework first and, in each group, the id.
+    order(candidates: LegacyAutomation[]): LegacyAutomation[] -> candidates.sort_by((item) -> "${if (item.framework.net_framework) 0 else 1} ${item.automation_id}")
+
+    // The report from the verdicts of steps 1 to 3, in the order of the
+    // eligible list, and the facts of each candidate: the exclusions of step 4
+    // and the order of step 5. A candidate without its facts is a fault.
+    report(settings: SelectionSettings, commit: string, verdicts: SourceVerdict[], facts: MigrationFacts[]): SelectionReport {
+        var owner = GitHub.owner(settings.github.repository)
+        var candidates = []
+        var skipped = []
+
+        for (var verdict in verdicts) {
+            if (verdict?.candidate == null) {
+                skipped = skipped.append(verdict.skipped)
+            } else {
+                var found = facts.find((item) -> item.automation_id == verdict.automation_id)
+
+                if (found == null) {
+                    fail("selection: no facts for automation ${verdict.automation_id}")
+                }
+
+                var excluded = self.exclusion(verdict.candidate, found, owner)
+
+                if (excluded == null) {
+                    candidates = candidates.append(verdict.candidate)
+                } else {
+                    skipped = skipped.append(excluded)
+                }
+            }
+        }
+
+        return {commit: commit, candidates: self.order(candidates), skipped: skipped}
+    }
+
+    // --- Log lines -------------------------------------------------------------------
+
+    // A problem of the monorepo is a warning; a decision is information.
+    is_warning(skip: SelectionSkip): bool -> [SelectionSkip.Unlisted, SelectionSkip.Invalid, SelectionSkip.Unrecognized].contains(skip)
+
+    skipped_line(date: string, skipped: SkippedAutomation): string -> "migration cycle ${date}: automation ${skipped.automation_id} is not a candidate: ${skipped.reason}"
+
+    candidates_line(date: string, candidates: LegacyAutomation[]): string -> "migration cycle ${date}: candidates in order: ${candidates.map((item) -> "${item.automation_id} (${item.framework.moniker} at ${self.short_commit(item.source_commit)})").join(", ")}"
+}
+
+export tool MigrationSelection {
+    // The selection at the commit (see the header). base is the copy of the
+    // base branch, which has the commit; control is the bare repository with
+    // only origin, through which the block refs are read.
+    at_commit(settings: SelectionSettings, base: Repository, control: Repository, commit: string): SelectionReport {
+        Git.require_sha(commit)
+
+        var index = MonorepoCopy.index(base, commit)
+        var verdicts = settings.eligible.unique().map((automation) -> self.verdict(settings, base, commit, index, automation))
+        var candidates = verdicts.filter((verdict) -> verdict?.candidate != null).map((verdict) -> verdict.candidate)
+        var facts = if (candidates.is_empty()) [] else self.facts(settings, control, candidates)
+
+        return SelectionRules.report(settings, commit, verdicts, facts)
+    }
+
+    // Steps 1 to 3 for one automation, from the index text of the commit
+    // (null without one).
+    verdict(settings: SelectionSettings, base: Repository, commit: string, index: string, automation: string): SourceVerdict {
+        var location = AutomationContract.locate(index, automation, commit)
+
+        if (!location.ok) {
+            return SelectionRules.location_verdict(settings, automation, location, commit)
+        }
+
+        var text = self.file(base, commit, location.manifest)
+        var problem = SelectionRules.manifest_problem(automation, location.manifest, text)
+
+        if (!problem.is_empty()) {
+            return SelectionRules.skipped(automation, SelectionSkip.Invalid, problem)
+        }
+
+        var place = {automation_id: automation, folder: location.folder, project: "${location.folder}/${json.parse(text).project}", source_commit: "", framework: null}
+        var verdict = SelectionRules.project_verdict(settings, place, self.file(base, commit, place.project))
+
+        if (verdict?.candidate == null) {
+            return verdict
+        }
+
+        return SelectionRules.source_verdict(verdict, commit, Git.last_change(base, commit, location.folder))
+    }
+
+    // The text of a file of the commit, or null when the commit does not have
+    // it as a file.
+    file(repo: Repository, commit: string, path: string): string -> if (Git.files(repo, commit, [path]).contains(path)) Git.blob(repo, commit, path) else null
+
+    // Step 4: the open pull requests of the repository once, then, for each
+    // candidate, the pull requests of the branch of its source commit and its
+    // block ref on the remote.
+    facts(settings: SelectionSettings, control: Repository, candidates: LegacyAutomation[]): MigrationFacts[] {
+        var open = GitHub.list_pulls(settings.github, "open", "").filter((pull) -> pull.head.starts_with("migration/"))
+
+        return candidates.map((candidate) -> self.facts_of(settings, control, open, candidate))
+    }
+
+    facts_of(settings: SelectionSettings, control: Repository, open: GitHubPull[], candidate: LegacyAutomation): MigrationFacts {
+        var automation = candidate.automation_id
+        var mine = open.filter((pull) -> pull.head.starts_with(SelectionRules.branch_prefix(automation)))
+        var branch = GitHub.list_pulls(settings.github, "closed", SelectionRules.migration_branch(automation, candidate.source_commit))
+        var blocked = !Git.remote_ref(control, SelectionRules.block_ref(automation, candidate.source_commit)).is_empty()
+
+        return {automation_id: automation, pulls: [...mine, ...branch], blocked: blocked}
+    }
+
+    // The lines of a report, with the date of the cycle: one per automation
+    // left out (a warning for a problem of the monorepo, information for a
+    // decision) and, with any candidate, the candidates in order. Returns how
+    // many lines.
+    note(date: string, report: SelectionReport): number {
+        for (var item in report.skipped) {
+            var line = SelectionRules.skipped_line(date, item)
+
+            if (SelectionRules.is_warning(item.skip)) {
+                log.warn(line)
+            } else {
+                log.info(line)
+            }
+        }
+
+        if (report.candidates.is_empty()) {
+            return report.skipped.size()
+        }
+
+        log.info(SelectionRules.candidates_line(date, report.candidates))
+
+        return report.skipped.size() + 1
+    }
+}

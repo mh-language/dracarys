@@ -76,27 +76,16 @@ public sealed class PullRecord(long id, int number, string user, DateTimeOffset 
     public string? BaseSha { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; } = createdAt;
-}
 
-public sealed class ReleaseRecord(long id, string tagName, string user, DateTimeOffset createdAt)
-{
-    public long Id { get; } = id;
+    public DateTimeOffset? ClosedAt { get; set; }
 
-    public string TagName { get; } = tagName;
+    /// <summary>True once the control route merged the pull request; a merged pull request is closed.</summary>
+    public bool Merged { get; set; }
 
-    public string User { get; } = user;
+    public DateTimeOffset? MergedAt { get; set; }
 
-    public DateTimeOffset CreatedAt { get; } = createdAt;
-
-    public string TargetCommitish { get; set; } = "main";
-
-    public string? Name { get; set; }
-
-    public string? Body { get; set; }
-
-    public bool Draft { get; set; }
-
-    public bool Prerelease { get; set; }
+    /// <summary>The commit the base branch points to after the merge: the head itself on a fast-forward.</summary>
+    public string? MergeCommitSha { get; set; }
 }
 
 /// <summary>The REST state of one repository.</summary>
@@ -117,8 +106,6 @@ public sealed class RepositoryState(string owner, string name, int nextIssueNumb
     public List<LabelRecord> Labels { get; } = [];
 
     public List<PullRecord> Pulls { get; } = [];
-
-    public List<ReleaseRecord> Releases { get; } = [];
 }
 
 /// <summary>
@@ -154,7 +141,7 @@ public sealed class GitHubState(GitHubOptions options)
     public IReadOnlyList<RepositoryState> Repositories() =>
         repositories.Values.OrderBy(repository => repository.FullName, StringComparer.Ordinal).ToList();
 
-    /// <summary>A new identifier for an issue, a comment, a label, a pull request or a release.</summary>
+    /// <summary>A new identifier for an issue, a comment, a label or a pull request.</summary>
     public long NewId() => ++nextId;
 
     /// <summary>Forgets every repository; the numbers apply to the repositories used next.</summary>

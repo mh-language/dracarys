@@ -4,13 +4,22 @@ using System.Text.Json.Nodes;
 namespace Dracarys.Fakes.GitHub;
 
 /// <summary>
-/// The control routes of the tests (F03-T08), without authentication:
+/// The control routes of the tests (F03-T08, F09-T01), without authentication:
 /// <list type="bullet">
-/// <item>GET /_control/state: issues, labels, pull requests, releases and refs of every repository;</item>
+/// <item>GET /_control/state: issues, labels, pull requests and refs of every repository;</item>
 /// <item>POST /_control/reset {"first_pull_number"?: n, "next_issue_number"?: n}: forgets the REST
 /// state, the faults and the tokens added by the tests; the repositories on disk stay;</item>
 /// <item>GET, POST {"target", "count"?, "status"?, "delay_ms"?, "skip"?} and DELETE /_control/faults;</item>
-/// <item>POST /_control/tokens {"token", "login", "scopes"}: adds or replaces a token.</item>
+/// <item>POST /_control/tokens {"token", "login", "scopes"}: adds or replaces a token;</item>
+/// <item>POST /_control/repos/{owner}/{repo}/pulls/{number}/merge: the person who merges a pull
+/// request. The base branch of the bare repository moves to the head (fast-forward) or to a new
+/// merge commit, and the pull request is closed with merged true. 200 with the pull request; 404
+/// for an unknown pull request; 409 {"message", "conflicts"} for a conflict, with nothing changed;
+/// 422 for a pull request that is not open, a repository without a bare repository on disk or a
+/// missing branch;</item>
+/// <item>POST /_control/repos/{owner}/{repo}/pulls/{number}/close: the person who closes a pull
+/// request without merging it (merged false). 200 with the pull request, also when it was already
+/// closed; 404 for an unknown pull request; 422 for a merged one.</item>
 /// </list>
 /// </summary>
 public static class ControlApi
@@ -28,7 +37,121 @@ public static class ControlApi
             return Results.NoContent();
         });
         control.MapPost("/tokens", SetTokenAsync);
+
+        var pull = control.MapGroup("/repos/{owner}/{repo}/pulls/{number:int}");
+        pull.MapPost("/merge", MergePullAsync);
+        pull.MapPost("/close", ClosePull);
     }
+
+    static async Task<IResult> MergePullAsync(HttpContext context, string owner, string repo, int number, GitHubState state, GitRepositories repositories, TimeProvider clock)
+    {
+        if (!GitRepositories.IsValidName(owner) || !GitRepositories.IsValidName(repo))
+        {
+            return PullNotFound(owner, repo, number);
+        }
+
+        string headRef;
+        string baseRef;
+        string title;
+
+        lock (state.Gate)
+        {
+            var pull = state.Repository(owner, repo).Pulls.FirstOrDefault(candidate => candidate.Number == number);
+
+            if (pull is null)
+            {
+                return PullNotFound(owner, repo, number);
+            }
+
+            if (pull.State != "open")
+            {
+                return NotOpen(pull);
+            }
+
+            (headRef, baseRef, title) = (pull.HeadRef, pull.BaseRef, pull.Title);
+        }
+
+        if (!repositories.Exists(owner, repo))
+        {
+            return Unprocessable($"{owner}/{repo} has no bare repository in {GitHubOptions.ReposVariable}: nothing to merge.");
+        }
+
+        var merge = await repositories.MergeAsync(owner, repo, baseRef, headRef, $"Merge pull request #{number} from {owner}/{headRef}\n\n{title}", clock.GetUtcNow());
+
+        switch (merge.Kind)
+        {
+            case MergeKind.Conflict:
+                return Results.Json(new { message = $"Merge conflict between {headRef} and {baseRef}: nothing changed.", conflicts = merge.Conflicts }, statusCode: StatusCodes.Status409Conflict);
+            case MergeKind.BaseChanged:
+                return Results.Json(new { message = $"The branch {baseRef} changed during the merge: nothing changed; try again.", conflicts = Array.Empty<string>() }, statusCode: StatusCodes.Status409Conflict);
+            case MergeKind.Refused:
+                return Unprocessable(merge.Reason!);
+        }
+
+        lock (state.Gate)
+        {
+            var repository = state.Repository(owner, repo);
+            var pull = repository.Pulls.FirstOrDefault(candidate => candidate.Number == number);
+
+            // Closed or merged meanwhile (by PATCH or by another merge): the base already has the head.
+            if (pull is null || pull.State != "open")
+            {
+                return pull is null ? PullNotFound(owner, repo, number) : NotOpen(pull);
+            }
+
+            var now = clock.GetUtcNow();
+            pull.State = "closed";
+            pull.Merged = true;
+            pull.MergedAt = now;
+            pull.ClosedAt = now;
+            pull.MergeCommitSha = merge.Result;
+            pull.HeadSha = merge.Head;
+            pull.UpdatedAt = now;
+            return RestApi.Json(RestApi.PullView(context, repository, pull));
+        }
+    }
+
+    static IResult ClosePull(HttpContext context, string owner, string repo, int number, GitHubState state, TimeProvider clock)
+    {
+        if (!GitRepositories.IsValidName(owner) || !GitRepositories.IsValidName(repo))
+        {
+            return PullNotFound(owner, repo, number);
+        }
+
+        lock (state.Gate)
+        {
+            var repository = state.Repository(owner, repo);
+            var pull = repository.Pulls.FirstOrDefault(candidate => candidate.Number == number);
+
+            if (pull is null)
+            {
+                return PullNotFound(owner, repo, number);
+            }
+
+            if (pull.Merged)
+            {
+                return NotOpen(pull);
+            }
+
+            if (pull.State == "open")
+            {
+                var now = clock.GetUtcNow();
+                pull.State = "closed";
+                pull.ClosedAt = now;
+                pull.UpdatedAt = now;
+            }
+
+            return RestApi.Json(RestApi.PullView(context, repository, pull));
+        }
+    }
+
+    static IResult PullNotFound(string owner, string repo, int number) =>
+        Results.NotFound(new { message = $"Pull request #{number} not found in {owner}/{repo}." });
+
+    static IResult NotOpen(PullRecord pull) =>
+        Unprocessable(pull.Merged ? $"Pull request #{pull.Number} is already merged." : $"Pull request #{pull.Number} is closed.");
+
+    static IResult Unprocessable(string message) => Results.UnprocessableEntity(new { message });
 
     static async Task<IResult> StateAsync(HttpContext context, GitHubState state, GitRepositories repositories, TokenRegistry tokens, FaultRegistry faults)
     {

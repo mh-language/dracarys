@@ -1,0 +1,178 @@
+// Tests of gendry/lib/fix-records.mh (F08-T04): the writes of the fix flow in
+// Gendry's test database.
+import {Agent, Sqlite} from "../../common/db.mh"
+import {Deliveries} from "../../common/deliveries.mh"
+import {FixRecords} from "../lib/fix-records.mh"
+import {Schemas} from "../../tests/schemas.mh"
+
+tool FixRecordsFixture {
+    data(): any -> {automation_id: "extract-orders", execution_id: "cd1d4754-e57a-4162-8f4a-d9ab2df7f107", executed_version: "A", failure_code: "ELEMENT_NOT_FOUND"}
+
+    now(): string -> "2026-12-07T10:00:00Z"
+
+    // An attempt started and left in the stage.
+    attempt(number: number, attempt: number, stage: string): bool {
+        FixRecords.start_attempt(number, attempt, "gendry-a", "fix/${number}-extract-orders", "test", {automation: "extract-orders"}, self.now())
+
+        return if (stage == "reservation") true else FixRecords.move(number, attempt, stage, {}, self.now())
+    }
+}
+
+test gendry_fix_records {
+    describe save_issue_writes_the_fields_and_updates_them {
+        Schemas.recreate(Agent.Gendry)
+
+        FixRecords.save_issue(42, FixRecordsFixture.data(), "new", "", "", "2026-12-07T10:00:00Z")
+
+        var first = FixRecords.issue(42)
+
+        are_equal([first.automation_id, first.execution_id, first.executed_version, first.failure_code, first.state, first.problem, first.body_version], ["extract-orders", "cd1d4754-e57a-4162-8f4a-d9ab2df7f107", "A", "ELEMENT_NOT_FOUND", "new", null, null])
+        are_equal(first.data, FixRecordsFixture.data())
+
+        FixRecords.save_issue(42, {automation_id: "", execution_id: "e"}, "insufficient_data", "AUTOMATION_ID_MISSING", "ce013625030ba8dba906f756967f9e9ca394464a", "2026-12-07T10:05:00Z")
+
+        var second = FixRecords.issue(42)
+
+        are_equal([second.automation_id, second.execution_id, second.failure_code, second.state, second.problem, second.body_version, second.read_at], [null, "e", null, "insufficient_data", "AUTOMATION_ID_MISSING", "ce013625030ba8dba906f756967f9e9ca394464a", "2026-12-07T10:05:00Z"])
+        is_true(FixRecords.set_state(42, "in_progress", "2026-12-07T10:06:00Z"))
+        are_equal(FixRecords.issue(42).state, "in_progress")
+        is_false(FixRecords.set_state(43, "in_progress", "2026-12-07T10:06:00Z"))
+        is_null(FixRecords.issue(43))
+    }
+
+    describe stages_merge_details_and_only_move_the_open_attempt {
+        Schemas.recreate(Agent.Gendry)
+
+        is_true(FixRecords.start_attempt(42, 1, "gendry-a", "fix/42-extract-orders", "claude", {automation: "extract-orders"}, "2026-12-07T10:00:00Z"))
+        is_true(FixRecords.move(42, 1, "branch", {base_sha: "aaa"}, "2026-12-07T10:01:00Z"))
+        is_true(FixRecords.move(42, 1, "ai", {folder: "automations/extract-orders"}, "2026-12-07T10:02:00Z"))
+        is_true(FixRecords.note(42, 1, {last_error: {code: "GIT_TRANSIENT", message: "x", at: "t"}}, "2026-12-07T10:03:00Z"))
+        is_true(FixRecords.note(42, 1, {last_error: null}, "2026-12-07T10:04:00Z"))
+
+        var open = FixRecords.open_attempt(42, "gendry-a")
+
+        are_equal([open.stage, open.ai_provider, open.branch, open.updated_at], ["ai", "claude", "fix/42-extract-orders", "2026-12-07T10:04:00Z"])
+        are_equal(open.details, {automation: "extract-orders", base_sha: "aaa", folder: "automations/extract-orders"})
+        is_null(FixRecords.open_attempt(42, "gendry-b"))
+        are_equal(FixRecords.open_attempts("gendry-a").map((row) -> [row.issue_number, row.number]), [[42, 1]])
+
+        is_true(FixRecords.close(42, 1, "failed", "AI_CLI_FAILED", "test CLI: exit 1", {ai_summary: null}, "2026-12-07T10:05:00Z"))
+        is_false(FixRecords.move(42, 1, "verification", {}, "2026-12-07T10:06:00Z"))
+        is_false(FixRecords.close(42, 1, "interrupted", "", "", {}, "2026-12-07T10:06:00Z"))
+
+        var ended = FixRecords.attempt(42, 1)
+
+        are_equal([ended.stage, ended.outcome, ended.failure_code, ended.message, ended.ended_at], ["ai", "failed", "AI_CLI_FAILED", "test CLI: exit 1", "2026-12-07T10:05:00Z"])
+        is_null(FixRecords.open_attempt(42, "gendry-a"))
+        are_equal(FixRecords.next_number(42), 2)
+        are_equal(FixRecords.next_number(43), 1)
+    }
+
+    describe the_closing_stage_keeps_the_cause_and_reopen_brings_an_ended_attempt_back {
+        Schemas.recreate(Agent.Gendry)
+
+        FixRecordsFixture.attempt(42, 1, "verification")
+
+        is_true(FixRecords.to_closing(42, 1, "fix_failed", "BUILD_FAILED", "build failed (exit 1)", "2026-12-07T10:05:00Z"))
+
+        var closing = FixRecords.attempt(42, 1)
+
+        are_equal([closing.stage, closing.failure_code, closing.message, closing.details.closing, closing.outcome], ["closing", "BUILD_FAILED", "build failed (exit 1)", "fix_failed", null])
+
+        FixRecords.close(42, 1, "failed", "", "", {fix_failed: true}, "2026-12-07T10:06:00Z")
+
+        are_equal(FixRecords.attempt(42, 1).failure_code, "BUILD_FAILED")
+        is_true(FixRecords.reopen(42, 1, "release", "2026-12-07T10:07:00Z"))
+
+        var reopened = FixRecords.attempt(42, 1)
+
+        are_equal([reopened.stage, reopened.outcome, reopened.ended_at, reopened.details.closing, reopened.details.fix_failed], ["closing", null, null, "release", true])
+    }
+
+    describe used_counts_the_attempts_after_the_last_fix_failed {
+        Schemas.recreate(Agent.Gendry)
+
+        are_equal(FixRecords.used(42), 0)
+
+        FixRecordsFixture.attempt(42, 1, "ai")
+        FixRecords.close(42, 1, "failed", "AI_CLI_FAILED", "x", {}, FixRecordsFixture.now())
+        FixRecordsFixture.attempt(42, 2, "ai")
+
+        are_equal(FixRecords.used(42), 2)
+
+        FixRecords.close(42, 2, "failed", "AI_CLI_FAILED", "x", {fix_failed: true}, FixRecordsFixture.now())
+
+        are_equal(FixRecords.used(42), 0)
+
+        FixRecordsFixture.attempt(42, 3, "branch")
+        FixRecords.close(42, 3, "interrupted", "FIX_INTERRUPTED", "x", {}, FixRecordsFixture.now())
+
+        are_equal(FixRecords.used(42), 1)
+        are_equal(FixRecords.used(43), 0)
+        are_equal(FixRecords.last_attempt(42).number, 3)
+        are_equal(FixRecords.attempts(42).map((row) -> row.outcome), ["failed", "failed", "interrupted"])
+    }
+
+    // Decision of the user of 2026-12-07: a lost reservation is no failure of
+    // the fix, so the attempt it ended is left out of the round; a loss in the
+    // closing stage, where the failure was already decided, still counts.
+    describe used_leaves_out_the_attempts_that_lost_the_reservation_before_the_closing {
+        Schemas.recreate(Agent.Gendry)
+
+        var now = FixRecordsFixture.now()
+
+        FixRecordsFixture.attempt(42, 1, "ai")
+        FixRecords.close(42, 1, "failed", "AI_CLI_FAILED", "x", {}, now)
+        FixRecordsFixture.attempt(42, 2, "publication")
+        FixRecords.close(42, 2, "interrupted", "RESERVATION_LOST", "lost", {}, now)
+        FixRecordsFixture.attempt(42, 3, "handoff")
+        FixRecords.close(42, 3, "interrupted", "RESERVATION_LOST", "lost", {}, now)
+
+        are_equal(FixRecords.used(42), 1)
+        are_equal([FixRecords.last_used(42).number, FixRecords.last_attempt(42).number], [1, 3])
+
+        FixRecordsFixture.attempt(42, 4, "ai")
+        FixRecords.to_closing(42, 4, "fix_failed", "BUILD_FAILED", "build failed", now)
+        FixRecords.close(42, 4, "interrupted", "RESERVATION_LOST", "lost", {}, now)
+
+        are_equal([FixRecords.used(42), FixRecords.last_used(42).number], [2, 4])
+    }
+
+    describe candidate_validation_and_handoff_rows {
+        Schemas.recreate(Agent.Gendry)
+
+        var now = FixRecordsFixture.now()
+        var candidate = {id: "candidate-42-01", issue_number: 42, attempt: 1, automation_id: "extract-orders", profile_id: "linux-dotnet8-x64", branch: "fix/42-extract-orders", commit_sha: "bbb", file: "/data/candidates/candidate-42-01.tar", created_at: now}
+
+        FixRecords.add_candidate(candidate)
+        FixRecords.add_candidate(candidate with { commit_sha: "ccc" })
+
+        are_equal(FixRecords.candidate(42, 1).commit_sha, "bbb")
+        is_null(FixRecords.candidate(42, 2))
+
+        FixRecords.request_validation("candidate-42-01-v1", "candidate-42-01", now)
+        FixRecords.request_validation("candidate-42-01-v1", "candidate-42-01", "2026-12-07T11:00:00Z")
+
+        are_equal([FixRecords.validation("candidate-42-01-v1").status, FixRecords.validation("candidate-42-01-v1").requested_at], ["requested", now])
+        is_false(FixRecords.update_validation("candidate-42-01-v1", "running", null, now))
+        is_true(FixRecords.started_validation("candidate-42-01-v1", "0193f1a2-0000-7000-8000-000000000001", now))
+        is_false(FixRecords.started_validation("candidate-42-01-v1", "other", now))
+        is_true(FixRecords.update_validation("candidate-42-01-v1", "succeeded", {summary: "2 orders"}, now))
+        are_equal(FixRecords.validation("candidate-42-01-v1").result, {summary: "2 orders"})
+
+        var id = "01a24a77-430c-70d9-b1a7-6fd28fa72b12"
+
+        FixRecords.add_handoff(id, 42, "candidate-42-01", "fix/42-extract-orders", "main", "bbb", now)
+        Deliveries.record_as(id, "OpenPullRequest", {issue_number: 42}, now)
+
+        are_equal(FixRecords.answered(), [])
+
+        Sqlite.exec("UPDATE delivery SET status = 'terminal', response = ?2 WHERE notification_id = ?1", id, {status: "opened", number: 100, url: "u"})
+
+        are_equal(FixRecords.answered(), [42])
+        is_true(FixRecords.answer_handoff(id, "opened", 100, "u", now))
+        is_false(FixRecords.answer_handoff(id, "revalidate", null, null, now))
+        are_equal([FixRecords.handoff(id).status, FixRecords.handoff(id).pr_number], ["opened", 100])
+        are_equal(FixRecords.answered(), [])
+    }
+}

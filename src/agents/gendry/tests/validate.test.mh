@@ -1,11 +1,11 @@
-// Tests of the pure rule of gendry/validate.mh (F01-T08, F01-T10). The process
-// (mhl run with env -i) is in tests/startup.test.mh.
+// Tests of the pure rule of gendry/validate.mh (F01-T08, F01-T10, F08-T02,
+// F08-T03). The process (mhl run with env -i) is in tests/startup.test.mh.
 import {GendryConfig} from "../validate.mh"
-import {Config} from "../../common/config.mh"
+import {Config, VariableKind} from "../../common/config.mh"
 import {TestConfigs} from "../../tests/configs.mh"
 
 test validate_gendry {
-    describe declares_the_f01_t08_variables_in_order {
+    describe declares_the_variables_in_order {
         are_equal(Config.names(GendryConfig.declaration()), [
             "DRACARYS_INSTANCE_ID",
             "DRACARYS_DATA_DIR",
@@ -18,9 +18,13 @@ test validate_gendry {
             "GENDRY_MAX_ATTEMPTS",
             "GENDRY_MAX_CONCURRENT",
             "GENDRY_ATTEMPT_TIMEOUT",
+            "GENDRY_RESERVATION_TTL",
             "GENDRY_AI_MODE",
             "GENDRY_AI_PROVIDER",
             "GENDRY_AI_MODEL",
+            "GENDRY_AI_RETRY_HTTP",
+            "GENDRY_AI_API_URL",
+            "GENDRY_AI_TEST_COMMAND",
             "GENDRY_GITHUB_TOKEN",
             "GENDRY_API_URL",
             "GENDRY_RAVEN_URL",
@@ -29,11 +33,48 @@ test validate_gendry {
         are_equal(TestConfigs.duplicates(GendryConfig.declaration()), [])
     }
 
-    describe ai_credentials_are_left_to_phase_08 {
+    describe ai_credentials_are_not_declared_but_the_chosen_one_is_required {
         var names = Config.names(GendryConfig.declaration())
+        var valid = TestConfigs.gendry()
 
         for (var name in ["ANTHROPIC_API_KEY", "CODEX_API_KEY", "COPILOT_GITHUB_TOKEN", "OPENAI_API_KEY"]) {
             is_false(names.contains(name))
+        }
+
+        are_equal(GendryConfig.problems(TestConfigs.without(valid, "ANTHROPIC_API_KEY")), ["ANTHROPIC_API_KEY: missing (required by the AI provider claude)"])
+        are_equal(GendryConfig.problems(TestConfigs.with_value(valid, "ANTHROPIC_API_KEY", " ")), ["ANTHROPIC_API_KEY: missing (required by the AI provider claude)"])
+        are_equal(GendryConfig.problems(TestConfigs.with_value(valid, "GENDRY_AI_PROVIDER", "codex")), ["CODEX_API_KEY: missing (required by the AI provider codex)"])
+        are_equal(GendryConfig.problems(TestConfigs.with_value(TestConfigs.with_value(valid, "GENDRY_AI_PROVIDER", "copilot"), "COPILOT_GITHUB_TOKEN", "ghu_k9q2")), [])
+    }
+
+    describe the_ai_mode_and_provider_are_validated_together {
+        var valid = TestConfigs.gendry()
+        var api = TestConfigs.with_value(TestConfigs.with_value(valid, "GENDRY_AI_MODE", "API"), "GENDRY_AI_PROVIDER", "anthropic")
+        var openai = TestConfigs.with_value(TestConfigs.with_value(api, "GENDRY_AI_PROVIDER", "openai"), "OPENAI_API_KEY", "sk-k9q2")
+        var fake = TestConfigs.with_value(TestConfigs.with_value(TestConfigs.without(valid, "ANTHROPIC_API_KEY"), "GENDRY_AI_PROVIDER", "test"), "GENDRY_AI_TEST_COMMAND", "mhl,run,/dracarys/src/tests/fake-ai/fake-cli.mh")
+
+        are_equal(GendryConfig.problems(api), [])
+        are_equal(GendryConfig.problems(openai), [])
+        are_equal(GendryConfig.problems(fake), [])
+        are_equal(GendryConfig.problems(TestConfigs.with_value(valid, "GENDRY_AI_PROVIDER", "anthropic")), ["GENDRY_AI_PROVIDER: expected format: one of claude, codex, copilot, test in CLI mode"])
+        are_equal(GendryConfig.problems(TestConfigs.with_value(valid, "GENDRY_AI_MODE", "API")), ["GENDRY_AI_PROVIDER: expected format: one of anthropic, openai in API mode"])
+        are_equal(GendryConfig.problems(TestConfigs.without(api, "GENDRY_AI_MODEL")), ["GENDRY_AI_MODEL: missing (required in API mode)"])
+        are_equal(GendryConfig.problems(TestConfigs.without(fake, "GENDRY_AI_TEST_COMMAND")), ["GENDRY_AI_TEST_COMMAND: missing (required by the AI provider test)"])
+        are_equal(GendryConfig.problems(TestConfigs.with_value(valid, "GENDRY_AI_TEST_COMMAND", "mhl,run")), ["GENDRY_AI_TEST_COMMAND: only for the AI provider test"])
+    }
+
+    describe retry_http_is_a_list_of_statuses_with_503_by_default {
+        var declaration = GendryConfig.declaration()
+        var valid = TestConfigs.gendry()
+        var variable = declaration.find((item) -> item.name == "GENDRY_AI_RETRY_HTTP")
+
+        is_false(variable.required)
+        is_false(variable.sensitive)
+        are_equal(variable.default, "503")
+        are_equal(GendryConfig.problems(TestConfigs.without(valid, "GENDRY_AI_RETRY_HTTP")), [])
+
+        for (var value in ["503", "429,503", "500, 502, 503"]) {
+            are_equal(GendryConfig.problems(TestConfigs.with_value(valid, "GENDRY_AI_RETRY_HTTP", value)), [])
         }
     }
 
@@ -45,7 +86,7 @@ test validate_gendry {
         var declaration = GendryConfig.declaration()
         var expected = TestConfigs.required(declaration).map((name) -> "${name}: missing")
 
-        are_equal(GendryConfig.problems({}), expected)
+        are_equal(GendryConfig.problems({}), [...expected, "ANTHROPIC_API_KEY: missing (required by the AI provider claude)"])
         are_equal(expected.size(), 14)
     }
 
@@ -63,9 +104,13 @@ test validate_gendry {
 
         are_equal(defaults, [
             "GITHUB_API_URL=https://api.github.com",
+            "GENDRY_RESERVATION_TTL=30m",
             "GENDRY_AI_MODE=CLI",
             "GENDRY_AI_PROVIDER=claude",
-            "GENDRY_AI_MODEL="
+            "GENDRY_AI_MODEL=",
+            "GENDRY_AI_RETRY_HTTP=503",
+            "GENDRY_AI_API_URL=",
+            "GENDRY_AI_TEST_COMMAND="
         ])
         are_equal(TestConfigs.divergent_optional(declaration, TestConfigs.gendry()), [])
     }
@@ -77,14 +122,37 @@ test validate_gendry {
             {name: "GENDRY_DB", value: "gendry.db", problem: "expected format: absolute path (for example, /var/lib/dracarys or C:\\Dracarys)"},
             {name: "GENDRY_MAX_ATTEMPTS", value: "0", problem: "expected format: integer greater than or equal to 1"},
             {name: "GENDRY_ATTEMPT_TIMEOUT", value: "30", problem: "expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)"},
+            {name: "GENDRY_RESERVATION_TTL", value: "30", problem: "expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)"},
+            {name: "GENDRY_RESERVATION_TTL", value: "0m", problem: "expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)"},
+            {name: "GENDRY_RESERVATION_TTL", value: "1d", problem: "expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)"},
             {name: "GENDRY_AI_MODE", value: "cli", problem: "expected format: one of CLI, API"},
-            {name: "GENDRY_AI_PROVIDER", value: "gemini", problem: "expected format: one of claude, codex, copilot, anthropic, openai"},
+            {name: "GENDRY_AI_PROVIDER", value: "gemini", problem: "expected format: one of claude, codex, copilot, anthropic, openai, test"},
+            {name: "GENDRY_AI_RETRY_HTTP", value: "abc", problem: "expected format: comma-separated list of HTTP status codes from 100 to 599 (for example, 503 or 429,503)"},
+            {name: "GENDRY_AI_RETRY_HTTP", value: "5030", problem: "expected format: comma-separated list of HTTP status codes from 100 to 599 (for example, 503 or 429,503)"},
+            {name: "GENDRY_AI_API_URL", value: "fake-ai-provider:8080", problem: "expected format: URL https:// or http://"},
             {name: "GENDRY_API_URL", value: "api:8080", problem: "expected format: URL https:// or http://"},
             {name: "GENDRY_RAVEN_URL", value: "file:///raven", problem: "expected format: URL https:// or http://"}
         ]
         var divergent = cases.filter((item) -> TestConfigs.problems_with(declaration, valid, item.name, item.value) != ["${item.name}: ${item.problem}"])
 
         are_equal(divergent, [])
+    }
+
+    describe reservation_ttl_is_an_optional_duration_of_30m_by_default {
+        var declaration = GendryConfig.declaration()
+        var valid = TestConfigs.gendry()
+        var variable = declaration.find((item) -> item.name == "GENDRY_RESERVATION_TTL")
+
+        is_false(variable.required)
+        is_false(variable.sensitive)
+        are_equal(variable.default, "30m")
+        are_equal(variable.kind, VariableKind.Duration)
+        are_equal(GendryConfig.problems(TestConfigs.without(valid, "GENDRY_RESERVATION_TTL")), [])
+        are_equal(GendryConfig.problems(TestConfigs.with_value(valid, "GENDRY_RESERVATION_TTL", "  ")), [])
+
+        for (var value in ["30m", "45s", "2h", "90000ms"]) {
+            are_equal(GendryConfig.problems(TestConfigs.with_value(valid, "GENDRY_RESERVATION_TTL", value)), [])
+        }
     }
 
     describe db_accepts_a_windows_absolute_path {

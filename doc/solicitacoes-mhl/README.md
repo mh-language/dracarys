@@ -8,7 +8,7 @@ Controle das limitações do MHL que o Dracarys encontrou e levou aos mantenedor
 
 ## Controle
 
-Resumo: 9 solicitações, 8 resolvidas e 1 aberta (atualizado em 2026-12-07).
+Resumo: 10 solicitações, 9 resolvidas e 1 aberta (atualizado em 2026-12-07).
 
 | Nº | Solicitação | Tipo | Observada em | Aberta em | Situação | Resolvida em | Verificação |
 |---|---|---|---|---|---|---|---|
@@ -21,8 +21,9 @@ Resumo: 9 solicitações, 8 resolvidas e 1 aberta (atualizado em 2026-12-07).
 | 7 | [`sensitive: true` em valor vazio ou curto](resolvidas/sensivel-em-valor-curto.md) · [issue](resolvidas/issues/07-sensitive-blank-value.md) | defeito | MHL 3.1.0 | 2026-12-06 | resolvida | MHL 3.2.0, 2026-12-07 | critérios 1 a 3 no macOS; o 2 pela documentação da regra do valor curto |
 | 8 | [Cliente `mhl.a2a`: skill tipada, envio sem espera e código do erro](resolvidas/cliente-a2a.md) · [issue](resolvidas/issues/08-a2a-client-typed-async-errors.md) | recurso | `mhl.a2a` 1.0.0 (MHL 3.1.0) | 2026-12-06 | resolvida | `mhl.a2a` 1.1.0 (`packages-v1.2.0`) com o MHL 3.2.0, 2026-12-07 | critérios 1 a 4 no macOS; o 3.2.0 ainda não lista o 1.1.0 (`--allow-unofficial`) |
 | 9 | [Prazo configurável nas requisições do `mhl.a2a` e URL legível](timeout-do-cliente-a2a.md) · [issue](issues/09-a2a-request-timeout.md) | recurso | `mhl.a2a` 1.1.0 (MHL 3.2.0) | 2026-12-07 | **aberta** | — | — |
+| 10 | [Saída das skills servidas por `mhl serve a2a`](resolvidas/saida-das-skills-servidas.md) · [issue](resolvidas/issues/10-serve-a2a-skill-output.md) | defeito | MHL 3.2.0 | 2026-12-07 | resolvida | MHL 3.3.1, 2026-12-07 | critérios 1 a 4 no macOS e no Linux |
 
-- **Verificação.** As sondas e as saídas estão nas verificações do [MHL 3.1.0](../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101) e do [MHL 3.2.0](../investigacao-mhl-3.md#verificação-do-mhl-320-e-do-mhla2a-110), e em [`specs/fase-00-testes-iniciais-mhl/sondas/`](../../specs/fase-00-testes-iniciais-mhl/sondas/) (`mhl-3.1.0/`, `mhl-a2a-1.0.0/` e `mhl-3.2.0/`).
+- **Verificação.** As sondas e as saídas estão nas verificações do [MHL 3.1.0](../investigacao-mhl-3.md#verificação-do-mhl-310-e-do-mhldatasqlite-101) e do [MHL 3.2.0](../investigacao-mhl-3.md#verificação-do-mhl-320-e-do-mhla2a-110) e do [MHL 3.3.1](../investigacao-mhl-3.md#verificação-do-mhl-331-solicitação-10), e em [`specs/fase-00-testes-iniciais-mhl/sondas/`](../../specs/fase-00-testes-iniciais-mhl/sondas/) (`mhl-3.1.0/`, `mhl-a2a-1.0.0/`, `mhl-3.2.0/`, `mhl-a2a-1.1.0/` e `observabilidade/`).
 - **Issues no GitHub.** Nenhuma solicitação foi aberta como issue em `mh-language/mhl-core-runtime`: as oito resolvidas foram corrigidas direto no código do MHL. Os rascunhos ficam como registro. Ao abrir uma issue, anote o número na solicitação e aqui.
 
 ## Ciclo de uma solicitação

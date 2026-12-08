@@ -153,11 +153,13 @@ CREATE TABLE IF NOT EXISTS attempt (
 -- begin: delivery (the same DDL in drogon, gendry and samwell)
 -- Pending deliveries of A2A notifications to the Three-Eyed Raven (Phase 07). The
 -- same notification_id (UUID v7) goes in every resend, until a terminal
--- response. operation is the A2A skill; a2a_task, the task id on the server;
--- error, the reason for a refusal or for a 401. Dates ISO 8601 UTC with Z.
+-- response. operation is the A2A skill (Deliveries.operations(): RegisterIssue
+-- from Drogon, OpenPullRequest from Gendry and Samwell); a2a_task, the task id
+-- on the server; error, the reason for a refusal or for a 401. Dates ISO 8601
+-- UTC with Z.
 CREATE TABLE IF NOT EXISTS delivery (
     notification_id TEXT PRIMARY KEY,
-    operation       TEXT NOT NULL CHECK (operation IN ('RegisterIssue', 'OpenPullRequest', 'RegisterRelease')),
+    operation       TEXT NOT NULL CHECK (operation IN ('RegisterIssue', 'OpenPullRequest')),
     payload         JSON NOT NULL CHECK (json_type(payload) IS 'object'),
     status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'terminal')),
     a2a_task        TEXT,

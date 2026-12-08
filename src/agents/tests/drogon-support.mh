@@ -14,6 +14,7 @@
 //   arguments in timeout.log and runs the command without a limit. Each test
 //   writes the scripts of its scenario.
 import {Shell} from "../common/shell.mh"
+import {Git} from "../common/git.mh"
 import {Tar} from "../common/tar.mh"
 import {Db, Agent, Sqlite} from "../common/db.mh"
 import {TestSupport} from "support.mh"
@@ -22,7 +23,7 @@ import {WorkerConfig} from "../drogon/lib/execution.mh"
 
 export tool DrogonSupport {
     // git with an identity and without signing or hooks, for the test repositories.
-    git(args: string[], cwd: string): string -> Shell.must_run(["git", "-c", "user.name=dracarys-test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], {cwd: cwd, timeout: "60s"}).stdout.trim()
+    git(args: string[], cwd: string): string -> Shell.must_run(["git", "-c", "user.name=dracarys-test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], {cwd: cwd, timeout: "60s", env: {GIT_CEILING_DIRECTORIES: Git.ceiling(cwd)}}).stdout.trim()
 
     // A manifest of the contract.
     manifest(id: string, profile: string): string -> json.stringify({id: id, kind: "console", profile: profile, project: "${id}.csproj", arguments: ["--dracarys-parameters", "{parameters}", "--dracarys-result", "{result}"], result: "file"})

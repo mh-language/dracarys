@@ -1,0 +1,585 @@
+// Tests of common/reservations.mh (F08-T02, F08-CA02, F08-CA10). The pure rules
+// run on values. The operations run against a bare repository in
+// .mhl/test-tmp/reservations, with one clone per instance, deleted at the end
+// of each case: no real remote and no credential. The race between two
+// creators also runs as two mhl run processes at once
+// (tests/fixtures/reservation-claim.mh).
+import {Reservations, Reservation, ClaimAction, PushOutcome, ReservationOutcome} from "../reservations.mh"
+import {Git, Repository} from "../git.mh"
+import {Shell} from "../shell.mh"
+import {TestSupport} from "../../tests/support.mh"
+
+tool ReservationFixture {
+    // git with an identity and without signing or hooks, to build the test repositories.
+    git(args: string[], cwd: string): string -> Shell.must_run(["git", "-c", "user.name=dracarys-test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], {cwd: cwd, env: {GIT_CEILING_DIRECTORIES: Git.ceiling(cwd)}}).stdout.trim()
+
+    // Creates origin.git (bare, branch main) with one commit. Returns its path.
+    origin(root: string): string {
+        var seed = fs.join(root, "seed")
+
+        self.git(["init", "--quiet", "--bare", "-b", "main", "origin.git"], root)
+        self.git(["init", "--quiet", "-b", "main", "seed"], root)
+
+        fs.write(fs.join(seed, "README.md"), "monorepo\n")
+
+        self.git(["add", "."], seed)
+        self.git(["commit", "--quiet", "-m", "initial"], seed)
+        self.git(["push", "--quiet", fs.join(root, "origin.git"), "main"], seed)
+
+        return fs.join(root, "origin.git")
+    }
+
+    // The copy of one instance: a clone of the origin in <root>/<name>.
+    clone(root: string, origin: string, name: string): Repository {
+        var repo = {dir: fs.join(root, name)}
+
+        Git.clone(repo, origin, "main")
+
+        return repo
+    }
+
+    // The SHA of the ref in the bare origin, read without the module: "" when absent.
+    remote_sha(origin: string, ref: string): string -> self.git(["--git-dir", origin, "for-each-ref", "--format=%(objectname)", ref], ".")
+
+    // The commit message of the ref in the bare origin, or "" when absent.
+    remote_message(origin: string, ref: string): string {
+        var sha = self.remote_sha(origin, ref)
+
+        if (sha.is_empty()) {
+            return ""
+        }
+
+        return self.git(["--git-dir", origin, "log", "-1", "--format=%B", sha], ".")
+    }
+
+    // An origin whose pre-receive hook refuses every push.
+    refuse_pushes(origin: string): bool {
+        var hook = fs.join(origin, "hooks", "pre-receive")
+
+        fs.write(hook, "#!/bin/sh\necho refused by the test hook >&2\nexit 1\n")
+        Shell.must_run(["chmod", "+x", hook], {})
+        self.git(["--git-dir", origin, "config", "core.hooksPath", fs.join(origin, "hooks")], ".")
+
+        return true
+    }
+
+    // Runs tests/fixtures/reservation-claim.mh once per instance, all at once,
+    // each with its own DRACARYS_INSTANCE_ID and clone. Returns the "claim: …"
+    // line of each run, in the order of the instances.
+    race(root: string, round: string, clones: string[], instances: string[], ref: string): string[] {
+        var fixture = fs.join(TestSupport.agents_root(), "tests", "fixtures", "reservation-claim.mh")
+        var commands = [0, 1].map((i) -> ["env", "DRACARYS_INSTANCE_ID=${instances[i]}", os.executable(), "run", fixture, "--env-file", "/dev/null", "--state-dir", fs.join(root, "state", round, instances[i]), "--input", "clone=${clones[i]}", "--input", "ref=${ref}"])
+        var results = cmd.exec_all(commands, timeout: 120s)
+
+        return results.map((result) -> self.claim_line(result))
+    }
+
+    claim_line(result: any): string {
+        if (result.exit_code != 0) {
+            return "exit ${result.exit_code}: ${result.stderr.trim()}"
+        }
+
+        var line = result.stdout.split("\n").find((item) -> item.starts_with("claim: "))
+
+        return (line ?? "no claim line").trim()
+    }
+
+    // The message of a failure raised by fn, or "".
+    failure(fn: any): string {
+        try {
+            fn()
+        } catch (e) {
+            return "${e}"
+        }
+
+        return ""
+    }
+}
+
+test reservations {
+    // Pure rules.
+
+    describe encode_and_decode_round_trip {
+        var t0 = "2026-12-07T10:00:00Z"
+        var live = {instance: "gendry-a", reserved_at: t0, renewed_at: t0, state: "in_progress"}
+        var review = live with { state: "in_review", pr: 100 }
+
+        are_equal(Reservations.encode(live), "{\"instance\":\"gendry-a\",\"renewed_at\":\"2026-12-07T10:00:00Z\",\"reserved_at\":\"2026-12-07T10:00:00Z\",\"state\":\"in_progress\"}")
+        are_equal(Reservations.decode(Reservations.encode(live)), live)
+        are_equal(Reservations.encode(review), "{\"instance\":\"gendry-a\",\"pr\":100,\"renewed_at\":\"2026-12-07T10:00:00Z\",\"reserved_at\":\"2026-12-07T10:00:00Z\",\"state\":\"in_review\"}")
+        are_equal(Reservations.decode(Reservations.encode(review)), review)
+        are_equal(Reservations.decode(json.stringify(live with { extra: "ignored" })), live)
+        are_equal(Reservations.decode(json.stringify(live with { pr: null })), live)
+        are_equal(Reservations.reserved("gendry-a", t0), live)
+    }
+
+    describe decode_refuses_what_is_not_a_reservation {
+        var t0 = "2026-12-07T10:00:00Z"
+        var live = {instance: "gendry-a", reserved_at: t0, renewed_at: t0, state: "in_progress"}
+        var texts = [
+            "",
+            "not json",
+            "[]",
+            "\"gendry-a\"",
+            "{}",
+            json.stringify({instance: "gendry-a", reserved_at: t0, state: "in_progress"}),
+            json.stringify(live with { state: "done" }),
+            json.stringify(live with { state: "In_Review" }),
+            json.stringify(live with { instance: "" }),
+            json.stringify(live with { instance: "-a" }),
+            json.stringify(live with { instance: " gendry-a" }),
+            json.stringify(live with { instance: 7 }),
+            json.stringify(live with { reserved_at: "yesterday" }),
+            json.stringify(live with { renewed_at: "" }),
+            json.stringify(live with { renewed_at: 1765101600 }),
+            json.stringify(live with { pr: 0 }),
+            json.stringify(live with { pr: 3.5 }),
+            json.stringify(live with { pr: "7" })
+        ]
+        var accepted = texts.filter((text) -> Reservations.decode(text) != null)
+
+        are_equal(accepted, [])
+    }
+
+    describe expiry_counts_the_ttl_from_renewed_at {
+        var t0 = "2026-12-07T10:00:00Z"
+        var live = {instance: "gendry-a", reserved_at: "2026-12-01T00:00:00Z", renewed_at: time.add(t0, "20m"), state: "in_progress"}
+        var review = live with { state: "in_review", pr: 100 }
+
+        is_false(Reservations.expired(live, time.add(t0, "49m"), "30m"))
+        is_false(Reservations.expired(live, time.add(t0, "2999s"), "30m"))
+        is_true(Reservations.expired(live, time.add(t0, "50m"), "30m"))
+        is_true(Reservations.expired(live, time.add(t0, "2h"), "30m"))
+        is_false(Reservations.expired(live, time.add(t0, "79m"), "1h"))
+        is_true(Reservations.expired(live, time.add(t0, "80m"), "1h"))
+        is_false(Reservations.expired(live, time.add(t0, "1289s"), "90s"))
+        is_true(Reservations.expired(live, time.add(t0, "1290s"), "90s"))
+        is_true(Reservations.expired(live, time.add(t0, "1201s"), "500ms"))
+        is_false(Reservations.expired(review, time.add(t0, "1000h"), "30m"))
+        is_false(Reservations.expired(live, t0, "30m"))
+    }
+
+    describe renewal_is_due_after_a_third_of_the_ttl {
+        var t0 = "2026-12-07T10:00:00Z"
+        var live = {instance: "gendry-a", reserved_at: t0, renewed_at: t0, state: "in_progress"}
+        var review = live with { state: "in_review", pr: 100 }
+
+        is_false(Reservations.renewal_due(live, t0, "30m"))
+        is_false(Reservations.renewal_due(live, time.add(t0, "599s"), "30m"))
+        is_true(Reservations.renewal_due(live, time.add(t0, "10m"), "30m"))
+        is_false(Reservations.renewal_due(live, time.add(t0, "1199s"), "1h"))
+        is_true(Reservations.renewal_due(live, time.add(t0, "20m"), "1h"))
+        is_true(Reservations.renewal_due(live, time.add(t0, "1s"), "100ms"))
+        is_false(Reservations.renewal_due(review, time.add(t0, "1000h"), "30m"))
+    }
+
+    describe the_ttl_must_be_a_duration {
+        are_equal(Reservations.ttl_seconds("30m"), 1800)
+        are_equal(Reservations.ttl_seconds("90s"), 90)
+        are_equal(Reservations.ttl_seconds("2h"), 7200)
+        are_equal(Reservations.ttl_seconds("500ms"), 0.5)
+
+        for (var ttl in ["", "30", "0m", "-5m", "1d", "30 m"]) {
+            is_true(ReservationFixture.failure(() -> Reservations.ttl_seconds(ttl)).contains("invalid reservation TTL"))
+        }
+    }
+
+    describe decide_covers_each_case {
+        var t0 = "2026-12-07T10:00:00Z"
+        var sha = "0123456789abcdef0123456789abcdef01234567"
+        var mine = {instance: "gendry-a", reserved_at: t0, renewed_at: t0, state: "in_progress"}
+        var other = mine with { instance: "gendry-b" }
+        var review = other with { state: "in_review", pr: 101 }
+
+        are_equal(Reservations.decide("", null, "gendry-a", t0, "30m"), ClaimAction.Create)
+        are_equal(Reservations.decide(sha, null, "gendry-a", t0, "30m"), ClaimAction.TakeOver)
+        are_equal(Reservations.decide(sha, review, "gendry-a", time.add(t0, "1000h"), "30m"), ClaimAction.InReview)
+        are_equal(Reservations.decide(sha, review, "gendry-b", t0, "30m"), ClaimAction.InReview)
+        are_equal(Reservations.decide(sha, mine, "gendry-a", time.add(t0, "5m"), "30m"), ClaimAction.Renew)
+        are_equal(Reservations.decide(sha, mine, "gendry-a", time.add(t0, "2h"), "30m"), ClaimAction.Renew)
+        are_equal(Reservations.decide(sha, other, "gendry-a", time.add(t0, "1799s"), "30m"), ClaimAction.Held)
+        are_equal(Reservations.decide(sha, other, "gendry-a", time.add(t0, "30m"), "30m"), ClaimAction.TakeOver)
+    }
+
+    describe push_outcome_tells_a_conflict_from_a_refusal {
+        var a = "0123456789abcdef0123456789abcdef01234567"
+        var b = "76543210fedcba9876543210fedcba9876543210"
+        var refused = {accepted: false, reason: "[rejected] (stale info)"}
+
+        are_equal(Reservations.push_outcome({accepted: true, reason: ""}, "", ""), PushOutcome.Accepted)
+        are_equal(Reservations.push_outcome(refused, "", a), PushOutcome.Conflict)
+        are_equal(Reservations.push_outcome(refused, a, b), PushOutcome.Conflict)
+        are_equal(Reservations.push_outcome(refused, a, ""), PushOutcome.Conflict)
+        are_equal(Reservations.push_outcome(refused, "", ""), PushOutcome.Rejected)
+        are_equal(Reservations.push_outcome({accepted: false, reason: "[remote rejected] (pre-receive hook declined)"}, a, a), PushOutcome.Rejected)
+    }
+
+    describe refs_and_instances_are_checked {
+        for (var ref in ["refs/dracarys/reservations/issue-47", "refs/dracarys/migration/2026-12-07", "refs/dracarys/migration-blocks/extract-orders/0123abc", "refs/dracarys/a_b.c"]) {
+            is_true(Reservations.is_ref(ref))
+        }
+
+        var invalid = ["", "refs/heads/main", "dracarys/x", "refs/dracarys", "refs/dracarys/", "refs/dracarys/a/../b", "refs/dracarys/a..b", "refs/dracarys/x.lock", "refs/dracarys/x.lock/y", "refs/dracarys/x.", "refs/dracarys/-x", "refs/dracarys/a//b", "refs/dracarys/a b", "refs/dracarys/a/", "refs/dracarys/fetched", "refs/dracarys/fetched/dracarys/x", "--all"]
+
+        are_equal(invalid.filter((ref) -> Reservations.is_ref(ref)), [])
+        are_equal(Reservations.mirror("refs/dracarys/reservations/issue-47"), "refs/dracarys/fetched/dracarys/reservations/issue-47")
+
+        is_true(Reservations.is_instance("gendry-a"))
+        is_true(Reservations.is_instance("fixer.b_2"))
+
+        var instances = ["", " gendry-a", "-a", ".a", "a b", "a/b", "gendry-a\n", "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcd"]
+
+        are_equal(instances.filter((instance) -> Reservations.is_instance(instance)), [])
+    }
+
+    describe operations_check_their_arguments_before_any_git_command {
+        var repo = {dir: "/dracarys-missing-copy"}
+        var ref = "refs/dracarys/reservations/issue-1"
+        var now = "2026-12-07T10:00:00Z"
+
+        is_true(ReservationFixture.failure(() -> Reservations.claim(repo, ref, "-a", now, "30m")).contains("invalid instance identifier for a reservation"))
+        is_true(ReservationFixture.failure(() -> Reservations.claim(repo, ref, "gendry-a", now, "30")).contains("invalid reservation TTL"))
+        is_true(ReservationFixture.failure(() -> Reservations.read(repo, "refs/heads/main")).contains("GIT_PERMANENT: invalid reservation ref: refs/heads/main"))
+        is_true(ReservationFixture.failure(() -> Reservations.swap(repo, ref, "HEAD", {})).contains("40-character SHA expected"))
+        is_true(ReservationFixture.failure(() -> Reservations.remove(repo, ref, "")).contains("40-character SHA expected"))
+        is_true(ReservationFixture.failure(() -> Reservations.mark_in_review(repo, ref, "gendry-a", 0, now)).contains("invalid pull request number for the reservation"))
+        is_true(ReservationFixture.failure(() -> Reservations.renew(repo, ref, "a b", now)).contains("invalid instance identifier for a reservation"))
+        is_true(ReservationFixture.failure(() -> Reservations.check(repo, ref, "")).contains("invalid instance identifier for a reservation"))
+        is_true(ReservationFixture.failure(() -> Reservations.release(repo, ref, "")).contains("invalid instance identifier for a reservation"))
+    }
+
+    // Operations against a local origin.
+
+    describe an_absent_ref_reads_empty {
+        var root = TestSupport.temp_dir("reservations")
+        var origin = ReservationFixture.origin(root)
+        var a = ReservationFixture.clone(root, origin, "gendry-a")
+        var ref = "refs/dracarys/reservations/issue-1"
+
+        are_equal(Reservations.read(a, ref), {ref: ref, sha: "", content: null})
+
+        var check = Reservations.check(a, ref, "gendry-a")
+
+        are_equal(check.outcome, ReservationOutcome.Lost)
+        is_false(check.held)
+        are_equal(check.sha, "")
+        is_null(check.reservation)
+
+        TestSupport.discard("reservations")
+    }
+
+    describe two_creators_have_a_single_winner {
+        var root = TestSupport.temp_dir("reservations")
+        var origin = ReservationFixture.origin(root)
+        var a = ReservationFixture.clone(root, origin, "gendry-a")
+        var b = ReservationFixture.clone(root, origin, "gendry-b")
+        var ref = "refs/dracarys/reservations/issue-42"
+        var t0 = "2026-12-07T10:00:00Z"
+
+        // Both read the ref absent, then both create it.
+        are_equal(Reservations.read(a, ref).sha, "")
+        are_equal(Reservations.read(b, ref).sha, "")
+
+        var first = Reservations.create(a, ref, Reservations.reserved("gendry-a", t0))
+        var second = Reservations.create(b, ref, Reservations.reserved("gendry-b", t0))
+
+        is_true(first.accepted)
+        is_false(second.accepted)
+        are_equal(second.current.sha, first.current.sha)
+        are_equal(second.current.content, Reservations.reserved("gendry-a", t0))
+        are_equal(ReservationFixture.remote_sha(origin, ref), first.current.sha)
+        are_equal(ReservationFixture.remote_message(origin, ref), Reservations.encode(Reservations.reserved("gendry-a", t0)))
+
+        var claim = Reservations.claim(b, ref, "gendry-b", time.add(t0, "1m"), "30m")
+
+        are_equal(claim.outcome, ReservationOutcome.Held)
+        is_false(claim.held)
+        are_equal(claim.sha, first.current.sha)
+        are_equal(claim.reservation.instance, "gendry-a")
+        are_equal(ReservationFixture.remote_sha(origin, ref), first.current.sha)
+
+        TestSupport.discard("reservations")
+    }
+
+    describe two_processes_claiming_at_once_have_a_single_winner {
+        var root = TestSupport.temp_dir("reservations")
+        var origin = ReservationFixture.origin(root)
+        var clones = [ReservationFixture.clone(root, origin, "gendry-a").dir, ReservationFixture.clone(root, origin, "gendry-b").dir]
+        var instances = ["gendry-a", "gendry-b"]
+        var divergent = []
+
+        for (var round in ["1", "2", "3"]) {
+            var ref = "refs/dracarys/reservations/issue-20${round}"
+            var lines = ReservationFixture.race(root, round, clones, instances, ref)
+            var winners = [0, 1].filter((i) -> lines[i] == "claim: Reserved true")
+            var losers = [0, 1].filter((i) -> lines[i] == "claim: Held false")
+            var message = ReservationFixture.remote_message(origin, ref)
+            var owner = Reservations.decode(message)?.instance ?? ""
+            var winner = if (winners.size() == 1) instances[winners[0]] else ""
+
+            if (winners.size() != 1 || losers.size() != 1 || owner != winner) {
+                divergent = divergent.append("round ${round}: ${lines.join(" | ")} / remote: ${message}")
+            }
+        }
+
+        are_equal(divergent, [])
+
+        TestSupport.discard("reservations")
+    }
+
+    describe the_owner_claims_renews_and_checks {
+        var root = TestSupport.temp_dir("reservations")
+        var origin = ReservationFixture.origin(root)
+        var a = ReservationFixture.clone(root, origin, "gendry-a")
+        var b = ReservationFixture.clone(root, origin, "gendry-b")
+        var ref = "refs/dracarys/reservations/issue-43"
+        var t0 = "2026-12-07T10:00:00Z"
+
+        var reserved = Reservations.claim(a, ref, "gendry-a", t0, "30m")
+
+        are_equal(reserved.outcome, ReservationOutcome.Reserved)
+        is_true(reserved.held)
+        are_equal(reserved.reservation, Reservations.reserved("gendry-a", t0))
+        are_equal(ReservationFixture.remote_sha(origin, ref), reserved.sha)
+
+        var renewed = Reservations.renew(a, ref, "gendry-a", time.add(t0, "25m"))
+
+        are_equal(renewed.outcome, ReservationOutcome.Renewed)
+        is_true(renewed.held)
+        are_equal(renewed.reservation, {instance: "gendry-a", reserved_at: t0, renewed_at: time.add(t0, "25m"), state: "in_progress"})
+        are_not_equal(renewed.sha, reserved.sha)
+        are_equal(ReservationFixture.remote_sha(origin, ref), renewed.sha)
+
+        // Renewed at 25m, the reservation outlives the first 30m.
+        var held = Reservations.claim(b, ref, "gendry-b", time.add(t0, "3299s"), "30m")
+
+        are_equal(held.outcome, ReservationOutcome.Held)
+        is_false(held.held)
+        are_equal(ReservationFixture.remote_sha(origin, ref), renewed.sha)
+
+        // A restart of the owner claims again: its reservation, renewed.
+        var owned = Reservations.claim(a, ref, "gendry-a", time.add(t0, "40m"), "30m")
+
+        are_equal(owned.outcome, ReservationOutcome.Owned)
+        is_true(owned.held)
+        are_equal(owned.reservation.reserved_at, t0)
+        are_equal(owned.reservation.renewed_at, time.add(t0, "40m"))
+
+        var check = Reservations.check(a, ref, "gendry-a")
+
+        are_equal(check.outcome, ReservationOutcome.Owned)
+        is_true(check.held)
+        are_equal(check.sha, owned.sha)
+        are_equal(check.reservation, owned.reservation)
+
+        TestSupport.discard("reservations")
+    }
+
+    describe a_takeover_is_refused_before_expiry_and_accepted_after {
+        var root = TestSupport.temp_dir("reservations")
+        var origin = ReservationFixture.origin(root)
+        var a = ReservationFixture.clone(root, origin, "fixer-a")
+        var b = ReservationFixture.clone(root, origin, "fixer-b")
+        var ref = "refs/dracarys/reservations/issue-47"
+        var t0 = "2026-12-07T10:00:00Z"
+        var first = Reservations.claim(a, ref, "fixer-a", t0, "30m")
+
+        are_equal(first.outcome, ReservationOutcome.Reserved)
+
+        var before = Reservations.claim(b, ref, "fixer-b", time.add(t0, "1799s"), "30m")
+
+        are_equal(before.outcome, ReservationOutcome.Held)
+        is_false(before.held)
+        are_equal(before.reservation.instance, "fixer-a")
+        are_equal(ReservationFixture.remote_sha(origin, ref), first.sha)
+
+        var after = Reservations.claim(b, ref, "fixer-b", time.add(t0, "30m"), "30m")
+
+        are_equal(after.outcome, ReservationOutcome.TakenOver)
+        is_true(after.held)
+        are_equal(after.reservation, Reservations.reserved("fixer-b", time.add(t0, "30m")))
+        are_equal(ReservationFixture.remote_sha(origin, ref), after.sha)
+        are_equal(Reservations.check(b, ref, "fixer-b").outcome, ReservationOutcome.Owned)
+
+        TestSupport.discard("reservations")
+    }
+
+    describe the_old_owner_fails_the_ownership_check_and_changes_nothing {
+        var root = TestSupport.temp_dir("reservations")
+        var origin = ReservationFixture.origin(root)
+        var a = ReservationFixture.clone(root, origin, "fixer-a")
+        var b = ReservationFixture.clone(root, origin, "fixer-b")
+        var ref = "refs/dracarys/reservations/issue-47"
+        var t0 = "2026-12-07T10:00:00Z"
+
+        Reservations.claim(a, ref, "fixer-a", t0, "30m")
+
+        var taken = Reservations.claim(b, ref, "fixer-b", time.add(t0, "45m"), "30m")
+
+        are_equal(taken.outcome, ReservationOutcome.TakenOver)
+
+        // fixer-a comes back: before the push and before the pull request, it checks.
+        var check = Reservations.check(a, ref, "fixer-a")
+
+        are_equal(check.outcome, ReservationOutcome.Lost)
+        is_false(check.held)
+        are_equal(check.reservation.instance, "fixer-b")
+
+        var renew = Reservations.renew(a, ref, "fixer-a", time.add(t0, "46m"))
+        var review = Reservations.mark_in_review(a, ref, "fixer-a", 100, time.add(t0, "46m"))
+        var release = Reservations.release(a, ref, "fixer-a")
+        var claim = Reservations.claim(a, ref, "fixer-a", time.add(t0, "46m"), "30m")
+
+        are_equal([renew.outcome, review.outcome, release.outcome, claim.outcome], [ReservationOutcome.Lost, ReservationOutcome.Lost, ReservationOutcome.Lost, ReservationOutcome.Held])
+        is_false(renew.held || review.held || release.held || claim.held)
+        are_equal(ReservationFixture.remote_sha(origin, ref), taken.sha)
+
+        TestSupport.discard("reservations")
+    }
+
+    describe in_review_does_not_expire {
+        var root = TestSupport.temp_dir("reservations")
+        var origin = ReservationFixture.origin(root)
+        var a = ReservationFixture.clone(root, origin, "gendry-a")
+        var b = ReservationFixture.clone(root, origin, "gendry-b")
+        var ref = "refs/dracarys/reservations/issue-46"
+        var t0 = "2026-12-07T10:00:00Z"
+        var later = time.add(t0, "1000h")
+
+        Reservations.claim(a, ref, "gendry-a", t0, "30m")
+
+        var review = Reservations.mark_in_review(a, ref, "gendry-a", 101, time.add(t0, "5m"))
+
+        are_equal(review.outcome, ReservationOutcome.InReview)
+        is_true(review.held)
+        are_equal(review.reservation, {instance: "gendry-a", reserved_at: t0, renewed_at: time.add(t0, "5m"), state: "in_review", pr: 101})
+        are_equal(ReservationFixture.remote_sha(origin, ref), review.sha)
+
+        // Marking again with the same pull request writes nothing.
+        are_equal(Reservations.mark_in_review(a, ref, "gendry-a", 101, time.add(t0, "6m")).sha, review.sha)
+
+        var other = Reservations.claim(b, ref, "gendry-b", later, "30m")
+
+        are_equal(other.outcome, ReservationOutcome.InReview)
+        is_false(other.held)
+        are_equal(other.reservation.pr, 101)
+
+        var own = Reservations.claim(a, ref, "gendry-a", later, "30m")
+        var renew = Reservations.renew(a, ref, "gendry-a", later)
+        var check = Reservations.check(a, ref, "gendry-a")
+
+        are_equal([own.outcome, renew.outcome, check.outcome], [ReservationOutcome.InReview, ReservationOutcome.InReview, ReservationOutcome.InReview])
+        is_true(own.held && renew.held && check.held)
+        are_equal(ReservationFixture.remote_sha(origin, ref), review.sha)
+
+        TestSupport.discard("reservations")
+    }
+
+    describe release_deletes_the_ref_by_compare_and_swap {
+        var root = TestSupport.temp_dir("reservations")
+        var origin = ReservationFixture.origin(root)
+        var a = ReservationFixture.clone(root, origin, "gendry-a")
+        var b = ReservationFixture.clone(root, origin, "gendry-b")
+        var ref = "refs/dracarys/reservations/issue-48"
+        var t0 = "2026-12-07T10:00:00Z"
+        var reserved = Reservations.claim(a, ref, "gendry-a", t0, "30m")
+
+        // Another instance does not release what it does not hold.
+        var foreign = Reservations.release(b, ref, "gendry-b")
+
+        are_equal(foreign.outcome, ReservationOutcome.Lost)
+        are_equal(ReservationFixture.remote_sha(origin, ref), reserved.sha)
+
+        var released = Reservations.release(a, ref, "gendry-a")
+
+        are_equal(released.outcome, ReservationOutcome.Released)
+        is_false(released.held)
+        are_equal(released.sha, "")
+        is_null(released.reservation)
+        are_equal(ReservationFixture.remote_sha(origin, ref), "")
+        are_equal(Reservations.release(a, ref, "gendry-a").outcome, ReservationOutcome.Released)
+        are_equal(Reservations.claim(b, ref, "gendry-b", time.add(t0, "1m"), "30m").outcome, ReservationOutcome.Reserved)
+
+        TestSupport.discard("reservations")
+    }
+
+    describe a_stale_compare_and_swap_is_a_conflict {
+        var root = TestSupport.temp_dir("reservations")
+        var origin = ReservationFixture.origin(root)
+        var a = ReservationFixture.clone(root, origin, "samwell-a")
+        var b = ReservationFixture.clone(root, origin, "samwell-b")
+        var ref = "refs/dracarys/migration/2026-12-07"
+        var content = {instance: "samwell-a", automation_id: "extract-orders", source_commit: "0123abc", target_framework: "net10.0", reserved_at: "2026-12-07T10:00:00Z"}
+        var created = Reservations.create(a, ref, content)
+
+        is_true(created.accepted)
+        are_equal(Reservations.read(b, ref), {ref: ref, sha: created.current.sha, content: content})
+
+        var replaced = Reservations.swap(a, ref, created.current.sha, content with { instance: "samwell-b" })
+
+        is_true(replaced.accepted)
+
+        var stale = Reservations.swap(b, ref, created.current.sha, content with { instance: "samwell-c" })
+
+        is_false(stale.accepted)
+        are_equal(stale.current.sha, replaced.current.sha)
+        are_equal(stale.current.content.instance, "samwell-b")
+
+        var stale_removal = Reservations.remove(b, ref, created.current.sha)
+
+        is_false(stale_removal.accepted)
+        are_equal(ReservationFixture.remote_sha(origin, ref), replaced.current.sha)
+
+        var removal = Reservations.remove(b, ref, replaced.current.sha)
+
+        is_true(removal.accepted)
+        are_equal(removal.current, {ref: ref, sha: "", content: null})
+        are_equal(ReservationFixture.remote_sha(origin, ref), "")
+        is_true(ReservationFixture.failure(() -> Reservations.create(a, ref, "text")).contains("the content of a reservation must be a JSON object"))
+
+        TestSupport.discard("reservations")
+    }
+
+    describe a_content_that_is_not_a_reservation_is_taken_over {
+        var root = TestSupport.temp_dir("reservations")
+        var origin = ReservationFixture.origin(root)
+        var a = ReservationFixture.clone(root, origin, "gendry-a")
+        var b = ReservationFixture.clone(root, origin, "gendry-b")
+        var foreign = "refs/dracarys/reservations/issue-49"
+        var garbage = "refs/dracarys/reservations/issue-50"
+        var t0 = "2026-12-07T10:00:00Z"
+
+        Reservations.create(a, foreign, {kind: "something else"})
+
+        var sha = Git.commit_empty_tree(a, "not json")
+
+        is_true(Git.push(a, "${sha}:${garbage}", {lease: "${garbage}:"}).accepted)
+        are_equal(Reservations.read(b, garbage), {ref: garbage, sha: sha, content: null})
+
+        var first = Reservations.claim(b, foreign, "gendry-b", t0, "30m")
+        var second = Reservations.claim(b, garbage, "gendry-b", t0, "30m")
+
+        are_equal([first.outcome, second.outcome], [ReservationOutcome.TakenOver, ReservationOutcome.TakenOver])
+        are_equal(second.reservation, Reservations.reserved("gendry-b", t0))
+        are_equal(ReservationFixture.remote_message(origin, garbage), Reservations.encode(Reservations.reserved("gendry-b", t0)))
+
+        TestSupport.discard("reservations")
+    }
+
+    describe a_refusal_without_a_change_fails_permanent {
+        var root = TestSupport.temp_dir("reservations")
+        var origin = ReservationFixture.origin(root)
+        var a = ReservationFixture.clone(root, origin, "gendry-a")
+        var ref = "refs/dracarys/reservations/issue-51"
+
+        ReservationFixture.refuse_pushes(origin)
+
+        var message = ReservationFixture.failure(() -> Reservations.claim(a, ref, "gendry-a", "2026-12-07T10:00:00Z", "30m"))
+
+        is_true(message.starts_with("GIT_PERMANENT: push of ${ref} refused by the remote: [remote rejected]"))
+        are_equal(Git.classification(message), "GIT_PERMANENT")
+        are_equal(ReservationFixture.remote_sha(origin, ref), "")
+
+        TestSupport.discard("reservations")
+    }
+}

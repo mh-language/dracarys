@@ -1,0 +1,57 @@
+// Fixture of the process tests of Samwell's daily cycle (F09-T02,
+// samwell/tests/samwell.test.mh): the body of the loop of samwell/samwell.mh,
+// without the loop and without the platform check of the startup.
+// SAMWELL_ENABLED=true starts the loop only on Linux, and these tests run on
+// any host. The run:
+// - validates Samwell's variables (formats only) and prepares the database
+//   as the loop's startup does (SamwellLoop.prepare: schema, WAL, a clean
+//   process state, the attempts left open closed as interrupted);
+// - makes `passes` passes of the cycle at the clock of the process
+//   (DRACARYS_CLOCK_OFFSET), with the candidates given in place of the
+//   selection, or with the selection itself (F09-T03) when candidates is
+//   "null", and prints one line per pass, "pass: <outcome> <date>"; a pass
+//   after the reservation assesses the automation (F09-T04), and the next
+//   one ports it (F09-T05), with the AI of SAMWELL_AI_* (in the tests, a
+//   fake CLI or none);
+// - prints its database: "cycles: <json>", "attempts: <json>" and
+//   "ports: <json>" (the rows of migration_port).
+// The cycle's own log lines go to stdout and stderr, as in the loop.
+import {Config} from "../../common/config.mh"
+import {Clock} from "../../common/clock.mh"
+import {SamwellConfig} from "../../samwell/validate.mh"
+import {SamwellLoop, CycleConfig, CycleRecords, MigrationCycle} from "../../samwell/lib/cycle.mh"
+import {PortRecords} from "../../samwell/lib/migration.mh"
+
+/// Runs passes of Samwell's daily cycle with the given candidates and prints
+/// the outcomes and the database of the instance.
+workflow SamwellCycleRun {
+    /// How many passes to make.
+    input passes: number = 1
+
+    /// JSON list of {automation_id, source_commit}, in the selection's order,
+    /// or null to run the selection (samwell/lib/selection.mh).
+    input candidates: string = "[]"
+
+    step Run {
+        Config.require_valid(SamwellConfig.declaration())
+        log.info("attempts interrupted: ${SamwellLoop.prepare()}")
+
+        var settings = CycleConfig.read()
+        var chosen = json.parse(candidates)
+        var made = 0
+
+        while (made < passes) {
+            made = made + 1
+
+            var result = MigrationCycle.pass_with(settings, Clock.now_utc(), chosen)
+
+            log("pass: ${result.outcome} ${result.date}")
+        }
+
+        var cycles = CycleRecords.cycles(settings.monorepo)
+
+        log("cycles: ${json.stringify(cycles)}")
+        log("attempts: ${json.stringify(cycles.flat_map((row) -> CycleRecords.attempts(row.id)))}")
+        log("ports: ${json.stringify(cycles.map((row) -> PortRecords.find(row.id)).filter((row) -> row != null))}")
+    }
+}

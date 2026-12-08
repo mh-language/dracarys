@@ -1,0 +1,149 @@
+// Fixture of the E2E of Gendry's fix scenarios (F08-T09, src/tests/e2e/fix.test.mh).
+// It runs inside a Gendry instance, gendry-a or gendry-b, which carries
+// GENDRY_DB and DRACARYS_DATA_DIR on the instance's own volume:
+//
+//     docker compose -f src/tests/e2e/compose.test.yml exec -T gendry-a \
+//         mhl run /opt/dracarys/agents/tests/fixtures/gendry-records.mh \
+//         --env-file /dev/null --state-dir /tmp/gendry-records --input issue=<n>
+//
+// (or `run --rm --no-deps -T gendry-a …` while the instance is stopped). It
+// prints one line, "gendry: <json>", with the instance and what its SQLite
+// holds: the issues, the attempts (details parsed), the candidates, the
+// validations, the handoffs and the deliveries. With issue (a number above 0),
+// also the work of that issue on the instance's volume:
+// - log: the worker's log, gendry/logs/<n>.log ("" without one);
+// - work: the issue's working copy, gendry/issues/<n>/monorepo: its branch,
+//   its HEAD and the files that the HEAD commit changed ({} without a copy);
+// - ai_log: the CLI's transcript of the last attempt, attempt-<k>/ai/ai-cli.log;
+// - cli_cwd: the working directories that the E2E's fake CLI
+//   (src/tests/fake-ai/fake-cli.sh) recorded in /tmp/fake-ai-cli.cwd of the
+//   container, one per call;
+// - cli_labels: for each call, the labels that the issue had on the
+//   FakeGitHub just before the edit, from the snapshots that the fake CLI
+//   recorded in /tmp/fake-ai-cli.github (null when a snapshot has no such issue).
+// Without a database yet (the loop has not started), the lists are empty. It
+// writes nothing and opens no remote.
+import {Db, Agent, Sqlite} from "../../common/db.mh"
+import {Shell} from "../../common/shell.mh"
+import {Git} from "../../common/git.mh"
+
+tool GendryRecords {
+    data_dir(): string -> env("DRACARYS_DATA_DIR")
+
+    has_database(): bool -> fs.exists(env("GENDRY_DB"))
+
+    // The rows of a table, or [] without a database.
+    rows(sql: string): any[] {
+        if (!self.has_database()) {
+            return []
+        }
+
+        Db.open(Agent.Gendry)
+
+        return Sqlite.query(sql)
+    }
+
+    read(issue: number): any {
+        var attempts = self.rows("SELECT issue_number, number, instance, stage, branch, ai_provider, started_at, updated_at, ended_at, outcome, failure_code, message, details FROM fix_attempt ORDER BY issue_number, number")
+        var records = {
+            instance: env("DRACARYS_INSTANCE_ID"),
+            issues: self.rows("SELECT number, automation_id, execution_id, executed_version, failure_code, state, problem, body_version, read_at, updated_at FROM issue ORDER BY number"),
+            attempts: attempts.map((row) -> row with { details: self.parsed(row.details) }),
+            candidates: self.rows("SELECT id, issue_number, attempt, automation_id, profile_id, branch, commit_sha, file, created_at FROM candidate ORDER BY issue_number, attempt"),
+            validations: self.rows("SELECT idempotency_key, candidate_id, execution_id, status, result, requested_at, updated_at FROM validation ORDER BY requested_at, idempotency_key"),
+            handoffs: self.rows("SELECT notification_id, issue_number, candidate_id, source_branch, target_branch, validated_commit, status, pr_number, pr_url, requested_at, updated_at FROM handoff ORDER BY requested_at, notification_id"),
+            deliveries: self.rows("SELECT notification_id, operation, payload, status, a2a_task, attempts, response, error, created_at, updated_at FROM delivery ORDER BY created_at, notification_id"),
+            candidate_files: self.candidate_files()
+        }
+
+        if (issue <= 0) {
+            return records
+        }
+
+        var last = attempts.filter((row) -> row.issue_number == issue).map((row) -> row.number)
+
+        return records with {
+            log: self.text(fs.join(self.data_dir(), "gendry", "logs", "${issue}.log")),
+            work: self.work(fs.join(self.data_dir(), "gendry", "issues", "${issue}", "monorepo")),
+            ai_log: if (last.is_empty()) "" else self.text(fs.join(self.data_dir(), "gendry", "issues", "${issue}", "attempt-${last[last.size() - 1]}", "ai", "ai-cli.log")),
+            cli_cwd: self.lines("/tmp/fake-ai-cli.cwd"),
+            cli_labels: self.lines("/tmp/fake-ai-cli.github").map((line) -> self.labels_in(line, issue))
+        }
+    }
+
+    lines(path: string): string[] -> self.text(path).split("\n").map((line) -> line.trim()).filter((line) -> !line.is_empty())
+
+    // The label names of the issue in a snapshot of the FakeGitHub's state.
+    labels_in(snapshot: string, issue: number): any {
+        var state = self.parsed(snapshot)
+        var repository = if (is_object(state)) (state?.repositories ?? []).find((item) -> item.full_name == env("DRACARYS_MONOREPO")) else null
+        var found = (repository?.issues ?? []).find((item) -> item.number == issue)
+
+        return if (found == null) null else found.labels.map((label) -> if (is_string(label)) label else label.name)
+    }
+
+    // details is JSON text in some drivers: parsed when it is a string.
+    parsed(value: any): any {
+        if (!is_string(value)) {
+            return value
+        }
+
+        try {
+            return json.parse(value)
+        } catch (e) {
+            return value
+        }
+    }
+
+    text(path: string): string -> if (fs.exists(path)) fs.read(path) else ""
+
+    // The names of candidates/*.tar of the shared directory, sorted.
+    candidate_files(): string[] {
+        var folder = fs.join(self.data_dir(), "candidates")
+
+        if (!dir.exists(folder)) {
+            return []
+        }
+
+        var listing = Shell.try_run(["ls", "-1", folder], {timeout: "30s"})
+
+        return listing.stdout.split("\n").map((line) -> line.trim()).filter((line) -> line.ends_with(".tar")).sort_by((line) -> line)
+    }
+
+    // The branch, the HEAD and the files of the HEAD commit of the copy.
+    work(path: string): any {
+        if (!dir.exists(fs.join(path, ".git"))) {
+            return {}
+        }
+
+        var repo = {dir: path}
+
+        return {
+            path: path,
+            branch: self.git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]),
+            head: self.git(repo, ["rev-parse", "HEAD"]),
+            changed: self.git(repo, ["show", "--name-only", "--format=", "HEAD"]).split("\n").map((line) -> line.trim()).filter((line) -> !line.is_empty()),
+            status: self.git(repo, ["--no-optional-locks", "status", "--porcelain"])
+        }
+    }
+
+    // A local git command in the copy, with the guard of Git (the copy only).
+    // None takes a lock: the test reads the copy while the worker may be
+    // cloning or committing in it (status runs with --no-optional-locks, so
+    // it does not refresh the index).
+    git(repo: any, args: string[]): string {
+        var result = Shell.try_run(Git.local_argv(args), Git.shell_options(repo, repo.dir))
+
+        return if (result.exit_code == 0) result.stdout.trim() else "error: ${Shell.summary(result.stderr)}"
+    }
+}
+
+/// Prints the records of a Gendry instance and, for an issue, its log and working copy (E2E only).
+workflow GendryRecordsDump {
+    /// Issue whose log and working copy are printed too; 0 for none.
+    input issue: number = 0
+
+    step Print {
+        log("gendry: ${json.stringify(GendryRecords.read(issue))}")
+    }
+}

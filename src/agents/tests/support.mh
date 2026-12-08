@@ -2,7 +2,12 @@
 //
 // MHL relative paths start from the working directory, not from the .mh
 // file. The tests run from src/agents or from the repository root, and the
-// temporary files stay in .mhl/test-tmp/ of that directory (outside git).
+// temporary files stay in .mhl/test-tmp/ of that directory. That folder is
+// ignored by git but lies inside the project's work tree: a git command run in
+// a temporary copy whose .git is broken would find the project's repository
+// above it. Git's guard (common/git.mh) keeps every command on a Repository
+// inside its own directory, and Monorepo.copy_state refuses such a copy; a raw
+// git call in a test helper has no guard unless it passes Git.shell_options.
 
 export tool TestSupport {
     // Absolute path of src/agents.

@@ -2,7 +2,7 @@
 
 Testes da [Fase 00](../specs/fase-00-testes-iniciais-mhl/spec.md). Cada item registra a pergunta, o programa de teste, o comando, a saída observada e a consequência para o [plano](../specs/plano.md). Os programas ficam em [`specs/fase-00-testes-iniciais-mhl/sondas/`](../specs/fase-00-testes-iniciais-mhl/sondas/), um diretório por tarefa. Para reproduzir, rode o comando indicado a partir do diretório do teste, com o estado e as saídas num diretório temporário (veja "Reprodução" no resumo).
 
-As seis limitações que viraram [solicitações](solicitacoes-mhl/) foram resolvidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1; veja a [verificação do MHL 3.1.0](#verificação-do-mhl-310-e-do-mhldatasqlite-101). As solicitações 7 e 8, abertas depois dela, foram resolvidas no MHL 3.2.0 e no `mhl.a2a` 1.1.0; veja a [verificação do MHL 3.2.0](#verificação-do-mhl-320-e-do-mhla2a-110).
+As seis limitações que viraram [solicitações](solicitacoes-mhl/) foram resolvidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1; veja a [verificação do MHL 3.1.0](#verificação-do-mhl-310-e-do-mhldatasqlite-101). As solicitações 7 e 8, abertas depois dela, foram resolvidas no MHL 3.2.0 e no `mhl.a2a` 1.1.0; veja a [verificação do MHL 3.2.0](#verificação-do-mhl-320-e-do-mhla2a-110). A solicitação 10 foi resolvida no MHL 3.3.1; veja a [verificação do MHL 3.3.1](#verificação-do-mhl-331-solicitação-10).
 
 Os arquivos e as saídas das sondas mantêm os nomes da época, em português. As consequências citam os nomes atuais do código, em inglês, conforme o [glossário](glossario.md).
 
@@ -812,6 +812,53 @@ X_TOKEN='abcdef123' (long.mh) → token is [REDACTED]
 
 **Consequência.** O projeto adotou o MHL 3.2.0 em 2026-12-07 (decisão do usuário): runtime do host, imagem, skills e `Config.env_value`, que deixou de reler a variável. O `common/a2a.mh` continua, e o prazo fixo virou a [solicitação 9](solicitacoes-mhl/timeout-do-cliente-a2a.md).
 
+## Verificação do MHL 3.3.1 (solicitação 10)
+
+**Pergunta.** O MHL 3.3.1, publicado em 2026-12-07, atende a [solicitação 10](solicitacoes-mhl/resolvidas/saida-das-skills-servidas.md)? Ou seja: o `mhl serve a2a` passa a escrever no stdout a saída das skills servidas, mascarada e identificável por tarefa? O projeto continua passando no lint?
+
+**Versões.**
+- `mhl version` → `mhl 3.3.1`, da release `v3.3.1` do `mhl-core-runtime`. Os sha256 conferem com o `checksums.txt`:
+  - `mhl-3.3.1-darwin-arm64.tar.gz`: `e2ddb9a9139b425a7a079d95e753c21516b2d5c4a09b830c0c82b5b317ef554e`;
+  - `mhl-3.3.1-linux-amd64.tar.gz`: `7d079c4a6e6600dfc0371b84cdb0217fa7dfd251fc2791847e0d130eaf130c10`.
+- Os binários ficaram numa pasta de rascunho. O `~/.mhl/bin/mhl` do projeto continua no 3.2.0.
+
+**Programas.** A skill `Echo` de [`sondas/observabilidade/a2a-stdout/skills-3.3.1/`](../specs/fase-00-testes-iniciais-mhl/sondas/observabilidade/a2a-stdout/skills-3.3.1/Echo.mh) parte da sonda da F12-T01 e escreve com `log()`, `log.info()`, `log.warn()` e `fs.append("/dev/stdout", …)`. Ela também escreve um valor lido com `env("PROBE_TOKEN", sensitive: true)`. Os comandos estão no [README da sonda](../specs/fase-00-testes-iniciais-mhl/sondas/observabilidade/README.md#com-o-mhl-331-2026-12-07):
+- no macOS, uma chamada e depois duas simultâneas;
+- no Linux, o binário linux-amd64 montado na imagem `dracarys/dracarys:test`.
+
+**Saída observada** (trecho; todas as tarefas terminam `completed`):
+```text
+# macOS: stdout do servidor; stderr vazio; o segredo aparece 0 vez nos dois
+[Echo task=83c64ce2f77bdaf52ad99a9ed7b13fca] session: 7b8ff86a5ffb94c1cc693f57edfecc4b
+[Echo task=83c64ce2f77bdaf52ad99a9ed7b13fca] step: Answer
+[Echo task=83c64ce2f77bdaf52ad99a9ed7b13fca] via-log one
+[Echo task=83c64ce2f77bdaf52ad99a9ed7b13fca] [INFO] via-log-info one
+via-dev-stdout one
+[Echo task=83c64ce2f77bdaf52ad99a9ed7b13fca] secret [REDACTED] one
+[Echo task=83c64ce2f77bdaf52ad99a9ed7b13fca] [WARN] via-log-warn one
+[Echo task=9d5c7d097a66285b4b684da1c2b79fc5] via-log alpha
+[Echo task=dd07b302ca057fe592e5620337ffdc22] via-log beta
+
+# Linux: docker logs
+[Echo task=472a3b9ad378d76b5a888f14de71a7e2] via-log linux
+[Echo task=472a3b9ad378d76b5a888f14de71a7e2] secret [REDACTED] linux
+```
+
+**Critérios da solicitação.**
+1. O `log()` e o `log.*` de uma skill servida saem no stdout do servidor, no macOS e no Linux. **Atendido.**
+2. As linhas de tarefas simultâneas se distinguem pelo prefixo `[<skill> task=<id>]`, com o id da tarefa A2A. **Atendido.**
+3. Um valor lido com `sensitive: true` sai `[REDACTED]`, e o segredo aparece 0 vez no stdout e no stderr. **Atendido.**
+4. As linhas `session:` e `step:` da execução também saem, com o mesmo prefixo. A linha escrita em `/dev/stdout` continua saindo, sem prefixo. **Atendido.**
+
+**Projeto.** Com o 3.3.1 e o bundle do `mhl.data.sqlite` 1.0.1, `mhl lint src/agents` e `mhl lint src/tests` → `No problems found.` A suíte `mhl test` com o 3.3.1 fica para a adoção.
+
+**Mudanças do 3.3.0 que chegam junto** (CHANGELOG do runtime):
+- **`env("KEY", sensitive: false)`.** Numa propriedade de extensão ou em `command`, `args`, `env`, `cwd` e `log` de agente, mantém o valor obrigatório e legível. Isso resolve o efeito colateral da URL do Raven descrito na verificação do 3.2.0.
+- **`mhl.a2a` 1.2.0.** O `mhl extension install` passa a instalar os pacotes da `packages-v1.3.0`, entre eles o `mhl.a2a` 1.2.0. A declaração `extension a2a` ganha a propriedade `timeout`. É o pedido da [solicitação 9](solicitacoes-mhl/timeout-do-cliente-a2a.md), que ainda precisa de verificação própria.
+- **Propriedade de extensão não declarada vira erro**, no `mhl lint` e antes da extensão subir. O projeto não declara extensão além do `mhl.data.sqlite` e passou no lint.
+
+**Conclusão.** A solicitação 10 foi atendida pelo MHL 3.3.1. Nos servidores `raven-a2a-*`, o `log()` das skills passa a chegar ao stdout do contêiner, como a D1 da observabilidade pedia. Para o projeto valer disso, falta adotar o 3.3.1, o que é decisão do usuário: runtime do host, imagem com sha256 e skills. Até lá, o evento das skills servidas vai só para o arquivo.
+
 ## Processo em segundo plano (Drogon contínuo)
 
 **Pergunta.** O Drogon contínuo dispara um processo de execução por comando e segue o loop sem esperar por ele (decisão do usuário de 2026-12-06). O MHL 3.1.0 não tem um `cmd` que volte antes de o processo terminar. Um `cmd.exec` de `sh -c 'nohup … &'` serve? Ele volta na hora? O processo segue depois do fim do `mhl run` que o lançou? O `env_remove:` vale para ele? O que acontece quando o `mhl` é o PID 1 de um contêiner?
@@ -857,3 +904,45 @@ worker done: true, secret in worker env: false
 - O Windows fica para a Fase 11, com `Start-Process`.
 
 **Consequência.** O desenho do Drogon contínuo no [`plano.md`](../specs/plano.md) usa esse disparo, com `init: true` no serviço `drogon`. Não é preciso uma solicitação ao MHL: o disparo funciona com o que a 3.1.0 oferece.
+
+## Observabilidade (F12-T01)
+
+> Em 2026-12-07 a Fase 12 voltou a ser proposta, e o emissor (`common/events.mh`) saiu do código. As conclusões abaixo continuam valendo como achados do MHL 3.2.0, para quando a observabilidade for retomada.
+
+**Pergunta.** A [Fase 12](../specs/fase-12-observabilidade/spec.md) grava um evento por fato num arquivo JSONL por processo e um arquivo de status por processo de longa duração (decisões D1 a D6). Antes do emissor (`common/events.mh`), quatro pontos do MHL 3.2.0:
+1. Como reescrever o status sem que um leitor (o `operations/status.mh`, o healthcheck) veja o arquivo vazio ou pela metade, se o MHL não tem `rename`?
+2. Dois processos `mhl` podem acrescentar linhas ao mesmo arquivo ao mesmo tempo? Isso decide entre um arquivo por processo e um por papel (os processos de execução do Drogon rodam vários ao mesmo tempo).
+3. O `context.session_id` identifica o processo num `loop workflow`? E numa skill servida?
+4. Quanto custa um evento por fato ao lado de um SQLite em WAL?
+
+**Programas.** Em [`specs/fase-00-testes-iniciais-mhl/sondas/observabilidade/`](../specs/fase-00-testes-iniciais-mhl/sondas/observabilidade/), com o comando e a saída de cada um no README. Rodaram no macOS arm64 (APFS) e no Linux, na imagem `dracarys/dracarys:test` (`linux/amd64`, emulada pelo Rosetta), com os arquivos num volume nomeado ext4.
+
+**Saída observada (resumo).**
+```text
+# 1. status, 90000 leituras concorrentes com o escritor
+fs.write direto  → macOS {"empty":5243,"torn":0}   Linux {"empty":2596,"torn":1}
+.tmp + mv -f     → macOS {"empty":0,"torn":0}      Linux {"empty":0,"torn":0}
+custo do mv por reescrita: ≈ 1,6 ms (macOS), ≈ 12 ms (Linux emulado)
+
+# 2. fs.append concorrente, 2 ou 4 processos, linhas de 300 B a 1 MiB
+torn 0, out_of_order 0 em todas as rodadas, macOS e Linux; writer_switches perto do número de linhas
+
+# 3. sessão
+loop workflow: o mesmo context.session_id no hook, em cada volta e dentro de uma tool
+mhl serve a2a: uma sessão por chamada, o mesmo os.pid() do servidor; o log() da skill não sai no stdout do servidor
+
+# 4. custo de 2000 fatos no SQLite em WAL
+macOS db 0,12–0,14 s; db + evento 0,22–0,23 s (≈ 0,05 ms e ≈ 416 B por evento)
+Linux emulado db 0,90–1,13 s; db + evento 1,33–1,46 s (≈ 0,2 ms por evento)
+```
+
+**Conclusões.**
+- **Status atômico.** O `fs.write` trunca e depois escreve, e o leitor concorrente vê o arquivo vazio e, às vezes, só o começo. A escrita num `.tmp` ao lado, seguida de `mv -f` pelo `Shell`, é atômica (`rename(2)` no mesmo sistema de arquivos) e não deixou nenhuma leitura ruim. O custo de um processo filho por reescrita cabe numa reescrita por volta do loop. No Windows, a variante com `Move-Item -Force` foi escrita e fica sem verificação até a Fase 11; uma troca que falha conta como um batimento perdido.
+- **Um arquivo por papel.** O `fs.append` grava cada texto numa única chamada `write` com `O_APPEND` (fonte `internal/features/nativeops/fs.go`), e nenhuma linha saiu rasgada com até quatro escritores e linhas de 1 MiB. Por isso o arquivo de eventos é um por agente, papel e dia, `events/<agent>/<process>-<YYYY-MM-DD>.jsonl`, compartilhado pelos processos do mesmo papel, como os processos de execução do Drogon. O campo `session` separa os processos dentro do arquivo. Um arquivo por processo multiplicaria os arquivos (um por comando) sem ganho de integridade. A conferência no NTFS fica para a Fase 11.
+- **Sessão.** O `context.session_id` serve de `session` dos eventos e do status: no loop, ele identifica o processo do início ao fim; numa skill servida, identifica a chamada. Uma tool o lê, mas fora de uma execução (`mhl test`) `context` não existe, e o emissor lê o valor dentro de `try`.
+- **`os.pid()` existe** no 3.2.0, ao contrário do que a "Situação atual" do spec da Fase 12 supunha. O status o registra; os eventos usam a sessão.
+- **Eco no stdout das skills servidas.** O `mhl serve a2a` descarta a saída de cada tarefa (o `Out` do `execsvc` é nulo em `runTask`), então o `log()` de uma skill não chega ao stdout do serviço. Nos servidores `raven-a2a-*`, o evento vai só para o arquivo; nos processos de `mhl run` (loops e processos de execução), vai para o arquivo e para o stdout. Isso contraria em parte a D1 ("repete o evento no stdout") e o F12-CA08 ("o stdout de qualquer serviço") para esses três serviços; o caso ficou na [solicitação 10](solicitacoes-mhl/resolvidas/saida-das-skills-servidas.md). **Correção (2026-12-07):** o MHL 3.3.1 passou a escrever no stdout do servidor o `log()` das skills servidas, mascarado e com o id da tarefa; veja a [verificação do MHL 3.3.1](#verificação-do-mhl-331-solicitação-10). A limitação vale enquanto o projeto estiver no 3.2.0.
+- **Segredos em arquivo.** O mascaramento do runtime vale para a saída e para o checkpoint, não para o `fs.append` nem para o `fs.write`: um valor lido com `sensitive: true` sai `[REDACTED]` no stdout e em claro no arquivo. Os eventos e o status levam só identificadores, e o emissor ainda troca por `[REDACTED]`, na mensagem, o valor de cada credencial de `CommonVariables.credential_names()` presente no ambiente do processo.
+- **Custo.** Um evento custa a ordem de uma inserção em WAL e fica muito abaixo de qualquer fato de domínio; o volume típico é de ~400 B por evento.
+
+**Consequência.** O rascunho do contrato, [`observabilidade.md`](../specs/fase-12-observabilidade/rascunho/observabilidade.md), adota um arquivo de eventos por agente, papel e dia, o status reescrito por `.tmp` + `mv`, a sessão do `context.session_id` e a regra de mascaramento no emissor. O eco no stdout das skills servidas fica registrado como limitação, na solicitação 10.

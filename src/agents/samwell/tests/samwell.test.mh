@@ -1,0 +1,236 @@
+// Tests of the entry samwell/samwell.mh and of the daily cycle in separate
+// processes (F09-T02, F09-E02).
+//
+// - The loop's own rules (SamwellLoop): DRACARYS_MAX_CYCLES, the error line of
+//   a failed iteration and the wait.
+// - The cycle in processes (tests/fixtures/samwell-cycle.mh, the body of the
+//   loop without the platform check): two instances at once reserve the day
+//   only once (MI-01); a restart resumes the same automation and commit and
+//   assesses it (F09-T04), with the fake AI off, since the catalog knows every
+//   dependency of the project; the target profile out of the index reserves nothing (F09-CA10); without a
+//   candidate the day ends with no reservation; no token reaches the output or
+//   the state of the runs. Each instance has its own database, data directory
+//   and --state-dir, over a local bare origin (SamwellWorld), and runs at the
+//   clock of the host with SAMWELL_DAILY_TIME=00:00, so the day is always due.
+// - The entry itself (mhl run samwell/samwell.mh): an invalid configuration
+//   ends with 1; SAMWELL_ENABLED=false runs the loop up to DRACARYS_MAX_CYCLES
+//   without touching the monorepo; SAMWELL_ENABLED=true starts only on Linux
+//   (F09-T01), so the loop's enabled pass runs only there and is incomplete on
+//   other hosts.
+import {SamwellLoop, CycleRules, CycleOutcome, CyclePaths} from "../lib/cycle.mh"
+import {Clock} from "../../common/clock.mh"
+import {SamwellWorld} from "../../tests/samwell-support.mh"
+import {TestSupport} from "../../tests/support.mh"
+
+tool SamwellLoopTest {
+    // The outcome and the date of each pass of a run, ["<outcome>", "<date>"].
+    pass_of(run: any, index: number): string[] -> SamwellWorld.passes(run)[index].split(" ")
+
+    tokens(): string[] -> [SamwellWorld.github_token(), SamwellWorld.raven_token()]
+
+    // The outputs of the runs, by name, for TestSupport.occurrences.
+    texts(runs: any[]): any {
+        var texts = {}
+
+        for (var pair in runs.enumerate()) {
+            texts["run ${pair.index}"] = "${pair.value.stdout}\n${pair.value.stderr}"
+        }
+
+        return texts
+    }
+
+    // The local date of the host's clock in São Paulo, as the cycle sees it.
+    today(): string -> Clock.local_time(Clock.now_utc(), "America/Sao_Paulo").date
+}
+
+test samwell_loop {
+    // --- The loop's own rules ----------------------------------------------------
+
+    describe the_loop_ends_after_max_cycles {
+        are_equal([SamwellLoop.is_last(3, 0), SamwellLoop.is_last(2, 3), SamwellLoop.is_last(3, 3), SamwellLoop.is_last(4, 3)], [false, false, true, true])
+        are_equal([SamwellLoop.max_cycles_variable().name, SamwellLoop.max_cycles_variable().required], ["DRACARYS_MAX_CYCLES", false])
+    }
+
+    describe a_failed_iteration_is_one_error_line {
+        are_equal(SamwellLoop.failed_line("iteration", "  database is locked\n"), "samwell iteration failed: database is locked")
+        are_equal(SamwellLoop.failed("iteration", "x"), 1)
+    }
+
+    describe only_an_iteration_that_changed_something_skips_the_wait {
+        var busy = {outcome: CycleOutcome.Reserved, date: "2026-12-07", cycle: 1, busy: true}
+        var started = time.now()
+
+        is_true(SamwellLoop.wait(busy))
+        less_than(time.diff(time.now(), started), 2)
+
+        is_true(SamwellLoop.wait(busy with { busy: false }))
+        greater_than_or_equal(time.diff(time.now(), started), 2)
+    }
+
+    // --- The cycle in processes --------------------------------------------------
+
+    // MI-01: two instances at once; only one gets the day, and its restart
+    // resumes the same automation and commit.
+    describe two_instances_at_once_reserve_the_day_once {
+        var root = TestSupport.temp_dir("samwell-process-race")
+        var bare = SamwellWorld.origin(root, SamwellWorld.linux_profile())
+        var tip = SamwellWorld.invoices_project(root, SamwellWorld.old_project("v4.8"))
+        var environment = SamwellWorld.environment(bare, {})
+        var invoices = [SamwellWorld.candidate("legacy-invoices", tip)]
+        var runs = SamwellWorld.race(root, environment, ["samwell-a", "samwell-b"], invoices)
+
+        are_equal(runs.map((run) -> run.exit_code), [0, 0])
+
+        var outcomes = runs.map((run) -> SamwellLoopTest.pass_of(run, 0))
+        var winner = if (outcomes[0][0] == "Reserved") 0 else 1
+        var loser = 1 - winner
+        var day = outcomes[winner][1]
+        var instances = ["samwell-a", "samwell-b"]
+        var ref = CycleRules.ref(day)
+
+        are_equal([outcomes[winner][0], outcomes[loser][0], outcomes[loser][1]], ["Reserved", "Skipped", day])
+        are_equal(day, SamwellLoopTest.today())
+
+        // The ref names the winner, with the automation and the commit.
+        var content = SamwellWorld.ref_content(bare, ref)
+        var sha = SamwellWorld.ref_sha(bare, ref)
+
+        are_equal(content.instance, instances[winner])
+        are_equal([content.automation_id, content.source_commit, content.target_framework], ["legacy-invoices", tip, "net10.0"])
+
+        // The winner has its cycle open with one attempt; the loser has nothing.
+        var cycles = SamwellWorld.printed(runs[winner], "cycles: ")
+
+        are_equal(cycles.map((row) -> [row.local_date, row.automation_id, row.source_commit, row.instance, row.status]), [[day, "legacy-invoices", tip, instances[winner], "in_progress"]])
+        are_equal(SamwellWorld.printed(runs[winner], "attempts: ").map((row) -> [row.number, row.stage, row.outcome]), [[1, "selection", null]])
+        are_equal(SamwellWorld.printed(runs[loser], "cycles: "), [])
+        are_equal(SamwellWorld.matching(runs[loser], ["${ref} belongs to instance ${instances[winner]}", "this instance skips the day"]).size(), 1)
+
+        // The winner restarts while the selection would choose another automation:
+        // it resumes legacy-invoices and assesses it (F09-T04), whose old project
+        // has only replaceable dependencies, so the cycle moves on to the migration.
+        var shipments = [SamwellWorld.candidate("legacy-shipments", tip)]
+        var restart = SamwellWorld.run_fixture(root, environment, instances[winner], 2, shipments)
+
+        are_equal(restart.exit_code, 0)
+        are_equal(SamwellWorld.passes(restart), ["Resumed ${day}", "Assessed ${day}"])
+        are_equal(SamwellWorld.matching(restart, ["attempts interrupted: 1"]).size(), 1)
+        are_equal(SamwellWorld.matching(restart, ["resumed automation legacy-invoices at commit ${tip} (attempt 2)"]).size(), 1)
+        are_equal(SamwellWorld.printed(restart, "cycles: ").map((row) -> [row.automation_id, row.source_commit, row.status]), [["legacy-invoices", tip, "in_progress"]])
+        are_equal(SamwellWorld.printed(restart, "attempts: ").map((row) -> [row.number, row.outcome, row.message]), [[1, "interrupted", "the process ended during the attempt"], [2, null, null]])
+
+        // The loser, restarted, still skips the day.
+        var again = SamwellWorld.run_fixture(root, environment, instances[loser], 1, shipments)
+
+        are_equal(SamwellWorld.passes(again), ["Skipped ${day}"])
+        are_equal(SamwellWorld.printed(again, "cycles: "), [])
+        are_equal(SamwellWorld.ref_sha(bare, ref), sha)
+
+        // No token in the outputs nor in the state of the runs.
+        are_equal(TestSupport.occurrences(SamwellLoopTest.tokens(), SamwellLoopTest.texts([...runs, restart, again]), fs.join(root, "state")), [])
+
+        TestSupport.discard("samwell-process-race")
+    }
+
+    // F09-CA10: SAMWELL_TARGET_PROFILE out of the index of the base branch.
+    describe a_target_profile_out_of_the_index_reserves_nothing_and_says_why {
+        var root = TestSupport.temp_dir("samwell-process-profile")
+        var bare = SamwellWorld.origin(root, null)
+        var tip = SamwellWorld.tip(bare)
+        var environment = SamwellWorld.environment(bare, {})
+        var run = SamwellWorld.run_fixture(root, environment, "samwell-a", 1, [SamwellWorld.candidate("legacy-invoices", tip)])
+        var day = SamwellLoopTest.pass_of(run, 0)[1]
+
+        are_equal(run.exit_code, 0)
+        are_equal(SamwellWorld.passes(run), ["Unreserved ${day}"])
+        are_equal(SamwellWorld.matching(run, ["[ERROR] migration cycle ${day}: not reserved: SAMWELL_TARGET_PROFILE: profile linux-dotnet10-x64 is not in the index dracarys.json of main (commit ${tip})"]).size(), 1)
+        are_equal(SamwellWorld.ref_sha(bare, CycleRules.ref(day)), "")
+        are_equal(SamwellWorld.printed(run, "cycles: "), [])
+
+        TestSupport.discard("samwell-process-profile")
+    }
+
+    describe without_a_candidate_the_day_ends_with_no_reservation {
+        var root = TestSupport.temp_dir("samwell-process-empty")
+        var bare = SamwellWorld.origin(root, SamwellWorld.linux_profile())
+        var environment = SamwellWorld.environment(bare, {})
+        var run = SamwellWorld.run_fixture(root, environment, "samwell-a", 2, [])
+        var day = SamwellLoopTest.pass_of(run, 0)[1]
+
+        are_equal(run.exit_code, 0)
+        are_equal(SamwellWorld.passes(run), ["NoCandidate ${day}", "Idle ${day}"])
+        are_equal(SamwellWorld.matching(run, ["migration cycle ${day}: no eligible candidate; the cycle ends without a reservation"]).size(), 1)
+        are_equal(SamwellWorld.printed(run, "cycles: ").map((row) -> [row.local_date, row.automation_id, row.status, row.outcome]), [[day, null, "closed", "no_candidate"]])
+        are_equal(SamwellWorld.ref_sha(bare, CycleRules.ref(day)), "")
+
+        TestSupport.discard("samwell-process-empty")
+    }
+
+    // --- The entry samwell/samwell.mh ---------------------------------------------
+
+    describe an_invalid_configuration_ends_the_loop_with_1 {
+        var root = TestSupport.temp_dir("samwell-loop-invalid")
+        var bare = SamwellWorld.origin(root, SamwellWorld.linux_profile())
+        var times = SamwellWorld.run_loop(root, SamwellWorld.environment(bare, {SAMWELL_ENABLED: "false", SAMWELL_DAILY_TIME: "10h", DRACARYS_MAX_CYCLES: "1"}), "samwell-a")
+        var cycles = SamwellWorld.run_loop(root, SamwellWorld.environment(bare, {SAMWELL_ENABLED: "false", DRACARYS_MAX_CYCLES: "0"}), "samwell-a")
+
+        are_equal([times.exit_code, cycles.exit_code], [1, 1])
+        is_true("${times.stdout}${times.stderr}".contains("SAMWELL_DAILY_TIME"))
+        is_true("${cycles.stdout}${cycles.stderr}".contains("DRACARYS_MAX_CYCLES"))
+        is_false("${times.stdout}${cycles.stdout}".contains("samwell started"))
+        are_equal(TestSupport.occurrences(SamwellLoopTest.tokens(), SamwellLoopTest.texts([times, cycles]), fs.join(root, "state")), [])
+
+        TestSupport.discard("samwell-loop-invalid")
+    }
+
+    describe disabled_the_loop_runs_up_to_max_cycles_without_touching_the_monorepo {
+        var root = TestSupport.temp_dir("samwell-loop-disabled")
+        var bare = SamwellWorld.origin(root, SamwellWorld.linux_profile())
+        var run = SamwellWorld.run_loop(root, SamwellWorld.environment(bare, {SAMWELL_ENABLED: "false", DRACARYS_MAX_CYCLES: "2"}), "samwell-a")
+
+        are_equal(run.exit_code, 0)
+        are_equal(SamwellWorld.matching(run, ["[INFO] samwell started (instance samwell-a) with SAMWELL_ENABLED=false: the daily cycle does not run; attempts interrupted: 0"]).size(), 1)
+        are_equal(SamwellWorld.matching(run, ["DRACARYS_MAX_CYCLES reached"]).size(), 1)
+        are_equal(SamwellWorld.matching(run, ["migration cycle"]), [])
+        are_equal(SamwellWorld.matching(run, [" failed: "]), [])
+        are_equal(SamwellWorld.ref_sha(bare, CycleRules.ref(SamwellLoopTest.today())), "")
+        is_false(dir.exists(CyclePaths.root(fs.join(root, "data-samwell-a"))))
+        is_true(fs.exists(fs.join(root, "samwell-a.db")))
+        are_equal(TestSupport.occurrences(SamwellLoopTest.tokens(), SamwellLoopTest.texts([run]), fs.join(root, "state")), [])
+
+        TestSupport.discard("samwell-loop-disabled")
+    }
+
+    // F09-T01: SAMWELL_ENABLED=true starts only on Linux. There, the loop makes
+    // its passes; the selection (F09-T03) has no candidate, because the project
+    // of legacy-invoices is not in the commit and legacy-shipments is not in the
+    // index, so GitHub is never asked.
+    describe enabled_the_loop_starts_only_on_linux {
+        var root = TestSupport.temp_dir("samwell-loop-enabled")
+        var bare = SamwellWorld.origin(root, SamwellWorld.linux_profile())
+        var run = SamwellWorld.run_loop(root, SamwellWorld.environment(bare, {DRACARYS_MAX_CYCLES: "2"}), "samwell-a")
+
+        if (os.platform() != "linux") {
+            are_equal(run.exit_code, 1)
+            is_true("${run.stdout}${run.stderr}".contains("SAMWELL_ENABLED: Samwell runs only on Linux"))
+            are_equal(SamwellWorld.matching(run, ["samwell started"]), [])
+            are_equal(SamwellWorld.ref_sha(bare, CycleRules.ref(SamwellLoopTest.today())), "")
+            incomplete("the enabled loop runs only on Linux (os.platform() is ${os.platform()})")
+        } else {
+            var day = SamwellLoopTest.today()
+
+            are_equal(run.exit_code, 0)
+            are_equal(SamwellWorld.matching(run, ["[INFO] samwell started (instance samwell-a, daily cycle at 00:00 America/Sao_Paulo, target net10.0 on profile linux-dotnet10-x64); attempts interrupted: 0"]).size(), 1)
+            are_equal(SamwellWorld.matching(run, ["migration cycle ${day}: no eligible candidate; the cycle ends without a reservation"]).size(), 1)
+            are_equal(SamwellWorld.matching(run, ["[WARN] migration cycle ${day}: automation legacy-shipments is not a candidate: it is not in the index dracarys.json of main"]).size(), 1)
+            are_equal(SamwellWorld.matching(run, ["DRACARYS_MAX_CYCLES reached"]).size(), 1)
+            are_equal(SamwellWorld.matching(run, [" failed: "]), [])
+            are_equal(SamwellWorld.ref_sha(bare, CycleRules.ref(day)), "")
+            is_true(fs.exists(fs.join(CyclePaths.base(fs.join(root, "data-samwell-a")), ".git")))
+        }
+
+        are_equal(TestSupport.occurrences(SamwellLoopTest.tokens(), SamwellLoopTest.texts([run]), fs.join(root, "state")), [])
+
+        TestSupport.discard("samwell-loop-enabled")
+    }
+}

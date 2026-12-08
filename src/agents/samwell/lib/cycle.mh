@@ -1,0 +1,1118 @@
+// Samwell's daily cycle (F09-T02, F09-E02) and the body of its loop
+// (samwell/samwell.mh).
+//
+// The day. The cycle of a local date of SAMWELL_TIME_ZONE is due from
+// SAMWELL_DAILY_TIME on, until the end of that date (CycleRules.due_date): an
+// instance that starts, or restarts, later on the same date still runs it. On
+// a day of daylight saving time, a time that does not exist is passed by the
+// first local time after it, and a time that happens twice runs once, because
+// the date already has its cycle. A past date is never opened.
+//
+// Each pass (MigrationCycle.pass), with SAMWELL_ENABLED=true:
+// 1. The open cycle of this instance (status in_progress in its SQLite, the
+//    oldest first) goes first. Once per process, the ref of its date is read
+//    again: still this instance's, with the same automation, commit and
+//    target, the cycle is resumed with a new attempt (Resumed); otherwise the
+//    reservation was lost and the cycle ends failed (Lost). A resumed cycle
+//    goes on with proceed, the point of the stages that come next:
+//    - the assessment (F09-T04, lib/assessment.mh), when the stage of the
+//      attempt is selection or assessment: the attempt moves to the stage
+//      assessment, which a resumption redoes from the start, replacing the
+//      rows of assessed_dependency. With a blocking dependency, the block ref
+//      refs/dracarys/migration-blocks/<automation>/<12 characters> is created
+//      (an existing one counts as created), the attempt fails with
+//      DEPENDENCY_BLOCKED and the cycle ends blocked with the code, the
+//      justification and the evidence (Blocked, MI-04): the selection leaves
+//      the automation out until a new source commit. Without one, the attempt
+//      moves to the stage migration (Assessed). A repeatable failure (an AI
+//      failure of class Repeatable, ASSESSMENT_FAILED) fails the attempt and
+//      holds the cycle for 60 s (Failed); the third failed attempt of the
+//      stage, or a final failure (an AI credential or final failure,
+//      AI_INVALID_CLASSIFICATION, AUTOMATION_INVALID), ends the cycle failed
+//      (Abandoned);
+//    - the port (F09-T05, lib/migration.mh), when the stage is migration,
+//      which a resumption redoes from the start, in the clone of
+//      migration/<date>/port. When the AI declares the conversion to Console
+//      infeasible, the block ref is created as in the assessment and the
+//      cycle ends blocked with CONSOLE_CONVERSION_BLOCKED and the control,
+//      the interaction or the dependency (Blocked, MI-03). A candidate that
+//      passes the checks of the port becomes a local commit, recorded in
+//      migration_port, and the attempt moves to the stage validation
+//      (Ported). The kind of the source (console or winforms) goes to
+//      cycle.decision_kind. The failures follow the rule of the assessment:
+//      PORT_FAILED and the AI failures of class Repeatable hold the cycle
+//      60 s; the third, or a final one (PORT_SOURCE_CHANGED,
+//      AUTOMATION_INVALID, AI_INVALID_PORT, AI_PATCH_NOT_APPLIED,
+//      PORT_CHECK_FAILED, an AI credential or final failure), ends the cycle
+//      failed (Abandoned);
+//    - the verification (F09-T06) and the next stages are not written yet:
+//      from the stage validation on, the cycle stops there, reserved
+//      (Waiting).
+//    While a cycle is open, the instance opens no other: a date due meanwhile
+//    gets one line and waits for it to end.
+// 2. Otherwise, the cycle of the date due:
+//    - closed in this instance's database: nothing to do;
+//    - the ref refs/dracarys/migration/<date> is read through the control
+//      repository. Another instance's, or not a migration reservation: the
+//      instance skips the day (Skipped), once per process. This instance's,
+//      without the row (the process ended between the push of the ref and the
+//      row): the cycle is recorded from the ref and resumed (Resumed);
+//    - absent: before reserving, the base copy is fetched, and the index of
+//      the tip of SAMWELL_BASE_BRANCH must list SAMWELL_TARGET_PROFILE, a
+//      valid profile with os linux and the runtime of SAMWELL_TARGET_DOTNET
+//      (Microsoft.NETCore.App X.Y of netX.Y). Without it, nothing is reserved
+//      and the log cites the variable and the problem (Unreserved, F09-CA10);
+//      the check is repeated every 5 min, and the line is written again only
+//      when the problem changes;
+//    - then the candidates of the selection (F09-T03, lib/selection.mh,
+//      through MigrationCycle.candidates) at the commit of that tip, already in
+//      order, with one line per automation left out and one with the order.
+//      Without any, the cycle ends no_candidate, with no ref
+//      (NoCandidate). Otherwise the first is reserved: the ref is created by
+//      compare-and-swap (Reservations.create, --force-with-lease=<ref>:) with
+//      {instance, automation_id, source_commit, target_framework, reserved_at},
+//      which records the automation and the commit before the assessment, and
+//      only then come the row in_progress and its first attempt (Reserved).
+//      When another creator won, its ref decides: another instance's skips
+//      the day.
+//    A pass that fails (git, database, the GitHub of the selection) holds the
+//    date, or the open cycle, for 60 s, with one line.
+//
+// No instance takes over another's ref: the day belongs to the instance that
+// created it, which resumes it when it comes back, even on a later date. The
+// decisions are pure (CycleRules), the records are in CycleRecords and the
+// effects in MigrationCycle. The process state (CycleMemory, kv in memory, so
+// a restart starts over): the cycles already checked, the hold, the day
+// skipped and the lines already written.
+//
+// Paths under DRACARYS_DATA_DIR/samwell (CyclePaths): base, the clone of
+// SAMWELL_BASE_BRANCH; control, the bare repository with only origin, where
+// the ref of the day and the block refs are read and written;
+// migration/<date>/assessment, the folder of the assessment of the cycle (the
+// empty working folder of the AI and its logs); migration/<date>/port, the
+// isolated area of the port (the clone monorepo and the output of the AI of
+// each attempt, ai-<n>). The token reaches git only
+// through the credential helper of common/git.mh, and GitHub only through
+// common/github.mh: the settings carry the NAME of the variable
+// (SAMWELL_GITHUB_TOKEN), never its value, also in CycleSettings.github. The
+// AI key is read by common/ai.mh at the point of use; CycleSettings.ai has
+// none.
+//
+// Log lines (stdout and stderr), each with the date of the cycle: see the
+// builders of CycleRules and doc/glossario.md, "Ciclo diário (F09-T02)",
+// "Avaliação (F09-T04)" and "Porte (F09-T05)".
+import {Config, Variable} from "../../common/config.mh"
+import {Shell} from "../../common/shell.mh"
+import {Clock, LocalTime} from "../../common/clock.mh"
+import {Db, Agent, Sqlite} from "../../common/db.mh"
+import {Git, Repository} from "../../common/git.mh"
+import {Reservations, RefContent} from "../../common/reservations.mh"
+import {MonorepoCopy, AutomationContract} from "../../common/automations.mh"
+import {GitHubRepository} from "../../common/github.mh"
+import {AiConfig, AiSettings} from "../../common/ai.mh"
+import {MigrationSelection, SelectionSettings, SelectionRules} from "selection.mh"
+import {MigrationAssessment, AssessmentSettings, AssessmentTarget, AssessmentResult, AssessedDependency, AssessmentRules, SourceRules} from "assessment.mh"
+import {MigrationPort, PortSettings, PortTarget, PortResult, PortRules} from "migration.mh"
+import {SamwellConfig} from "../validate.mh"
+
+/// The text of Samwell's schema, resolved relative to this file; a test
+/// compares it with the file.
+export prompt SamwellSchemaSql() from "../schema.sql"
+
+// The state of the loop's process (see the header).
+memory CycleMemory {
+    type: "kv"
+    store: "memory"
+}
+
+/// What the daily cycle reads from the configuration, without any credential:
+/// credential is the NAME of the token variable, and github, the repository
+/// of the selection on GitHub, carries the same name; ai, the SAMWELL_AI_*
+/// settings of the assessment, without the key.
+export type CycleSettings = { instance: string, data_dir: string, monorepo: string, monorepo_url: string, credential: string, enabled: bool, daily_time: string, time_zone: string, eligible: string[], base_branch: string, target_dotnet: string, target_profile: string, github: GitHubRepository, ai: AiSettings }
+
+/// A candidate of the day's selection (F09-T03), in the selection's order:
+/// the automation and its source commit (40 hexadecimal characters).
+export type MigrationCandidate = { automation_id: string, source_commit: string }
+
+/// The content of refs/dracarys/migration/<YYYY-MM-DD>, the JSON of the
+/// commit message.
+export type MigrationReservation = { instance: string, automation_id: string, source_commit: string, target_framework: string, reserved_at: string }
+
+/// What the check of SAMWELL_TARGET_PROFILE looks at: the profile id, the
+/// target .NET (netX.Y), the base branch and the commit of its tip.
+export type ProfileTarget = { profile: string, dotnet: string, branch: string, commit: string }
+
+/// The check of the target profile: the commit of the tip of the base branch
+/// and the problem, "" when the profile fits.
+export type ProfileCheck = { commit: string, problem: string }
+
+/// Where the day stands for this instance (CycleRules.standing):
+/// - Closed: the cycle of the date is closed in this instance's database;
+/// - Resume: the cycle is open here and the ref is still this instance's,
+///   with the same automation, commit and target;
+/// - Adopt: no cycle here, but the ref is this instance's;
+/// - Lost: the cycle is open here, but the ref is gone, is another
+///   instance's, names another automation, commit or target, or is not a
+///   migration reservation;
+/// - Skip: no cycle here and the ref is another instance's, or is not a
+///   migration reservation;
+/// - Free: no cycle and no ref.
+export enum DayStanding { Closed, Resume, Adopt, Lost, Skip, Free }
+
+/// What a pass did (see the header). Idle: nothing due, or nothing new.
+/// Assessed: the assessment ended without a block; Ported: the port ended
+/// with a candidate; Blocked: the cycle ended blocked; Abandoned: the cycle
+/// ended failed after a stage failed.
+export enum CycleOutcome { Idle, Reserved, Resumed, Waiting, Skipped, NoCandidate, Unreserved, Lost, Failed, Assessed, Ported, Blocked, Abandoned }
+
+/// The failure of a stage (the assessment or the port): its code, its
+/// message and whether it repeats.
+export type StageFailure = { retry: bool, code: string, message: string }
+
+/// The block of a stage: the code, the block ref, the justification and the
+/// evidence of the cycle.
+export type CycleBlock = { code: string, ref: string, justification: string, evidence: any }
+
+/// The end of a pass: the outcome, the date of the cycle ("" when none is
+/// due), the id of the cycle row (0 without one) and busy: the pass changed
+/// something, so the loop does not wait.
+export type CycleResult = { outcome: CycleOutcome, date: string, cycle: number, busy: bool }
+
+export tool CycleConfig {
+    // The settings, read at the point of use from Samwell's declaration. The
+    // startup has already validated them (SamwellConfig.require_valid_with).
+    read(): CycleSettings {
+        var declaration = SamwellConfig.declaration()
+        var monorepo = Config.read(declaration, "DRACARYS_MONOREPO")
+
+        return {
+            instance: Reservations.identity(),
+            data_dir: Config.read(declaration, "DRACARYS_DATA_DIR"),
+            monorepo: monorepo,
+            monorepo_url: Config.read(declaration, "DRACARYS_MONOREPO_URL"),
+            credential: "SAMWELL_GITHUB_TOKEN",
+            enabled: Config.to_boolean(Config.read(declaration, "SAMWELL_ENABLED")),
+            daily_time: Config.read(declaration, "SAMWELL_DAILY_TIME"),
+            time_zone: Config.read(declaration, "SAMWELL_TIME_ZONE"),
+            eligible: Config.to_list(Config.read(declaration, "SAMWELL_ELIGIBLE_AUTOMATIONS")),
+            base_branch: Config.read(declaration, "SAMWELL_BASE_BRANCH"),
+            target_dotnet: Config.read(declaration, "SAMWELL_TARGET_DOTNET"),
+            target_profile: Config.read(declaration, "SAMWELL_TARGET_PROFILE"),
+            github: {api_url: Config.read(declaration, "GITHUB_API_URL"), repository: monorepo, credential: "SAMWELL_GITHUB_TOKEN", timeout: "60s"},
+            ai: AiConfig.settings("SAMWELL", declaration, "SAMWELL_AI_TIMEOUT")
+        }
+    }
+}
+
+export tool CyclePaths {
+    root(data_dir: string): string -> fs.join(data_dir, "samwell")
+
+    base(data_dir: string): string -> fs.join(self.root(data_dir), "base")
+
+    control(data_dir: string): string -> fs.join(self.root(data_dir), "control")
+
+    // The folder of the migration of a cycle, by its local date.
+    migration(data_dir: string, date: string): string -> fs.join(self.root(data_dir), "migration", date)
+
+    assessment(data_dir: string, date: string): string -> fs.join(self.migration(data_dir, date), "assessment")
+
+    // The isolated area of the port (F09-T05) and its clone of the monorepo.
+    port(data_dir: string, date: string): string -> fs.join(self.migration(data_dir, date), "port")
+
+    port_copy(data_dir: string, date: string): string -> fs.join(self.port(data_dir, date), "monorepo")
+}
+
+export tool CycleRules {
+    // The reservation ref of a local date.
+    ref(date: string): string -> "refs/dracarys/migration/${date}"
+
+    // Minutes since midnight of a HH:MM time.
+    minutes(text: string): number {
+        if (!text.matches("([01][0-9]|2[0-3]):[0-5][0-9]")) {
+            fail("time of day in unexpected format: expected HH:MM")
+        }
+
+        return Clock.two_digits(text.substring(0, 2)) * 60 + Clock.two_digits(text.substring(3, 5))
+    }
+
+    // The date whose cycle is due at the local time: the local date from the
+    // daily time on, "" before it.
+    due_date(local: LocalTime, daily_time: string): string -> if (self.minutes(local.time) >= self.minutes(daily_time)) local.date else ""
+
+    // The reservation of a content already parsed, or null when it is not
+    // one: the five fields with their formats. Other fields are ignored.
+    decode(content: any): MigrationReservation {
+        if (!is_object(content)) {
+            return null
+        }
+
+        var instance = content.get("instance", null)
+        var automation = content.get("automation_id", null)
+        var commit = content.get("source_commit", null)
+        var target = content.get("target_framework", null)
+        var reserved_at = content.get("reserved_at", null)
+
+        if (!is_string(instance) || !Reservations.is_instance(instance)) {
+            return null
+        }
+
+        if (!is_string(automation) || !AutomationContract.is_automation_id(automation)) {
+            return null
+        }
+
+        if (!self.is_commit(commit) || !self.is_target(target) || !Reservations.is_instant(reserved_at)) {
+            return null
+        }
+
+        return {instance: instance, automation_id: automation, source_commit: commit, target_framework: target, reserved_at: reserved_at}
+    }
+
+    is_commit(value: any): bool -> is_string(value) && value.matches("[0-9a-f]{40}")
+
+    is_target(value: any): bool -> is_string(value) && value.matches("net[1-9][0-9]*\\.[0-9]+")
+
+    // The content of the day's ref for the candidate. A candidate outside the
+    // format fails: it is a fault of the selection, never something to guess.
+    reservation(instance: string, candidate: MigrationCandidate, target: string, now: string): MigrationReservation {
+        var content = {instance: instance, automation_id: candidate?.automation_id ?? "", source_commit: candidate?.source_commit ?? "", target_framework: target, reserved_at: now}
+
+        if (self.decode(content) == null) {
+            fail("invalid migration candidate for the reservation: ${json.stringify(candidate)}")
+        }
+
+        return content
+    }
+
+    // The candidate to reserve: the first of the selection, which comes in
+    // order (F09-T03), or null without any.
+    choose(candidates: MigrationCandidate[]): MigrationCandidate -> if (candidates.is_empty()) null else candidates[0]
+
+    // Where the day stands (DayStanding): row is the cycle row of the date in
+    // this instance's database (null without one) and ref, the day's ref on
+    // the remote.
+    standing(row: any, ref: RefContent, instance: string): DayStanding {
+        var reservation = self.decode(ref.content)
+        var own = !instance.is_empty() && (reservation?.instance ?? "") == instance
+
+        if (row != null && row.status == "closed") {
+            return DayStanding.Closed
+        }
+
+        if (row != null) {
+            return if (own && self.same_reservation(row, reservation)) DayStanding.Resume else DayStanding.Lost
+        }
+
+        if (ref.sha.is_empty()) {
+            return DayStanding.Free
+        }
+
+        return if (own) DayStanding.Adopt else DayStanding.Skip
+    }
+
+    // True when the reservation names the automation, the commit and the
+    // target of the cycle row.
+    same_reservation(row: any, reservation: MigrationReservation): bool {
+        if (reservation == null) {
+            return false
+        }
+
+        return row.automation_id == reservation.automation_id && row.source_commit == reservation.source_commit && row.target_framework == reservation.target_framework
+    }
+
+    // Why the open cycle of the date lost its reservation.
+    lost_reason(date: string, ref: RefContent, instance: string): string {
+        var name = self.ref(date)
+        var reservation = self.decode(ref.content)
+
+        if (ref.sha.is_empty()) {
+            return "${name} is gone"
+        }
+
+        if (reservation == null) {
+            return "${name} does not hold a migration reservation"
+        }
+
+        if (reservation.instance != instance) {
+            return "${name} belongs to instance ${reservation.instance}"
+        }
+
+        return "${name} names automation ${reservation.automation_id} at commit ${reservation.source_commit} (target ${reservation.target_framework})"
+    }
+
+    // The runtime of the profile of a target .NET: netX.Y runs on
+    // Microsoft.NETCore.App X.Y, in the format of the profile's runtime.
+    target_runtime(dotnet: string): string -> "Microsoft.NETCore.App ${dotnet.substring(3, dotnet.size())}"
+
+    // The path of the profile in a valid index, or "" when the index is
+    // missing or invalid or does not list it with a valid entry
+    // (profile_problem says why).
+    profile_path(index_text: string, id: string): string {
+        if (index_text == null || !AutomationContract.index_problem(index_text, "").is_empty()) {
+            return ""
+        }
+
+        var path = json.parse(index_text).profiles.get(id, null)
+
+        return if (AutomationContract.profile_entry_problems(id, path).is_empty()) path else ""
+    }
+
+    // Pure rule of F09-CA10: the problem of SAMWELL_TARGET_PROFILE on the
+    // commit, "" when it fits. index_text is the index of the commit (null
+    // without one) and profile_text, the file the index lists for the profile
+    // (null when the commit does not have it).
+    profile_problem(target: ProfileTarget, index_text: string, profile_text: string): string {
+        var head = "SAMWELL_TARGET_PROFILE: profile ${target.profile}"
+        var where = "${target.branch} (commit ${target.commit})"
+        var index_problem = AutomationContract.index_problem(index_text, target.commit)
+
+        if (!index_problem.is_empty()) {
+            return "${head} cannot be checked on ${where}: ${index_problem}"
+        }
+
+        var path = json.parse(index_text).profiles.get(target.profile, null)
+
+        if (path == null) {
+            return "${head} is not in the index ${AutomationContract.index_file()} of ${where}"
+        }
+
+        var entry = AutomationContract.profile_entry_problems(target.profile, path)
+
+        if (!entry.is_empty()) {
+            return "${head} of ${where} is invalid: ${entry.join("; ")}"
+        }
+
+        if (profile_text == null) {
+            return "${head} of ${where} is invalid: ${path} is not in the commit"
+        }
+
+        var value = AutomationContract.parse(profile_text)
+        var problems = AutomationContract.profile_problems(value)
+
+        if (!problems.is_empty()) {
+            return "${head} of ${where} is invalid: ${path}: ${problems.join("; ")}"
+        }
+
+        if (value.os != "linux") {
+            return "${head} of ${where} has os ${value.os}, not linux"
+        }
+
+        var runtime = self.target_runtime(target.dotnet)
+
+        if (value.runtime != runtime) {
+            return "${head} of ${where} has runtime ${value.runtime}, not ${runtime} of SAMWELL_TARGET_DOTNET (${target.dotnet})"
+        }
+
+        return ""
+    }
+
+    // Log lines.
+
+    started_line(settings: CycleSettings, interrupted: number): string {
+        if (!settings.enabled) {
+            return "samwell started (instance ${settings.instance}) with SAMWELL_ENABLED=false: the daily cycle does not run; attempts interrupted: ${interrupted}"
+        }
+
+        return "samwell started (instance ${settings.instance}, daily cycle at ${settings.daily_time} ${settings.time_zone}, target ${settings.target_dotnet} on profile ${settings.target_profile}); attempts interrupted: ${interrupted}"
+    }
+
+    reserved_line(date: string, reservation: MigrationReservation): string -> "migration cycle ${date}: reserved ${self.ref(date)} for automation ${reservation.automation_id} at commit ${reservation.source_commit} (target ${reservation.target_framework})"
+
+    resumed_line(date: string, cycle: any, attempt: number): string -> "migration cycle ${date}: resumed automation ${cycle.automation_id} at commit ${cycle.source_commit} (attempt ${attempt})"
+
+    skipped_line(date: string, ref: RefContent): string {
+        var reservation = self.decode(ref.content)
+
+        if (reservation == null) {
+            return "migration cycle ${date}: ${self.ref(date)} does not hold a migration reservation; this instance skips the day"
+        }
+
+        return "migration cycle ${date}: ${self.ref(date)} belongs to instance ${reservation.instance} (automation ${reservation.automation_id}); this instance skips the day"
+    }
+
+    no_candidate_line(date: string): string -> "migration cycle ${date}: no eligible candidate; the cycle ends without a reservation"
+
+    unreserved_line(date: string, problem: string): string -> "migration cycle ${date}: not reserved: ${problem}"
+
+    lost_line(date: string, reason: string): string -> "migration cycle ${date}: reservation lost (${reason}); the cycle ends failed"
+
+    blocked_day_line(date: string, open_date: string): string -> "migration cycle ${date}: not opened: the cycle of ${open_date} is still in progress on this instance"
+
+    failed_line(date: string, what: string, message: string): string -> "migration cycle ${date}: ${what} failed: ${Shell.summary(message)}; next try in 60 s"
+
+    // --- Assessment (F09-T04) ----------------------------------------------------
+
+    // The failed attempts of a stage after which the cycle ends failed.
+    max_failures(): number -> 3
+
+    // The content of the block ref of the cycle: the justification cut to
+    // 2000 bytes, since it goes in the commit message (argv).
+    block_content(instance: string, cycle: any, code: string, justification: string, now: string): any -> {instance: instance, automation_id: cycle.automation_id, source_commit: cycle.source_commit, target_framework: cycle.target_framework, local_date: cycle.local_date, code: code, justification: SourceRules.clip(justification, 2000), blocked_at: now}
+
+    failed_justification(stage: string, code: string, message: string): string -> "${self.stage_word(stage)} failed: ${code}: ${message}"
+
+    // Pure rule: the cycle ends failed on a final failure or on the last
+    // repeatable one.
+    abandons(failure: StageFailure, failures: number): bool -> !failure.retry || failures >= self.max_failures()
+
+    // Pure rule: the stage where an attempt works. A resumption from the
+    // selection starts the assessment; the other stages stay.
+    stage_of(stage: string): string -> if (stage == "selection") "assessment" else stage
+
+    // The word of a stage in the lines and the justifications.
+    stage_word(stage: string): string -> if (stage == "migration") "port" else stage
+
+    assessed_line(date: string, cycle: any, result: AssessmentResult): string {
+        var items = result.dependencies
+
+        return "migration cycle ${date}: assessed automation ${cycle.automation_id} at commit ${SelectionRules.short_commit(cycle.source_commit)}: ${self.counted(items.size(), "dependency", "dependencies")} in ${self.counted(result.projects, "project", "projects")} (${AssessmentRules.count(items, "compatible")} compatible, ${AssessmentRules.count(items, "replaceable")} replaceable; ${AssessmentRules.by_ai(items)} classified by the AI)"
+    }
+
+    // Pure rule: a count with its noun, singular for 1.
+    counted(count: number, one: string, many: string): string -> "${count} ${if (count == 1) one else many}"
+
+    blocked_line(date: string, code: string, ref: string, justification: string): string -> "migration cycle ${date}: the cycle ends blocked with ${code} (${ref}): ${Shell.summary(justification)}"
+
+    stage_failed_line(date: string, stage: string, attempt: number, failures: number, failure: StageFailure): string -> "migration cycle ${date}: ${self.stage_word(stage)} failed (attempt ${attempt}, failure ${failures} of ${self.max_failures()}): ${failure.code}: ${Shell.summary(failure.message)}; next try in 60 s"
+
+    abandoned_line(date: string, stage: string, failure: StageFailure): string -> "migration cycle ${date}: ${self.stage_word(stage)} failed; the cycle ends failed: ${failure.code}: ${Shell.summary(failure.message)}"
+
+    // --- Port (F09-T05) ----------------------------------------------------------
+
+    ported_line(date: string, cycle: any, result: PortResult): string {
+        var automation = cycle.automation_id
+        var branch = SelectionRules.migration_branch(automation, cycle.source_commit)
+
+        return "migration cycle ${date}: ported automation ${automation} (${result.source_kind}) at commit ${SelectionRules.short_commit(cycle.source_commit)} to ${cycle.target_framework}: candidate ${SelectionRules.short_commit(result.candidate_commit)} over ${SelectionRules.short_commit(result.base_commit)} on the local branch ${branch}, ${self.counted(result.files.size(), "file", "files")} changed, ${self.counted(result.report.interactions.size(), "interaction", "interactions")} replaced"
+    }
+}
+
+export tool CycleRecords {
+    // The cycle row of the date, or null.
+    find(monorepo: string, date: string): any -> Sqlite.queryRow("SELECT * FROM cycle WHERE monorepo = ?1 AND local_date = ?2", monorepo, date)
+
+    // The open cycles of the monorepo in this instance's database, oldest first.
+    open_cycles(monorepo: string): any[] -> Sqlite.query("SELECT * FROM cycle WHERE monorepo = ?1 AND status = 'in_progress' ORDER BY local_date, id", monorepo)
+
+    // Every cycle of the monorepo, by date.
+    cycles(monorepo: string): any[] -> Sqlite.query("SELECT * FROM cycle WHERE monorepo = ?1 ORDER BY local_date, id", monorepo)
+
+    // The attempts of a cycle, in order.
+    attempts(cycle_id: number): any[] -> Sqlite.query("SELECT * FROM cycle_attempt WHERE cycle_id = ?1 ORDER BY number", cycle_id)
+
+    // Records the cycle of the date from its reservation, in_progress, with the
+    // automation and the commit before the assessment. A row of the date that
+    // already exists stays. Returns the row.
+    open(monorepo: string, date: string, reservation: MigrationReservation, now: string): any {
+        Sqlite.exec("INSERT INTO cycle (monorepo, local_date, automation_id, source_commit, target_framework, instance, status, started_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'in_progress', ?7, ?7) ON CONFLICT (monorepo, local_date) DO NOTHING", monorepo, date, reservation.automation_id, reservation.source_commit, reservation.target_framework, reservation.instance, now)
+
+        return self.find(monorepo, date)
+    }
+
+    // Closes the cycle of the date without a candidate (no_candidate): no
+    // automation, no commit and no ref. Returns the row.
+    close_without_candidate(settings: CycleSettings, date: string, now: string): any {
+        Sqlite.exec("INSERT INTO cycle (monorepo, local_date, target_framework, instance, status, outcome, started_at, updated_at, closed_at) VALUES (?1, ?2, ?3, ?4, 'closed', 'no_candidate', ?5, ?5, ?5) ON CONFLICT (monorepo, local_date) DO NOTHING", settings.monorepo, date, settings.target_dotnet, settings.instance, now)
+
+        return self.find(settings.monorepo, date)
+    }
+
+    // Closes the open cycle as failed, with the lost reservation as the
+    // justification and the ref read as the evidence; its open attempt, if
+    // any, fails with the same reason. Returns how many cycles were closed.
+    lose(cycle_id: number, reason: string, evidence: any, now: string): number {
+        var justification = "reservation lost: ${reason}"
+        var closed = Sqlite.query("UPDATE cycle SET status = 'closed', outcome = 'failed', justification = ?2, evidence = ?3, closed_at = ?4, updated_at = ?4 WHERE id = ?1 AND status = 'in_progress' RETURNING id", cycle_id, justification, json.stringify(evidence), now)
+
+        Sqlite.exec("UPDATE cycle_attempt SET outcome = 'failed', ended_at = ?2, message = ?3 WHERE cycle_id = ?1 AND outcome IS NULL", cycle_id, now, justification)
+
+        return closed.size()
+    }
+
+    // Opens the next attempt of the cycle in the stage. Returns its number.
+    start_attempt(cycle_id: number, instance: string, stage: string, now: string): number {
+        var rows = Sqlite.query("INSERT INTO cycle_attempt (cycle_id, number, instance, stage, started_at) SELECT ?1, COALESCE(MAX(number), 0) + 1, ?2, ?3, ?4 FROM cycle_attempt WHERE cycle_id = ?1 RETURNING number", cycle_id, instance, stage, now)
+
+        return rows[0].number
+    }
+
+    // The stage of the last attempt of the cycle, where a resumption starts;
+    // selection without any.
+    last_stage(cycle_id: number): string -> Sqlite.queryValue("SELECT stage FROM cycle_attempt WHERE cycle_id = ?1 ORDER BY number DESC LIMIT 1", cycle_id) ?? "selection"
+
+    // At startup: the attempts left open belong to a process that ended.
+    // Returns how many were closed as interrupted.
+    interrupt_open(now: string): number {
+        var rows = Sqlite.query("UPDATE cycle_attempt SET outcome = 'interrupted', ended_at = ?1, message = ?2 WHERE outcome IS NULL RETURNING cycle_id", now, self.interrupted_message())
+
+        return rows.size()
+    }
+
+    interrupted_message(): string -> "the process ended during the attempt"
+
+    // --- Assessment (F09-T04) ----------------------------------------------------
+
+    // The open attempt of the cycle (no outcome yet), or null.
+    open_attempt(cycle_id: number): any -> Sqlite.queryRow("SELECT * FROM cycle_attempt WHERE cycle_id = ?1 AND outcome IS NULL ORDER BY number DESC LIMIT 1", cycle_id)
+
+    // Moves the open attempt to the stage.
+    set_stage(cycle_id: number, number: number, stage: string): bool {
+        Sqlite.exec("UPDATE cycle_attempt SET stage = ?3 WHERE cycle_id = ?1 AND number = ?2 AND outcome IS NULL", cycle_id, number, stage)
+
+        return true
+    }
+
+    // Closes the open attempt with the outcome, the code and the message (""
+    // for none).
+    close_attempt(cycle_id: number, number: number, outcome: string, code: string, message: string, now: string): bool {
+        Sqlite.exec("UPDATE cycle_attempt SET outcome = ?3, failure_code = NULLIF(?4, ''), message = NULLIF(?5, ''), ended_at = ?6 WHERE cycle_id = ?1 AND number = ?2 AND outcome IS NULL", cycle_id, number, outcome, code, message, now)
+
+        return true
+    }
+
+    // How many attempts of the cycle failed in the stage.
+    failed_attempts(cycle_id: number, stage: string): number -> Sqlite.queryValue("SELECT COUNT(*) FROM cycle_attempt WHERE cycle_id = ?1 AND stage = ?2 AND outcome = 'failed'", cycle_id, stage) ?? 0
+
+    // Closes the cycle blocked: its open attempt fails with the code first,
+    // then the cycle closes with the code, the justification and the
+    // evidence. Returns how many cycles were closed.
+    block(cycle_id: number, number: number, code: string, justification: string, evidence: any, now: string): number {
+        self.close_attempt(cycle_id, number, "failed", code, Shell.summary(justification), now)
+
+        var closed = Sqlite.query("UPDATE cycle SET status = 'closed', outcome = 'blocked', block_code = ?2, justification = ?3, evidence = ?4, closed_at = ?5, updated_at = ?5 WHERE id = ?1 AND status = 'in_progress' RETURNING id", cycle_id, code, justification, json.stringify(evidence), now)
+
+        return closed.size()
+    }
+
+    // The kind of the source of the cycle (console or winforms), read by the
+    // port (F09-T05).
+    set_kind(cycle_id: number, kind: string, now: string): bool {
+        Sqlite.exec("UPDATE cycle SET decision_kind = ?2, updated_at = ?3 WHERE id = ?1", cycle_id, kind, now)
+
+        return true
+    }
+
+    // Closes the cycle failed with the justification and the evidence.
+    // Returns how many cycles were closed.
+    close_failed(cycle_id: number, justification: string, evidence: any, now: string): number {
+        var closed = Sqlite.query("UPDATE cycle SET status = 'closed', outcome = 'failed', justification = ?2, evidence = ?3, closed_at = ?4, updated_at = ?4 WHERE id = ?1 AND status = 'in_progress' RETURNING id", cycle_id, justification, json.stringify(evidence), now)
+
+        return closed.size()
+    }
+}
+
+export tool MigrationCycle {
+    // One pass of the cycle at now (see the header), with the selection's
+    // candidates.
+    pass(settings: CycleSettings, now: string): CycleResult -> self.pass_with(settings, now, null)
+
+    // The same pass with the candidates given in place of the selection's
+    // (null asks the selection): the tests and the process fixture use it.
+    pass_with(settings: CycleSettings, now: string, candidates: any): CycleResult {
+        if (!settings.enabled) {
+            return self.result(CycleOutcome.Idle, "", 0)
+        }
+
+        Db.open(Agent.Samwell)
+
+        var date = CycleRules.due_date(Clock.local_time(now, settings.time_zone), settings.daily_time)
+        var open = CycleRecords.open_cycles(settings.monorepo)
+
+        if (!open.is_empty()) {
+            return self.continue_open(settings, open[0], date, now)
+        }
+
+        if (date.is_empty() || self.is_held("day ${date}", now)) {
+            return self.result(CycleOutcome.Idle, date, 0)
+        }
+
+        try {
+            return self.open_with(settings, date, now, candidates)
+        } catch (e) {
+            log.error(CycleRules.failed_line(date, "reservation", "${e}"))
+            self.hold("day ${date}", now, 60)
+
+            return self.result(CycleOutcome.Failed, date, 0)
+        }
+    }
+
+    // The open cycle: checked once per process (resume), then on to the next
+    // stages (proceed). A date due meanwhile gets one line.
+    continue_open(settings: CycleSettings, cycle: any, date: string, now: string): CycleResult {
+        var key = "cycle ${cycle.id}"
+
+        if (!self.checked(cycle.id)) {
+            if (self.is_held(key, now)) {
+                return self.result(CycleOutcome.Idle, cycle.local_date, cycle.id)
+            }
+
+            try {
+                return self.resume(settings, cycle, now)
+            } catch (e) {
+                log.error(CycleRules.failed_line(cycle.local_date, "resumption", "${e}"))
+                self.hold(key, now, 60)
+
+                return self.result(CycleOutcome.Failed, cycle.local_date, cycle.id)
+            }
+        }
+
+        self.note_blocked_day(date, cycle.local_date)
+
+        return self.proceed(settings, cycle, now)
+    }
+
+    // The cycle of the date (see the header, item 2).
+    open_with(settings: CycleSettings, date: string, now: string, candidates: any): CycleResult {
+        var row = CycleRecords.find(settings.monorepo, date)
+
+        if ((row != null && row.status == "closed") || CycleMemory.get("skipped", "") == date) {
+            return self.result(CycleOutcome.Idle, date, row?.id ?? 0)
+        }
+
+        var current = Reservations.read(self.control(settings), CycleRules.ref(date))
+        var standing = CycleRules.standing(row, current, settings.instance)
+
+        if (standing == DayStanding.Resume || standing == DayStanding.Lost) {
+            return self.resume(settings, row, now)
+        }
+
+        if (standing == DayStanding.Adopt) {
+            return self.adopt(settings, date, current, now)
+        }
+
+        if (standing == DayStanding.Skip) {
+            return self.skip(date, current)
+        }
+
+        if (standing == DayStanding.Closed) {
+            return self.result(CycleOutcome.Idle, date, row?.id ?? 0)
+        }
+
+        var check = self.check_profile(settings)
+
+        if (!check.problem.is_empty()) {
+            return self.unreserved(date, check.problem, now)
+        }
+
+        var chosen = if (candidates == null) self.candidates(settings, date, check.commit) else candidates
+
+        return self.reserve(settings, date, now, chosen)
+    }
+
+    // Reserves the day for the first candidate (see the header), or closes it
+    // without a candidate.
+    reserve(settings: CycleSettings, date: string, now: string, candidates: MigrationCandidate[]): CycleResult {
+        var candidate = CycleRules.choose(candidates)
+
+        if (candidate == null) {
+            var empty = CycleRecords.close_without_candidate(settings, date, now)
+
+            log.info(CycleRules.no_candidate_line(date))
+
+            return self.result(CycleOutcome.NoCandidate, date, empty.id)
+        }
+
+        var reservation = CycleRules.reservation(settings.instance, candidate, settings.target_dotnet, now)
+        var change = Reservations.create(self.control(settings), CycleRules.ref(date), reservation)
+
+        if (!change.accepted) {
+            return self.after_conflict(settings, date, change.current, now)
+        }
+
+        var cycle = CycleRecords.open(settings.monorepo, date, reservation, now)
+
+        CycleRecords.start_attempt(cycle.id, settings.instance, "selection", now)
+        self.mark_checked(cycle.id)
+        log.info(CycleRules.reserved_line(date, reservation))
+
+        return self.result(CycleOutcome.Reserved, date, cycle.id)
+    }
+
+    // Another creator won the ref: this instance's (another process of it)
+    // is adopted, another instance's skips the day. A ref gone again is tried
+    // in the next pass.
+    after_conflict(settings: CycleSettings, date: string, current: RefContent, now: string): CycleResult {
+        var standing = CycleRules.standing(null, current, settings.instance)
+
+        if (standing == DayStanding.Adopt) {
+            return self.adopt(settings, date, current, now)
+        }
+
+        if (standing == DayStanding.Skip) {
+            return self.skip(date, current)
+        }
+
+        return self.result(CycleOutcome.Idle, date, 0)
+    }
+
+    // Reads the ref of the open cycle: still this instance's reservation, the
+    // cycle is resumed with a new attempt in the stage of the last; otherwise
+    // the cycle ends failed (reservation lost).
+    resume(settings: CycleSettings, cycle: any, now: string): CycleResult {
+        var current = Reservations.read(self.control(settings), CycleRules.ref(cycle.local_date))
+
+        self.mark_checked(cycle.id)
+
+        if (CycleRules.standing(cycle, current, settings.instance) != DayStanding.Resume) {
+            var reason = CycleRules.lost_reason(cycle.local_date, current, settings.instance)
+
+            CycleRecords.lose(cycle.id, reason, {ref: current.ref, sha: current.sha, content: current.content}, now)
+            log.error(CycleRules.lost_line(cycle.local_date, reason))
+
+            return self.result(CycleOutcome.Lost, cycle.local_date, cycle.id)
+        }
+
+        var attempt = CycleRecords.start_attempt(cycle.id, settings.instance, CycleRecords.last_stage(cycle.id), now)
+
+        log.info(CycleRules.resumed_line(cycle.local_date, cycle, attempt))
+
+        return self.result(CycleOutcome.Resumed, cycle.local_date, cycle.id)
+    }
+
+    // This instance's ref without the row: the cycle is recorded from the ref
+    // (its automation, commit and target) and resumed.
+    adopt(settings: CycleSettings, date: string, current: RefContent, now: string): CycleResult {
+        var cycle = CycleRecords.open(settings.monorepo, date, CycleRules.decode(current.content), now)
+        var attempt = CycleRecords.start_attempt(cycle.id, settings.instance, "selection", now)
+
+        self.mark_checked(cycle.id)
+        log.info(CycleRules.resumed_line(date, cycle, attempt))
+
+        return self.result(CycleOutcome.Resumed, date, cycle.id)
+    }
+
+    // Another instance holds the day: one line, and the date is skipped for
+    // the rest of the process.
+    skip(date: string, current: RefContent): CycleResult {
+        var line = CycleRules.skipped_line(date, current)
+
+        CycleMemory.set("skipped", date)
+
+        if (CycleRules.decode(current.content) == null) {
+            log.warn(line)
+        } else {
+            log.info(line)
+        }
+
+        return self.result(CycleOutcome.Skipped, date, 0)
+    }
+
+    // The target profile does not fit (F09-CA10): nothing is reserved, the
+    // date is held for 5 min and the line is written when the problem is new.
+    unreserved(date: string, problem: string, now: string): CycleResult {
+        var last = CycleMemory.get("problem", null)
+
+        self.hold("day ${date}", now, 300)
+
+        if ((last?.date ?? "") != date || (last?.text ?? "") != problem) {
+            log.error(CycleRules.unreserved_line(date, problem))
+            CycleMemory.set("problem", {date: date, text: problem})
+        }
+
+        return self.result(CycleOutcome.Unreserved, date, 0)
+    }
+
+    // The selection (F09-T03, lib/selection.mh) at the commit of the tip of the
+    // base branch: its lines go to the log with the date of the cycle, and its
+    // candidates, in its order, each with its source commit, go to the
+    // reservation. A failure of the selection fails the pass.
+    candidates(settings: CycleSettings, date: string, commit: string): MigrationCandidate[] {
+        var report = MigrationSelection.at_commit(self.selection_settings(settings), self.base(settings), self.control(settings), commit)
+
+        MigrationSelection.note(date, report)
+
+        return report.candidates.map((item) -> {automation_id: item.automation_id, source_commit: item.source_commit})
+    }
+
+    // What the selection reads from the settings, without any credential.
+    selection_settings(settings: CycleSettings): SelectionSettings -> {eligible: settings.eligible, base_branch: settings.base_branch, target_dotnet: settings.target_dotnet, github: settings.github}
+
+    // Fetches the base copy and checks SAMWELL_TARGET_PROFILE on the tip of
+    // SAMWELL_BASE_BRANCH (CycleRules.profile_problem).
+    check_profile(settings: CycleSettings): ProfileCheck {
+        var repo = self.base(settings)
+
+        MonorepoCopy.refresh(repo, settings.monorepo_url, settings.base_branch)
+
+        var commit = Git.sha(repo, "refs/remotes/origin/${settings.base_branch}")
+        var index = MonorepoCopy.index(repo, commit)
+        var path = CycleRules.profile_path(index, settings.target_profile)
+        var text = if (path.is_empty() || Git.entries(repo, commit, [path]).is_empty()) null else Git.blob(repo, commit, path)
+        var target = {profile: settings.target_profile, dotnet: settings.target_dotnet, branch: settings.base_branch, commit: commit}
+
+        return {commit: commit, problem: CycleRules.profile_problem(target, index, text)}
+    }
+
+    // The stages after the reservation, on the open cycle (see the header):
+    // the assessment (F09-T04), from the stage selection or assessment of the
+    // attempt, and the port (F09-T05), from the stage migration; the
+    // verification (F09-T06), the publication (F09-T07) and the pull request
+    // (F09-T08) are not written yet: from the stage validation on, the cycle
+    // waits (Waiting). The open attempt goes on; without one (the last
+    // failed), a new one opens in the same stage, after the hold.
+    proceed(settings: CycleSettings, cycle: any, now: string): CycleResult {
+        var date = cycle.local_date
+
+        if (self.is_held("cycle ${cycle.id}", now)) {
+            return self.result(CycleOutcome.Idle, date, cycle.id)
+        }
+
+        var attempt = CycleRecords.open_attempt(cycle.id)
+        var stage = CycleRules.stage_of(attempt?.stage ?? CycleRecords.last_stage(cycle.id))
+
+        if (stage != "assessment" && stage != "migration") {
+            return self.result(CycleOutcome.Waiting, date, cycle.id)
+        }
+
+        var number = 0
+
+        try {
+            number = if (attempt == null) CycleRecords.start_attempt(cycle.id, settings.instance, stage, now) else attempt.number
+
+            CycleRecords.set_stage(cycle.id, number, stage)
+
+            return if (stage == "assessment") self.assess(settings, cycle, number, now) else self.port(settings, cycle, number, now)
+        } catch (e) {
+            if (number == 0) {
+                log.error(CycleRules.failed_line(date, CycleRules.stage_word(stage), "${e}"))
+                self.hold("cycle ${cycle.id}", now, 60)
+
+                return self.result(CycleOutcome.Failed, date, cycle.id)
+            }
+
+            var code = if (stage == "assessment") "ASSESSMENT_FAILED" else "PORT_FAILED"
+
+            return self.stage_failed(settings, cycle, number, stage, {retry: true, code: code, message: Shell.summary("${e}")}, now)
+        }
+    }
+
+    // The assessment of the cycle (lib/assessment.mh) in the open attempt:
+    // blocked, assessed (the attempt moves to the stage migration) or failed.
+    assess(settings: CycleSettings, cycle: any, number: number, now: string): CycleResult {
+        var result = MigrationAssessment.perform(self.assessment_settings(settings, cycle), self.base(settings), self.target_of(cycle), now)
+
+        if (!result.ok) {
+            return self.stage_failed(settings, cycle, number, "assessment", {retry: result.retry, code: result.code, message: result.message}, now)
+        }
+
+        var blocking = AssessmentRules.blocking(result.dependencies)
+
+        if (!blocking.is_empty()) {
+            var ref = SelectionRules.block_ref(cycle.automation_id, cycle.source_commit)
+            var justification = AssessmentRules.justification(blocking)
+
+            return self.block(settings, cycle, number, {code: "DEPENDENCY_BLOCKED", ref: ref, justification: justification, evidence: AssessmentRules.evidence(blocking, ref)}, now)
+        }
+
+        CycleRecords.set_stage(cycle.id, number, "migration")
+        log.info(CycleRules.assessed_line(cycle.local_date, cycle, result))
+
+        return self.result(CycleOutcome.Assessed, cycle.local_date, cycle.id)
+    }
+
+    // The port of the cycle (lib/migration.mh) in the open attempt: blocked
+    // (CONSOLE_CONVERSION_BLOCKED), ported (the attempt moves to the stage
+    // validation) or failed.
+    port(settings: CycleSettings, cycle: any, number: number, now: string): CycleResult {
+        var result = MigrationPort.perform(self.port_settings(settings, cycle), self.port_copy(settings, cycle), self.port_target(cycle, number), now)
+
+        if (!result.source_kind.is_empty()) {
+            CycleRecords.set_kind(cycle.id, result.source_kind, now)
+        }
+
+        if (result.outcome == "failed") {
+            return self.stage_failed(settings, cycle, number, "migration", {retry: result.retry, code: result.code, message: result.message}, now)
+        }
+
+        if (result.outcome == "blocked") {
+            var ref = SelectionRules.block_ref(cycle.automation_id, cycle.source_commit)
+
+            return self.block(settings, cycle, number, {code: result.code, ref: ref, justification: result.message, evidence: PortRules.evidence(result.report, ref)}, now)
+        }
+
+        CycleRecords.set_stage(cycle.id, number, "validation")
+        log.info(CycleRules.ported_line(cycle.local_date, cycle, result))
+
+        return self.result(CycleOutcome.Ported, cycle.local_date, cycle.id)
+    }
+
+    // The block of a stage (MI-03, MI-04): the block ref (an existing one
+    // counts as created), then the attempt and the cycle closed with the code.
+    block(settings: CycleSettings, cycle: any, number: number, blocked: CycleBlock, now: string): CycleResult {
+        Reservations.create(self.control(settings), blocked.ref, CycleRules.block_content(settings.instance, cycle, blocked.code, blocked.justification, now))
+        CycleRecords.block(cycle.id, number, blocked.code, blocked.justification, blocked.evidence, now)
+        log.warn(CycleRules.blocked_line(cycle.local_date, blocked.code, blocked.ref, blocked.justification))
+
+        return self.result(CycleOutcome.Blocked, cycle.local_date, cycle.id)
+    }
+
+    // A failed stage: the attempt fails with the code; a repeatable failure
+    // holds the cycle for 60 s, a final one or the last ends it failed.
+    stage_failed(settings: CycleSettings, cycle: any, number: number, stage: string, failure: StageFailure, now: string): CycleResult {
+        var date = cycle.local_date
+
+        CycleRecords.close_attempt(cycle.id, number, "failed", failure.code, failure.message, now)
+
+        var failures = CycleRecords.failed_attempts(cycle.id, stage)
+
+        if (!CycleRules.abandons(failure, failures)) {
+            self.hold("cycle ${cycle.id}", now, 60)
+            log.error(CycleRules.stage_failed_line(date, stage, number, failures, failure))
+
+            return self.result(CycleOutcome.Failed, date, cycle.id)
+        }
+
+        CycleRecords.close_failed(cycle.id, CycleRules.failed_justification(stage, failure.code, failure.message), {code: failure.code, stage: stage, attempts: failures}, now)
+        log.error(CycleRules.abandoned_line(date, stage, failure))
+
+        return self.result(CycleOutcome.Abandoned, date, cycle.id)
+    }
+
+    // What the assessment reads from the settings, without any credential.
+    assessment_settings(settings: CycleSettings, cycle: any): AssessmentSettings -> {monorepo_url: settings.monorepo_url, base_branch: settings.base_branch, target_dotnet: cycle.target_framework, target_profile: settings.target_profile, ai: settings.ai, work_dir: CyclePaths.assessment(settings.data_dir, cycle.local_date)}
+
+    target_of(cycle: any): AssessmentTarget -> {cycle_id: cycle.id, automation_id: cycle.automation_id, source_commit: cycle.source_commit}
+
+    // What the port reads from the settings, without any credential.
+    port_settings(settings: CycleSettings, cycle: any): PortSettings -> {base_branch: settings.base_branch, monorepo_url: settings.monorepo_url, target_dotnet: cycle.target_framework, target_profile: settings.target_profile, ai: settings.ai, work_dir: CyclePaths.port(settings.data_dir, cycle.local_date)}
+
+    // The clone of the port of the cycle, with the NAME of the token variable.
+    port_copy(settings: CycleSettings, cycle: any): Repository -> {dir: CyclePaths.port_copy(settings.data_dir, cycle.local_date), credential: settings.credential, timeout: "600s"}
+
+    port_target(cycle: any, number: number): PortTarget -> {cycle_id: cycle.id, attempt: number, automation_id: cycle.automation_id, source_commit: cycle.source_commit}
+
+    // The repositories of the instance (CyclePaths): the control repository of
+    // the ref and the base copy. The fixed timeouts cover a clone of the
+    // monorepo; Samwell has no timeout variable of its own.
+    control(settings: CycleSettings): Repository -> MonorepoCopy.control(CyclePaths.control(settings.data_dir), settings.monorepo_url, settings.credential)
+
+    base(settings: CycleSettings): Repository -> {dir: CyclePaths.base(settings.data_dir), credential: settings.credential, timeout: "600s"}
+
+    // The line of a date due while another cycle of this instance is open,
+    // once per date and process.
+    note_blocked_day(date: string, open_date: string): bool {
+        if (date.is_empty() || date == open_date || CycleMemory.get("noted", "") == date) {
+            return false
+        }
+
+        CycleMemory.set("noted", date)
+        log.info(CycleRules.blocked_day_line(date, open_date))
+
+        return true
+    }
+
+    // --- State of the process ----------------------------------------------------
+
+    reset(): bool {
+        CycleMemory.set("checked", [])
+        CycleMemory.set("hold", null)
+        CycleMemory.set("skipped", "")
+        CycleMemory.set("problem", null)
+        CycleMemory.set("noted", "")
+
+        return true
+    }
+
+    // The open cycles already checked by this process.
+    checked(cycle_id: number): bool -> (CycleMemory.get("checked", []) ?? []).contains(cycle_id)
+
+    mark_checked(cycle_id: number): bool {
+        var checked = (CycleMemory.get("checked", []) ?? []).filter((id) -> id != cycle_id)
+
+        CycleMemory.set("checked", [...checked, cycle_id])
+
+        return true
+    }
+
+    // Holds the key (the date or the open cycle) for some seconds.
+    hold(key: string, now: string, seconds: number): bool {
+        CycleMemory.set("hold", {key: key, until: time.add(now, "${seconds}s")})
+
+        return true
+    }
+
+    is_held(key: string, now: string): bool {
+        var hold = CycleMemory.get("hold", null)
+
+        return hold != null && hold.key == key && time.compare(hold.until, now) > 0
+    }
+
+    result(outcome: CycleOutcome, date: string, cycle: number): CycleResult -> {outcome: outcome, date: date, cycle: cycle, busy: self.busy(outcome)}
+
+    // Pure rule: the outcomes that changed something, after which the loop
+    // does not wait.
+    busy(outcome: CycleOutcome): bool -> match outcome {
+        CycleOutcome.Reserved -> true
+        CycleOutcome.Resumed -> true
+        CycleOutcome.Skipped -> true
+        CycleOutcome.NoCandidate -> true
+        CycleOutcome.Lost -> true
+        CycleOutcome.Assessed -> true
+        CycleOutcome.Ported -> true
+        CycleOutcome.Blocked -> true
+        CycleOutcome.Abandoned -> true
+        CycleOutcome.Idle -> false
+        CycleOutcome.Waiting -> false
+        CycleOutcome.Unreserved -> false
+        CycleOutcome.Failed -> false
+    }
+}
+
+export tool SamwellLoop {
+    // on session_start: validates the configuration (with DRACARYS_MAX_CYCLES
+    // and the platform), prepares the database and returns the start line.
+    start(): string {
+        SamwellConfig.require_valid_with([self.max_cycles_variable()])
+
+        var interrupted = self.prepare()
+
+        return CycleRules.started_line(CycleConfig.read(), interrupted)
+    }
+
+    // The database at startup: the schema, WAL, a clean process state and the
+    // attempts left open by the previous process, closed as interrupted.
+    // Returns how many.
+    prepare(): number {
+        Db.open(Agent.Samwell)
+        Db.enable_wal()
+        Sqlite.execScript(SamwellSchemaSql())
+        self.reset()
+
+        return CycleRecords.interrupt_open(Db.now())
+    }
+
+    reset(): bool -> MigrationCycle.reset()
+
+    // One iteration: a pass of the cycle at the clock's now.
+    iterate(): CycleResult -> MigrationCycle.pass(CycleConfig.read(), Clock.now_utc())
+
+    // Only for tests: the number of iterations after which the loop ends.
+    max_cycles_variable(): Variable -> Config.optional(Config.integer("DRACARYS_MAX_CYCLES", 1), "")
+
+    // DRACARYS_MAX_CYCLES, or 0 (no limit) when it is missing. Validated by start().
+    max_cycles(): number {
+        var text = env("DRACARYS_MAX_CYCLES").trim()
+
+        return if (text.is_empty()) 0 else Config.to_integer(text)
+    }
+
+    is_last(cycles: number, max: number): bool -> max > 0 && cycles >= max
+
+    // The error line of a failure outside the pass. Returns 1.
+    failed(phase: string, message: string): number {
+        log.error(self.failed_line(phase, message))
+
+        return 1
+    }
+
+    failed_line(phase: string, message: string): string -> "samwell ${phase} failed: ${Shell.summary(message)}"
+
+    // The wait of an iteration that changed nothing: 2 s, as in the other loops.
+    wait(report: any): bool {
+        if (!(report?.busy ?? false)) {
+            time.sleep(2s)
+        }
+
+        return true
+    }
+}

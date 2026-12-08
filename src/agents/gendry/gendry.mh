@@ -1,0 +1,60 @@
+// Gendry's loop (F08-E05, F08-T06), the gendry-a and gendry-b services:
+//
+//     mhl run src/agents/gendry/gendry.mh --env-file <empty file> --state-dir <the service's own>
+//
+// - A loop workflow without max and without --resume (plan, "Drogon contínuo",
+//   the same for every long-running agent): the durable state is Gendry's
+//   SQLite (GENDRY_DB) and the reservation refs of the monorepo, and each new
+//   process starts from zero.
+// - on session_start validates the configuration (GendryConfig and the AI
+//   combination, plus DRACARYS_MAX_CYCLES), applies the schema and turns on
+//   WAL. An invalid configuration ends the process with 1. Hooks do not run
+//   under mhl test and Name.run refuses a loop, so the loop is covered by
+//   process tests (gendry/tests/gendry.test.mh).
+// - Each iteration (lib/loop.mh): reaps the worker processes that ended,
+//   renews the reservations of the instance's open attempts every
+//   GENDRY_RESERVATION_TTL/3, processes the due deliveries, and starts worker
+//   processes (gendry/worker.mh, one issue each, at most GENDRY_MAX_CONCURRENT):
+//   first the open attempts of the instance (at startup, all of them), then the
+//   open issues with dracarys:fix, unless a credential failure stopped the
+//   intake (F08-T05). A failing phase is an error line and the loop goes on;
+//   it waits 2 s when the iteration had nothing new.
+// - Logs, as in Drogon's loop: plain lines on stdout and stderr, each with the
+//   issue it is about (lib/loop.mh lists them); each worker's lines go to
+//   DRACARYS_DATA_DIR/gendry/logs/<n>.log. The observability of Phase 12
+//   (events and status) is deferred.
+// - DRACARYS_MAX_CYCLES (tests only) ends the run with break after that many
+//   iterations. The break is also what keeps lint from warning that a loop
+//   without max has no way to stop.
+import {GendryLoop} from "lib/loop.mh"
+
+/// Gendry: prepares fixes of failed automations with AI for human review, one
+/// worker process per fix issue, and hands each validated fix to the
+/// Three-Eyed Raven. It never opens pull requests.
+loop workflow Gendry {
+    mem cycles = 0
+
+    on session_start {
+        log.info(GendryLoop.start())
+    }
+
+    step Iterate {
+        self.cycles = cycles + 1
+
+        var report = null
+
+        try {
+            report = GendryLoop.iterate(cycles)
+        } catch (e) {
+            GendryLoop.failed("iteration", "${e}")
+        }
+
+        if (GendryLoop.is_last(cycles, GendryLoop.max_cycles())) {
+            break "DRACARYS_MAX_CYCLES reached"
+        }
+
+        GendryLoop.wait(report)
+
+        complete()
+    }
+}

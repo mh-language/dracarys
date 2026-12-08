@@ -2,13 +2,115 @@
 // in .mhl/test-tmp/git, deleted at the end of each case. No real remote and no
 // credential vault: the origin is a local path, and the helper is exercised
 // with `git credential fill`, which only reads.
+//
+// The guard (incident of 2026-12-07): .mhl/test-tmp is inside the project's work
+// tree. The ceiling cases build their own OUTER repository in
+// .mhl/test-tmp/git-ceiling, with a broken copy inside it, and check that no Git
+// operation on the copy reaches the outer repository; a missing guard would stop
+// at that outer repository, never at the project's.
 import {Git} from "../git.mh"
 import {Shell} from "../shell.mh"
 import {TestSupport} from "../../tests/support.mh"
 
 tool GitFixture {
-    // git with an identity and without signing or hooks, to build the test repositories.
-    git(args: string[], cwd: string): string -> Shell.must_run(["git", "-c", "user.name=dracarys-test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], {cwd: cwd}).stdout.trim()
+    // git with an identity and without signing or hooks, to build the test
+    // repositories. It also runs with Git's guard.
+    git(args: string[], cwd: string): string -> Shell.must_run(["git", "-c", "user.name=dracarys-test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], Git.shell_options({dir: cwd}, cwd)).stdout.trim()
+
+    // An OUTER repository of the test (never the project's), with a commit and a
+    // remote URL, holding the copy inner (a repository of its own, with a
+    // commit) and the bare repository control.git.
+    nested(root: string): any {
+        var outer = fs.join(root, "outer")
+        var inner = fs.join(outer, "inner")
+
+        self.git(["init", "--quiet", "-b", "main", "outer"], root)
+        self.git(["config", "remote.origin.url", "https://outer.invalid/outer.git"], outer)
+        self.git(["commit", "--quiet", "--allow-empty", "-m", "outer"], outer)
+        self.git(["init", "--quiet", "-b", "main", "inner"], outer)
+        self.git(["commit", "--quiet", "--allow-empty", "-m", "inner"], inner)
+        self.git(["init", "--quiet", "--bare", "-b", "main", "control.git"], outer)
+
+        return {outer: outer, inner: inner, control: fs.join(outer, "control.git")}
+    }
+
+    // What a command could change in the outer repository: its config file, its
+    // refs, HEAD and the entries of its git directory.
+    snapshot(outer: string): any {
+        var git_dir = fs.join(outer, ".git")
+
+        return {config: fs.read(fs.join(git_dir, "config")), refs: self.git(["for-each-ref", "--format=%(refname) %(objectname)"], outer), head: self.git(["rev-parse", "HEAD"], outer), entries: dir.list(git_dir)}
+    }
+
+    // Runs one Git operation on the repository and returns its error message,
+    // or "succeeded". scratch is a directory for the files of archive and
+    // materialize.
+    attempt(repo: any, sha: string, operation: string, scratch: string): string {
+        var message = "succeeded"
+
+        try {
+            if (operation == "config") {
+                Git.must_run_local(repo, ["config", "remote.origin.url", "https://changed.invalid/x.git"], "config")
+            } else if (operation == "sha") {
+                Git.sha(repo, "HEAD")
+            } else if (operation == "update_ref") {
+                Git.update_ref(repo, "refs/dracarys/available", sha)
+            } else if (operation == "reset_branch") {
+                Git.reset_branch(repo, "main", sha)
+            } else if (operation == "stage_all") {
+                Git.stage_all(repo)
+            } else if (operation == "commit_staged") {
+                Git.commit_staged(repo, "Gendry", "gendry@dracarys.localhost", "changed")
+            } else if (operation == "commit_empty_tree") {
+                Git.commit_empty_tree(repo, "changed")
+            } else if (operation == "fetch") {
+                Git.fetch(repo)
+            } else if (operation == "pull") {
+                Git.pull(repo)
+            } else if (operation == "fetch_ref") {
+                Git.fetch_ref(repo, "refs/heads/main", "refs/dracarys/fetched")
+            } else if (operation == "push") {
+                Git.push(repo, "${sha}:refs/heads/changed", {})
+            } else if (operation == "remote_ref") {
+                Git.remote_ref(repo, "refs/heads/main")
+            } else if (operation == "remote_sha") {
+                Git.remote_sha(repo, "main")
+            } else if (operation == "archive") {
+                Git.archive(repo, sha, fs.join(scratch, "archive.tar"))
+            } else if (operation == "materialize") {
+                Git.materialize(repo, sha, fs.join(scratch, "materialized"))
+            } else if (operation == "entries") {
+                Git.entries(repo, sha, ["README.md"])
+            } else if (operation == "blob") {
+                Git.blob(repo, sha, "README.md")
+            } else if (operation == "commit_message") {
+                Git.commit_message(repo, sha)
+            } else if (operation == "last_change") {
+                Git.last_change(repo, sha, "README.md")
+            } else {
+                fail("unknown operation ${operation}")
+            }
+        } catch (e) {
+            message = "${e}"
+        }
+
+        return message
+    }
+
+    every_operation(): string[] -> ["config", "sha", "update_ref", "reset_branch", "stage_all", "commit_staged", "commit_empty_tree", "fetch", "pull", "fetch_ref", "push", "remote_ref", "remote_sha", "archive", "materialize", "entries", "blob", "commit_message", "last_change"]
+
+    // The operations that did not fail as git does outside a repository, as
+    // "<operation>: <message>". Expected: [].
+    unexpected(repo: any, sha: string, operations: string[], scratch: string): string[] {
+        var outcomes = operations.map((operation) -> {operation: operation, message: self.attempt(repo, sha, operation, scratch)})
+
+        return outcomes.filter((outcome) -> !self.is_outside_a_repository(outcome.message)).map((outcome) -> "${outcome.operation}: ${outcome.message}")
+    }
+
+    // The failure of git when no repository is found: "not a git repository",
+    // "not in a git directory" (git config), or "origin" read as a path that
+    // does not appear to be a git repository (ls-remote).
+    is_outside_a_repository(message: string): bool -> message.starts_with("GIT_PERMANENT") && (message.contains("not a git repository") || message.contains("not in a git directory") || message.contains("does not appear to be a git repository"))
 
     // Creates origin.git (bare, branch main) with a commit of an automation.
     // Returns the origin's path.
@@ -162,6 +264,92 @@ test git {
         TestSupport.discard("git")
     }
 
+    describe commit_of_the_empty_tree_travels_with_its_message {
+        var root = TestSupport.temp_dir("git")
+        var origin = GitFixture.origin(root)
+        var writer = {dir: fs.join(root, "writer")}
+        var reader = {dir: fs.join(root, "reader")}
+        var ref = "refs/dracarys/reservations/issue-7"
+        var local = "refs/dracarys/fetched/dracarys/reservations/issue-7"
+
+        Git.clone(writer, origin, "main")
+        Git.clone(reader, origin, "main")
+
+        var sha = Git.commit_empty_tree(writer, "{\"instance\":\"gendry-a\"}")
+
+        is_true(sha.matches("[0-9a-f]{40}"))
+        are_equal(GitFixture.git(["rev-parse", "${sha}^{tree}"], writer.dir), "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+        are_equal(GitFixture.git(["rev-list", "--parents", "-n", "1", sha], writer.dir), sha)
+        are_equal(Git.commit_message(writer, sha), "{\"instance\":\"gendry-a\"}")
+        are_equal(Git.fetch_ref(reader, ref, local), "")
+
+        is_true(Git.push(writer, "${sha}:${ref}", {lease: "${ref}:"}).accepted)
+        are_equal(Git.fetch_ref(reader, ref, local), sha)
+        are_equal(Git.sha(reader, local), sha)
+        are_equal(Git.commit_message(reader, sha), "{\"instance\":\"gendry-a\"}")
+        is_false(fs.exists(fs.join(reader.dir, ".git", "FETCH_HEAD")))
+
+        var replacement = Git.commit_empty_tree(writer, "{\"instance\":\"gendry-b\"}")
+
+        is_true(Git.push(writer, "${replacement}:${ref}", {lease: "${ref}:${sha}"}).accepted)
+        are_equal(Git.fetch_ref(reader, ref, local), replacement)
+        are_equal(Git.commit_message(reader, replacement), "{\"instance\":\"gendry-b\"}")
+
+        TestSupport.discard("git")
+    }
+
+    describe fetch_ref_failures_are_classified_and_refs_checked {
+        var root = TestSupport.temp_dir("git")
+        var origin = GitFixture.origin(root)
+        var repo = {dir: fs.join(root, "clone")}
+
+        Git.clone(repo, origin, "main")
+
+        var missing_remote = ""
+
+        try {
+            Git.fetch_ref({dir: fs.join(root, "seed")}, "refs/dracarys/x", "refs/dracarys/fetched/x")
+        } catch (e) {
+            missing_remote = "${e}"
+        }
+
+        is_true(missing_remote.starts_with("GIT_PERMANENT: git fetch failed (exit 128)"))
+
+        var outside = ""
+
+        try {
+            Git.fetch_ref(repo, "refs/dracarys/x", "dracarys/x")
+        } catch (e) {
+            outside = "${e}"
+        }
+
+        is_true(outside.contains("GIT_PERMANENT: ref outside refs/"))
+
+        var option = ""
+
+        try {
+            Git.fetch_ref(repo, "--all", "refs/dracarys/fetched/x")
+        } catch (e) {
+            option = "${e}"
+        }
+
+        is_true(option.contains("GIT_PERMANENT: invalid ref"))
+
+        var message = ""
+
+        try {
+            Git.commit_message(repo, "HEAD")
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.contains("40-character SHA expected"))
+        is_true(Git.is_missing_remote_ref("fatal: couldn't find remote ref refs/dracarys/x"))
+        is_false(Git.is_missing_remote_ref("fatal: repository 'x' not found"))
+
+        TestSupport.discard("git")
+    }
+
     describe failures_come_out_classified {
         var root = TestSupport.temp_dir("git")
         var origin = GitFixture.origin(root)
@@ -303,9 +491,79 @@ test git {
     describe remote_commands_keep_only_the_repository_credential {
         var repo = {dir: "/tmp/clone", credential: "RAVEN_GITHUB_TOKEN", timeout: "30s"}
 
-        are_equal(Git.remote_options(repo, "/tmp/clone"), {cwd: "/tmp/clone", timeout: "30s", timeout_variable: "", env_keep: ["RAVEN_GITHUB_TOKEN"]})
+        are_equal(Git.remote_options(repo, "/tmp/clone"), {cwd: "/tmp/clone", timeout: "30s", timeout_variable: "", env: {GIT_CEILING_DIRECTORIES: "/tmp"}, env_keep: ["RAVEN_GITHUB_TOKEN"]})
         are_equal(Git.remote_options({dir: "."}, "").env_keep, [])
-        are_equal(Git.shell_options(repo, "/tmp/clone"), {cwd: "/tmp/clone", timeout: "30s", timeout_variable: ""})
+        are_equal(Git.shell_options(repo, "/tmp/clone"), {cwd: "/tmp/clone", timeout: "30s", timeout_variable: "", env: {GIT_CEILING_DIRECTORIES: "/tmp"}})
+        are_equal(Git.shell_options(repo, ""), {timeout: "30s", timeout_variable: ""})
+    }
+
+    describe the_ceiling_is_the_absolute_parent_of_the_directory {
+        are_equal(Git.ceiling("/data/monorepo"), "/data")
+        are_equal(Git.ceiling("/data/monorepo/"), "/data")
+        are_equal(Git.ceiling("/data/./monorepo"), "/data")
+        are_equal(Git.ceiling("monorepo"), os.cwd())
+        are_equal(Git.ceiling("/"), "/")
+    }
+
+    describe a_copy_without_head_never_leads_git_to_the_repository_around_it {
+        var root = TestSupport.temp_dir("git-ceiling")
+        var nested = GitFixture.nested(root)
+        var before = GitFixture.snapshot(nested.outer)
+
+        fs.delete(fs.join(nested.inner, ".git", "HEAD"))
+
+        // The hazard is real: without the guard, git finds the outer repository
+        // (read only here).
+        var unguarded = Shell.try_run(Git.local_argv(["rev-parse", "--show-toplevel"]), {cwd: nested.inner})
+
+        are_equal(unguarded.exit_code, 0)
+        are_equal(unguarded.stdout.trim(), GitFixture.git(["rev-parse", "--show-toplevel"], nested.outer))
+
+        var unexpected = GitFixture.unexpected({dir: nested.inner, credential: "", timeout: "30s"}, before.head, GitFixture.every_operation(), root)
+
+        are_equal(unexpected, [])
+        are_equal(GitFixture.snapshot(nested.outer), before)
+        are_equal(GitFixture.git(["config", "--get", "remote.origin.url"], nested.outer), "https://outer.invalid/outer.git")
+
+        TestSupport.discard("git-ceiling")
+    }
+
+    describe a_bare_repository_is_found_in_its_directory_and_never_above_it {
+        var root = TestSupport.temp_dir("git-ceiling")
+        var nested = GitFixture.nested(root)
+        var before = GitFixture.snapshot(nested.outer)
+        var control = {dir: nested.control, timeout: "30s"}
+
+        // The guard still lets git see a bare repository in the directory itself.
+        Git.must_run_local(control, ["config", "remote.origin.url", "https://control.invalid/x.git"], "config")
+        are_equal(GitFixture.git(["config", "--get", "remote.origin.url"], nested.control), "https://control.invalid/x.git")
+
+        fs.delete(fs.join(nested.control, "HEAD"))
+
+        are_equal(GitFixture.unexpected(control, before.head, ["config", "sha", "update_ref", "commit_empty_tree", "fetch_ref", "push"], root), [])
+        are_equal(GitFixture.snapshot(nested.outer), before)
+
+        TestSupport.discard("git-ceiling")
+    }
+
+    describe the_guard_holds_through_a_link_above_the_copy {
+        // As macOS /var -> /private/var: the directory is reached through a
+        // link, and git resolves the link of the ceiling.
+        var root = TestSupport.temp_dir("git-ceiling")
+        var nested = GitFixture.nested(root)
+        var before = GitFixture.snapshot(nested.outer)
+        var link = fs.join(root, "link")
+
+        Shell.must_run(["ln", "-s", nested.outer, link], {timeout: "10s"})
+        fs.delete(fs.join(nested.inner, ".git", "HEAD"))
+
+        var repo = {dir: fs.join(link, "inner"), timeout: "30s"}
+
+        are_equal(Git.ceiling(repo.dir), link)
+        are_equal(GitFixture.unexpected(repo, before.head, ["config", "sha", "update_ref", "reset_branch", "commit_empty_tree", "fetch"], root), [])
+        are_equal(GitFixture.snapshot(nested.outer), before)
+
+        TestSupport.discard("git-ceiling")
     }
 
     describe the_helper_only_gets_the_credential_on_a_remote_command {
@@ -378,6 +636,181 @@ test git {
         is_false(fs.exists("${target}.tar"))
 
         TestSupport.discard("git")
+    }
+
+    describe reset_branch_discards_changes_and_untracked_files {
+        var root = TestSupport.temp_dir("git")
+        var origin = GitFixture.origin(root)
+        var repo = {dir: fs.join(root, "clone")}
+        var base = Git.clone(repo, origin, "main")
+        var program = fs.join(repo.dir, "automations", "extract-orders", "Program.cs")
+
+        fs.write(program, "changed\n")
+        fs.write(fs.join(repo.dir, "automations", "extract-orders", "obj", "x.txt"), "build\n")
+
+        is_true(Git.reset_branch(repo, "fix/42-extract-orders", base))
+        are_equal(fs.read(program), "Console.WriteLine(\"ok\");\n")
+        is_false(fs.exists(fs.join(repo.dir, "automations", "extract-orders", "obj")))
+        are_equal(GitFixture.git(["rev-parse", "--abbrev-ref", "HEAD"], repo.dir), "fix/42-extract-orders")
+        are_equal(Git.sha(repo, "HEAD"), base)
+
+        TestSupport.discard("git")
+    }
+
+    describe stage_commit_archive_and_push_a_change {
+        var root = TestSupport.temp_dir("git")
+        var origin = GitFixture.origin(root)
+        var repo = {dir: fs.join(root, "clone")}
+        var base = Git.clone(repo, origin, "main")
+
+        Git.reset_branch(repo, "fix/42-extract-orders", base)
+
+        are_equal(Git.stage_all(repo), [])
+
+        fs.write(fs.join(repo.dir, "automations", "extract-orders", "Program.cs"), "Console.WriteLine(\"fixed\");\n")
+        fs.write(fs.join(repo.dir, "automations", "extract-orders", "Seletor çã.cs"), "// new\n")
+
+        are_equal(Git.stage_all(repo), ["automations/extract-orders/Program.cs", "automations/extract-orders/Seletor çã.cs"])
+
+        var sha = Git.commit_staged(repo, "Gendry", "gendry@dracarys.localhost", "Fix #42 (extract-orders): selector")
+
+        are_not_equal(sha, base)
+        are_equal(Git.commit_message(repo, sha), "Fix #42 (extract-orders): selector")
+        are_equal(GitFixture.git(["log", "-1", "--format=%an <%ae>", sha], repo.dir), "Gendry <gendry@dracarys.localhost>")
+
+        var file = fs.join(root, "candidate.tar")
+        var target = fs.join(root, "extracted")
+
+        is_true(Git.archive(repo, sha, file))
+        dir.create(target)
+        Shell.must_run(["tar", "-x", "-f", file, "-C", target], {timeout: "60s"})
+        are_equal(fs.read(fs.join(target, "automations", "extract-orders", "Program.cs")), "Console.WriteLine(\"fixed\");\n")
+
+        are_equal(Git.remote_ref(repo, "refs/heads/fix/42-extract-orders"), "")
+        are_equal(Git.remote_ref(repo, "refs/heads/main"), base)
+        is_true(Git.push(repo, "${sha}:refs/heads/fix/42-extract-orders", {lease: "refs/heads/fix/42-extract-orders:"}).accepted)
+        are_equal(Git.remote_ref(repo, "refs/heads/fix/42-extract-orders"), sha)
+
+        TestSupport.discard("git")
+    }
+
+    describe hash_object_gives_the_blob_sha_of_a_file {
+        var root = TestSupport.temp_dir("git")
+        var file = fs.join(root, "body.txt")
+
+        fs.write(file, "")
+        are_equal(Git.hash_object(file), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+
+        fs.write(file, "hello\n")
+        are_equal(Git.hash_object(file), "ce013625030ba8dba906f756967f9e9ca394464a")
+
+        var messages = []
+
+        for (var path in ["", "-x", fs.join(root, "missing.txt")]) {
+            try {
+                Git.hash_object(path)
+                messages += ["none"]
+            } catch (e) {
+                messages += ["${e}".split(":")[0]]
+            }
+        }
+
+        are_equal(messages, ["GIT_PERMANENT", "GIT_PERMANENT", "GIT_PERMANENT"])
+
+        TestSupport.discard("git")
+    }
+
+    // F09-T03: the source commit of Samwell's selection.
+    describe last_change_is_the_last_commit_of_the_first_parents_that_changed_the_path {
+        var root = TestSupport.temp_dir("git")
+        var seed = fs.join(root, "seed")
+        var repo = {dir: fs.join(root, "clone")}
+
+        GitFixture.origin(root)
+
+        var initial = GitFixture.git(["rev-parse", "HEAD"], seed)
+        var outside = GitFixture.commit(root, "profiles/linux.json", "{}\n")
+
+        // A commit outside the folder is not a change of the folder.
+        Git.clone(repo, fs.join(root, "origin.git"), "main")
+        are_equal(Git.last_change(repo, outside, "automations/extract-orders"), initial)
+        are_equal(Git.last_change(repo, outside, "profiles"), outside)
+        are_equal(Git.last_change(repo, initial, "profiles"), "")
+
+        // A commit inside the folder becomes the last change; the older commit still answers for itself.
+        var inside = GitFixture.commit(root, "automations/extract-orders/Program.cs", "Console.WriteLine(\"changed\");\n")
+
+        Git.fetch(repo)
+        are_equal(Git.last_change(repo, inside, "automations/extract-orders"), inside)
+        are_equal(Git.last_change(repo, inside, "automations/extract-orders/dracarys.json"), initial)
+        are_equal(Git.last_change(repo, outside, "automations/extract-orders"), initial)
+
+        // A merge brings the change of a side branch while main changed only
+        // another folder: the folder of the merge is the side's, so git log
+        // without --first-parent would answer the side commit. By first
+        // parents, the merge is the last change.
+        GitFixture.git(["checkout", "--quiet", "-b", "side", inside], seed)
+        fs.write(fs.join(seed, "automations", "extract-orders", "Side.cs"), "// side\n")
+        GitFixture.git(["add", "."], seed)
+        GitFixture.git(["commit", "--quiet", "-m", "side change"], seed)
+
+        var side = GitFixture.git(["rev-parse", "HEAD"], seed)
+
+        GitFixture.git(["checkout", "--quiet", "main"], seed)
+        fs.write(fs.join(seed, "profiles", "linux.json"), "{\"os\": \"linux\"}\n")
+        GitFixture.git(["add", "."], seed)
+        GitFixture.git(["commit", "--quiet", "-m", "main change outside the folder"], seed)
+        GitFixture.git(["merge", "--quiet", "--no-ff", "-m", "merge side", "side"], seed)
+
+        var merge = GitFixture.git(["rev-parse", "HEAD"], seed)
+
+        GitFixture.git(["push", "--quiet", fs.join(root, "origin.git"), "main"], seed)
+        Git.fetch(repo)
+        are_not_equal(merge, side)
+        are_equal(GitFixture.git(["log", "-1", "--format=%H", merge, "--", "automations/extract-orders"], seed), side)
+        are_equal(Git.last_change(repo, merge, "automations/extract-orders"), merge)
+
+        // The path is literal: a pattern matches no folder.
+        are_equal(Git.last_change(repo, merge, "automations/extract-*"), "")
+        are_equal(Git.last_change(repo, merge, "automations/missing"), "")
+
+        var messages = []
+
+        for (var path in ["", "-x", "/etc", "a/../b"]) {
+            try {
+                Git.last_change(repo, merge, path)
+            } catch (e) {
+                messages += ["${e}".contains("GIT_PERMANENT: invalid path in the commit")]
+            }
+        }
+
+        try {
+            Git.last_change(repo, "HEAD", "automations")
+        } catch (e) {
+            messages += ["${e}".contains("GIT_PERMANENT: 40-character SHA expected")]
+        }
+
+        are_equal(messages, [true, true, true, true, true])
+
+        TestSupport.discard("git")
+    }
+
+    describe remote_ref_and_archive_refuse_bad_arguments {
+        var messages = []
+
+        try {
+            Git.remote_ref({dir: "."}, "heads/main")
+        } catch (e) {
+            messages += ["${e}"]
+        }
+
+        try {
+            Git.archive({dir: "."}, "0123456789012345678901234567890123456789", "-o")
+        } catch (e) {
+            messages += ["${e}"]
+        }
+
+        are_equal(messages, ["GIT_PERMANENT: ref outside refs/: heads/main", "GIT_PERMANENT: invalid archive file"])
     }
 
     describe paths_of_a_commit_never_become_options_nor_leave_the_tree {

@@ -1,0 +1,300 @@
+// Process tests of Gendry's fix flow (F08-T04, F08-T05): runs of
+// tests/fixtures/gendry-fix.mh with Gendry's environment against the
+// FakeGitHub, the Dracarys API over Drogon's test database and
+// raven/a2a-gendry, each started from the local build (FixWorld). The AI is the
+// test command of tests/gendry-support.mh and dotnet is a fake; no .NET 8
+// runtime is needed. Drogon is played by the test: it ends the validation
+// command in its database (FixWorld.complete_validation).
+//
+// Each describe starts and stops its own servers, so the FakeGitHub numbers
+// its issues from #42 again.
+import {Db, Agent} from "../../common/db.mh"
+import {Shell} from "../../common/shell.mh"
+import {Reservations} from "../../common/reservations.mh"
+import {FixRecords} from "../lib/fix-records.mh"
+import {FixPaths} from "../lib/fix-work.mh"
+import {FixScripts, FixWorld} from "../../tests/gendry-support.mh"
+import {Schemas} from "../../tests/schemas.mh"
+import {TestSupport} from "../../tests/support.mh"
+
+tool FixProcessFixture {
+    // The origin, the scripts and the servers over a new temporary directory.
+    start(name: string): any {
+        var root = TestSupport.temp_dir(name)
+        var bare = FixScripts.origin(root)
+        var script = FixScripts.ai_script(root)
+        var dotnet = FixScripts.dotnet(root)
+
+        FixWorld.start(root)
+        Schemas.recreate(Agent.Gendry)
+
+        return {root: root, bare: bare, script: script, dotnet: dotnet, data: fs.join(root, "data"), state: fs.join(root, "state"), environment: FixWorld.environment(root, script, "gendry-a")}
+    }
+
+    stop(name: string): bool {
+        FixWorld.stop(fs.join(os.cwd(), ".mhl", "test-tmp", name))
+
+        return true
+    }
+
+    // One pass over the issue; the waits are the pass's seconds.
+    pass(world: any, issue: number, validation_wait: number, answer_wait: number): any {
+        var run = FixWorld.run_fixture(world.environment, {action: "process", issue: issue, dotnet: world.dotnet, validation_wait: validation_wait, answer_wait: answer_wait}, world.state)
+
+        Db.open_test(Agent.Gendry)
+
+        return run
+    }
+
+    // [outcome, attempt, code, stop] of the pass, or its output when it printed no result.
+    view(run: any): any -> if (run.result == null) ["no result", run.exit_code, run.stdout, run.stderr] else [run.result.outcome, run.result.attempt, run.result.code, run.result.stop]
+
+    // The reservation of the issue on the origin, or null.
+    reservation(world: any, number: number): any {
+        var ref = "refs/dracarys/reservations/issue-${number}"
+
+        if (FixScripts.ref(world.bare, ref).is_empty()) {
+            return null
+        }
+
+        return Reservations.parse_message(FixScripts.git(["log", "-1", "--format=%B", ref], world.bare))
+    }
+
+    // The comments of the issue with the marker.
+    marked(number: number, marker: string): number -> FixWorld.comments(number).filter((body) -> body.contains(marker)).size()
+
+    // The issue's open state on GitHub without the labels of other agents.
+    gendry_labels(number: number): string[] -> FixWorld.labels(number).filter((label) -> label != "dracarys:fix")
+}
+
+test gendry_fix_process {
+    describe a_fix_goes_from_the_issue_to_the_pull_request_in_review {
+        var reason = FixWorld.unavailable()
+
+        if (!reason.is_empty()) {
+            incomplete(reason)
+        } else {
+            try {
+                var world = FixProcessFixture.start("gendry-process-review")
+                var execution = "cd1d4754-e57a-4162-8f4a-d9ab2df7f107"
+                var number = FixWorld.create_issue("extract-orders fails with ELEMENT_NOT_FOUND", FixScripts.body("extract-orders", execution))
+
+                fs.write(fs.join(world.root, "ai.snapshot"), "${FixWorld.github_url()}/_control/state")
+
+                // The first pass ends waiting for Drogon's validation.
+                var first = FixProcessFixture.pass(world, number, 0, 0)
+                var waiting = FixRecords.attempt(number, 1)
+
+                are_equal(number, 42)
+                are_equal(FixProcessFixture.view(first), ["Waiting", 1, "", false])
+                are_equal([waiting.stage, waiting.instance, waiting.branch, waiting.ai_provider], ["validation", "gendry-a", "fix/42-extract-orders", "test"])
+                are_equal(FixProcessFixture.gendry_labels(number), ["dracarys:in-progress"])
+                are_equal(FixProcessFixture.reservation(world, number).instance, "gendry-a")
+                are_equal(FixProcessFixture.reservation(world, number).state, "in_progress")
+
+                // dracarys:in-progress was on before the AI's edit (CO-07), and
+                // the AI ran in the copy without any token.
+                var at_ai = json.parse(fs.read(fs.join(world.root, "state-at-ai.json"))).repositories.find((item) -> item.full_name == "owner/monorepo")
+                var issue_at_ai = at_ai.issues.find((item) -> item.number == number)
+
+                includes(issue_at_ai.labels.map((label) -> if (is_string(label)) label else label.name), "dracarys:in-progress")
+                are_equal(FixScripts.lines(fs.join(world.root, "ai.env")), [])
+                are_equal(FixScripts.lines(fs.join(world.root, "ai.cwd")), [Shell.must_run(["pwd", "-P"], {cwd: FixPaths.work(world.data, number), timeout: "10s"}).stdout.trim()])
+
+                // The API created Drogon's validation command for the candidate.
+                var commands = FixWorld.commands()
+
+                are_equal(commands.map((row) -> [row.candidate_version_id, row.profile_id, row.issue_number, row.idempotency_key, row.status]), [["candidate-42-01", "linux-dotnet8-x64", 42, "candidate-42-01-v1", "pending"]])
+                are_equal(commands[0].parameters, {layout: "changed", reference_date: "2026-12-03"})
+                is_true(fs.exists(fs.join(world.data, "candidates", "candidate-42-01.tar")))
+
+                // Drogon validates; the next pass publishes and the Raven opens the PR.
+                are_equal(FixWorld.complete_validation("candidate-42-01", "succeeded", "2 orders extracted under changed-layout"), 1)
+
+                var second = FixProcessFixture.pass(world, number, 0, 30)
+                var attempt = FixRecords.attempt(number, 1)
+                var candidate = FixRecords.candidate(number, 1)
+                var handoff = FixRecords.handoff(attempt.details.notification_id)
+                var repository = FixWorld.repository()
+                var pull = repository.pulls.find((item) -> item.number == 100)
+
+                are_equal(FixProcessFixture.view(second), ["InReview", 1, "", false])
+                are_equal(FixProcessFixture.gendry_labels(number), ["dracarys:in-review"])
+                are_equal(FixProcessFixture.reservation(world, number), {instance: "gendry-a", reserved_at: FixProcessFixture.reservation(world, number).reserved_at, renewed_at: FixProcessFixture.reservation(world, number).renewed_at, state: "in_review", pr: 100})
+                are_equal(repository.refs.get("refs/heads/fix/42-extract-orders", ""), candidate.commit_sha)
+                not_null(pull)
+                are_equal([attempt.stage, attempt.outcome, attempt.details.closing, attempt.details.pr_number], ["closing", "handed_off", "in_review", 100])
+                are_equal([handoff.status, handoff.pr_number, handoff.validated_commit], ["opened", 100, candidate.commit_sha])
+                are_equal([FixRecords.validation("candidate-42-01-v1").status, FixRecords.issue(number).state], ["succeeded", "in_review"])
+                are_equal(FixWorld.comments(number), [])
+
+                // An issue in review is skipped by the next pass.
+                var third = FixProcessFixture.pass(world, number, 0, 0)
+
+                are_equal(FixProcessFixture.view(third), ["Skipped", 0, "", false])
+                are_equal(FixRecords.attempts(number).size(), 1)
+
+                // No token in the output, the run state or the copies' git configuration.
+                var configs = [fs.join(FixPaths.work(world.data, number), ".git", "config"), fs.join(FixPaths.issue_control(world.data, number), "config"), fs.join(FixPaths.base(world.data), ".git", "config")]
+                var texts = {first: "${first.stdout}${first.stderr}", second: "${second.stdout}${second.stderr}", third: "${third.stdout}${third.stderr}", configs: configs.map((file) -> fs.read(file)).join("\n")}
+
+                are_equal(TestSupport.occurrences([FixWorld.gendry_token(), FixWorld.serve_token()], texts, world.state), [])
+            } catch (e) {
+                // An error stops the servers and fails this describe only.
+                are_equal("${e}", "")
+            } finally {
+                FixProcessFixture.stop("gendry-process-review")
+            }
+
+            TestSupport.discard("gendry-process-review")
+        }
+    }
+
+    describe the_entry_follows_the_order_of_45_and_comments_once_per_body_version {
+        var reason = FixWorld.unavailable()
+
+        if (!reason.is_empty()) {
+            incomplete(reason)
+        } else {
+            try {
+                var world = FixProcessFixture.start("gendry-process-entry")
+
+                // An automation the instance does not enable: ignored, untouched (CO-04).
+                var other = FixWorld.create_issue("extract-orders-audit fails", FixScripts.body("extract-orders-audit", "0193f1a2-0000-7000-8000-00000000000a"))
+                var ignored = FixProcessFixture.pass(world, other, 0, 0)
+
+                are_equal(FixProcessFixture.view(ignored), ["Ignored", 0, "", false])
+                are_equal([FixProcessFixture.gendry_labels(other), FixWorld.comments(other), FixProcessFixture.reservation(world, other)], [[], [], null])
+                are_equal([FixRecords.issue(other).state, FixRecords.attempts(other)], ["ignored", []])
+
+                // A field missing on an enabled automation: one comment per body version.
+                var missing = FixWorld.create_issue("extract-orders fails", FixScripts.body("extract-orders", ""))
+                var once = FixProcessFixture.pass(world, missing, 0, 0)
+                var twice = FixProcessFixture.pass(world, missing, 0, 0)
+                var first_version = FixRecords.issue(missing).body_version
+
+                are_equal(FixProcessFixture.view(once), ["InsufficientData", 0, "FIELD_MISSING:execution_id", false])
+                are_equal(FixProcessFixture.view(twice), ["InsufficientData", 0, "FIELD_MISSING:execution_id", false])
+                are_equal(FixWorld.comments(missing).size(), 1)
+                are_equal(FixProcessFixture.marked(missing, "<!-- dracarys:insufficient-data body-version=${first_version} -->"), 1)
+                are_equal([FixProcessFixture.gendry_labels(missing), FixProcessFixture.reservation(world, missing), FixRecords.attempts(missing)], [[], null, []])
+                is_false(dir.exists(FixPaths.work(world.data, missing)))
+
+                // The body changes: read again, and one more comment.
+                is_true(FixWorld.edit_issue(missing, "${FixScripts.body("extract-orders", "")}\n\nThe execution id is unknown."))
+
+                var edited = FixProcessFixture.pass(world, missing, 0, 0)
+                var second_version = FixRecords.issue(missing).body_version
+
+                are_equal(FixProcessFixture.view(edited), ["InsufficientData", 0, "FIELD_MISSING:execution_id", false])
+                are_not_equal(second_version, first_version)
+                are_equal(FixWorld.comments(missing).size(), 2)
+                are_equal(FixProcessFixture.marked(missing, "body-version=${second_version} -->"), 1)
+
+                // An automation outside the catalog is insufficient data before
+                // the check of enabled automations (#45).
+                var unknown = FixWorld.create_issue("inventory-sync fails", FixScripts.body("inventory-sync", "0193f1a2-0000-7000-8000-00000000000b"))
+                var refused = FixProcessFixture.pass(world, unknown, 0, 0)
+
+                are_equal(FixProcessFixture.view(refused), ["InsufficientData", 0, "AUTOMATION_UNKNOWN", false])
+                are_equal([FixWorld.comments(unknown).size(), FixProcessFixture.gendry_labels(unknown), FixProcessFixture.reservation(world, unknown)], [1, [], null])
+                are_equal([FixRecords.issue(unknown).state, FixRecords.issue(unknown).problem], ["insufficient_data", "AUTOMATION_UNKNOWN"])
+                are_equal(FixScripts.lines(fs.join(world.root, "ai.calls")), [])
+            } catch (e) {
+                // An error stops the servers and fails this describe only.
+                are_equal("${e}", "")
+            } finally {
+                FixProcessFixture.stop("gendry-process-entry")
+            }
+
+            TestSupport.discard("gendry-process-entry")
+        }
+    }
+
+    describe failures_release_the_issue_or_fail_the_fix_by_the_policy {
+        var reason = FixWorld.unavailable()
+
+        if (!reason.is_empty()) {
+            incomplete(reason)
+        } else {
+            try {
+                var world = FixProcessFixture.start("gendry-process-failures")
+
+                // The AI's credential: one attempt, the issue released, the instance stops.
+                FixScripts.ai_mode(world.root, "auth")
+
+                var credential = FixWorld.create_issue("extract-orders fails", FixScripts.body("extract-orders", "0193f1a2-0000-7000-8000-00000000000c"))
+                var released = FixProcessFixture.pass(world, credential, 0, 0)
+
+                are_equal(FixProcessFixture.view(released), ["Released", 1, "AI_AUTH_FAILED", true])
+                are_equal([FixProcessFixture.gendry_labels(credential), FixWorld.comments(credential), FixProcessFixture.reservation(world, credential)], [[], [], null])
+                are_equal(FixRecords.attempts(credential).map((row) -> [row.number, row.outcome, row.failure_code, row.details.closing]), [[1, "failed", "AI_AUTH_FAILED", "release"]])
+                are_equal(FixRecords.issue(credential).state, "new")
+
+                // A repeatable failure: GENDRY_MAX_ATTEMPTS (2) attempts, then dracarys:fix-failed.
+                FixScripts.ai_mode(world.root, "fail")
+
+                var repeatable = FixWorld.create_issue("extract-orders fails again", FixScripts.body("extract-orders", "0193f1a2-0000-7000-8000-00000000000d"))
+                var failed = FixProcessFixture.pass(world, repeatable, 0, 0)
+
+                are_equal(FixProcessFixture.view(failed), ["FixFailed", 2, "AI_CLI_FAILED", false])
+                are_equal(FixProcessFixture.gendry_labels(repeatable), ["dracarys:fix-failed"])
+                are_equal(FixProcessFixture.marked(repeatable, "<!-- dracarys:fix-failed instance=gendry-a attempt=2 -->"), 1)
+                is_true(FixWorld.comments(repeatable)[0].contains("AI_CLI_FAILED"))
+                is_null(FixProcessFixture.reservation(world, repeatable))
+                are_equal(FixRecords.attempts(repeatable).map((row) -> [row.number, row.outcome]), [[1, "failed"], [2, "failed"]])
+
+                // Skipped while dracarys:fix-failed is on; a new round once a human removes it.
+                var skipped = FixProcessFixture.pass(world, repeatable, 0, 0)
+
+                are_equal(FixProcessFixture.view(skipped), ["Skipped", 0, "", false])
+                is_true(FixWorld.remove_label(repeatable, "dracarys:fix-failed"))
+
+                var again = FixProcessFixture.pass(world, repeatable, 0, 0)
+
+                are_equal(FixProcessFixture.view(again), ["FixFailed", 4, "AI_CLI_FAILED", false])
+                are_equal(FixWorld.comments(repeatable).size(), 2)
+                are_equal(FixRecords.attempts(repeatable).size(), 4)
+
+                // A final failure (the build): one attempt, then dracarys:fix-failed.
+                FixScripts.ai_mode(world.root, "fix")
+                FixScripts.build_exit(world.dotnet, 1)
+
+                var build = FixWorld.create_issue("extract-orders fails once more", FixScripts.body("extract-orders", "0193f1a2-0000-7000-8000-00000000000e"))
+                var broken = FixProcessFixture.pass(world, build, 0, 0)
+
+                are_equal(FixProcessFixture.view(broken), ["FixFailed", 1, "BUILD_FAILED", false])
+                are_equal(FixProcessFixture.gendry_labels(build), ["dracarys:fix-failed"])
+                is_true(FixWorld.comments(build)[0].contains("error CS1002"))
+                are_equal([FixRecords.attempts(build).size(), FixWorld.commands()], [1, []])
+
+                // Two attempts that lost the reservation leave the round (decision
+                // of the user of 2026-12-07): the repeatable failure still takes
+                // GENDRY_MAX_ATTEMPTS attempts before dracarys:fix-failed.
+                FixScripts.ai_mode(world.root, "fail")
+                FixScripts.build_exit(world.dotnet, 0)
+
+                var taken = FixWorld.create_issue("extract-orders fails after a takeover", FixScripts.body("extract-orders", "0193f1a2-0000-7000-8000-00000000000f"))
+
+                Db.open_test(Agent.Gendry)
+
+                for (var lost in [1, 2]) {
+                    FixRecords.start_attempt(taken, lost, "gendry-a", "fix/${taken}-extract-orders", "test", {automation: "extract-orders"}, "2026-12-07T10:00:00Z")
+                    FixRecords.close(taken, lost, "interrupted", "RESERVATION_LOST", "the reservation was lost", {}, "2026-12-07T10:00:00Z")
+                }
+
+                var after_loss = FixProcessFixture.pass(world, taken, 0, 0)
+
+                are_equal(FixProcessFixture.view(after_loss), ["FixFailed", 4, "AI_CLI_FAILED", false])
+                are_equal(FixRecords.attempts(taken).map((row) -> [row.number, row.failure_code]), [[1, "RESERVATION_LOST"], [2, "RESERVATION_LOST"], [3, "AI_CLI_FAILED"], [4, "AI_CLI_FAILED"]])
+            } catch (e) {
+                // An error stops the servers and fails this describe only.
+                are_equal("${e}", "")
+            } finally {
+                FixProcessFixture.stop("gendry-process-failures")
+            }
+
+            TestSupport.discard("gendry-process-failures")
+        }
+    }
+}

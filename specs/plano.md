@@ -72,7 +72,7 @@ Fontes: skills em `~/dev/mhl-lang/skills/` e `CHANGELOG.md`, conferidas na Fase 
   - **Sem credenciais.** O processo de execução não recebe credenciais (`env_remove:`). Por isso não roda `require_valid`, que exige os tokens; a triagem, a issue e as entregas ficam no loop principal.
   - **Limite e prazo.** O limite de simultaneidade é global, contado no banco pelo mesmo `UPDATE … RETURNING` da reserva. Cada reserva tem prazo (`reserved_until`), e só um `running` com prazo vencido é órfão.
   - **Gravação condicionada.** O processo de execução grava o resultado só se a reserva ainda for dele: `status='running' AND reserved_until=<o prazo que recebeu>`. Se ele morrer, o comando fica órfão até o prazo vencer, e a recuperação o devolve à fila.
-- **Lógica em tools.** Os steps ficam com uma ou duas chamadas. A lógica fica em `tool` testada com `mhl test`. Uma tool com mais de três parâmetros recebe um objeto tipado.
+- **Lógica em tools.** Os steps ficam com uma ou duas chamadas. A lógica fica em `tool` testada com `mhl test`. A configuração que um método usa chega num objeto tipado (por exemplo, `CycleSettings`), e os demais argumentos vão por posição, com testes que cobrem a ordem: o MHL liga os argumentos de tool por posição, e o lint não acusa a troca de dois valores do mesmo tipo (decisão do usuário de 2026-12-08, que substituiu a regra "uma tool com mais de três parâmetros recebe um objeto tipado").
 - **Validação da configuração.** Cada agente tem um `validate.mh`, executado antes do serviço. No compose, isso é `service_completed_successfully`. Ele também roda no hook `on session_start` do loop.
   - A regra é uma função pura (`problems(raw)`) coberta por `mhl test`.
   - `fail` sai uma vez, com o nome e o problema de cada variável e nunca o valor.
@@ -104,8 +104,8 @@ src/
     raven/    README.md schema.sql  ▶ sync.mh validate.mh
               ▶ a2a-drogon/RegisterIssue.mh  a2a-gendry/OpenPullRequest.mh  a2a-samwell/OpenPullRequest.mh
               lib/ sync-tools.mh       tests/
-    gendry/   README.md schema.sql  ▶ gendry.mh validate.mh
-              lib/ issue.mh fix.mh       tests/
+    gendry/   README.md schema.sql worker.input.json  ▶ gendry.mh worker.mh validate.mh
+              lib/ issue.mh fix.mh fix-rules.mh fix-records.mh fix-work.mh fix-log.mh loop.mh workers.mh       tests/
     samwell/  README.md schema.sql  ▶ samwell.mh validate.mh
               lib/ cycle.mh selection.mh assessment.mh migration.mh verification.mh publication.mh history.mh   tests/
     operations/ ▶ verify.mh install-windows.mh uninstall-windows.mh package.mh
@@ -152,7 +152,7 @@ A preparação do repositório já criou na raiz: `.claude/skills/` com as skill
 - **Relógio.** `clock.mh` converte para o fuso com `time.format(…, zone:)` e valida o fuso pela própria conversão, igual no Linux, no macOS e no Windows; serve ao ciclo diário do Samwell. Antes do 3.1.0, usava `date` com `TZ` e `pwsh` 7 (F00-T14; [solicitação](../doc/solicitacoes-mhl/resolvidas/fuso-horario.md), atendida).
   - `DRACARYS_CLOCK_OFFSET` desloca o relógio, só para testes.
 - **GitHub.** `github.mh` cobre cerca de dez endpoints REST com `GITHUB_API_URL` configurável: issues, labels, PRs e refs de branch.
-  - Os estados da issue são labels: `dracarys:fix`, `dracarys:in-progress` e `dracarys:in-review`.
+  - Os estados da issue são labels: `dracarys:fix`, `dracarys:in-progress` e `dracarys:in-review`, além de `dracarys:fix-failed`, que tira a issue da fila até um humano remover a label (F08-T05).
   - Antes de abrir uma issue (EX-09), o Drogon procura as issues abertas com a label e o mesmo `execution_id`.
   - Antes de selecionar uma automação, o Samwell lista os PRs de migração dela: um PR aberto, ou fechado sem merge no commit de origem atual, a deixa fora da seleção (MI-09).
 - **Reservas por refs** (`reservations.mh`).
@@ -207,6 +207,7 @@ Cada fase termina com `mhl lint src/agents` limpo, `mhl test` passando, a verifi
 | 9. Samwell | Reserva do dia, seleção das automações legadas, avaliação, porte por IA para o Linux, verificação (compilação, testes e CA1416), branch de migração e `OpenPullRequest`, histórico | MI-01 a MI-09 | E2E com relógio, duas instâncias, reinício e merge do PR no FakeGitHub |
 | 10. Empacotamento Linux | Dockerfile, compose de produção, modelos de variáveis, `verify.mh` e `package.mh` | IN-07, IN-08, IN-03 (Linux local) | `docker build` sem o argumento falha e cita `DRACARYS_DOTNET_SDK_VERSION`. Com SDK 10 e uma automação net10, a imagem compila e executa. `mhl run src/agents/operations/package.mh` gera o zip. |
 | 11. Windows (escrito, sem homologação) | `install-windows.mh`, Drogon na sessão de desktop, automação Windows Forms de teste e modelos Windows | EX-02, IN-05 e IN-03 Windows ficam pendentes de host Windows | `mhl lint`. A homologação fica documentada. |
+| 12. Observabilidade (proposta registrada em 2026-12-07, a tratar depois de forma geral, talvez com um modelo mais simples) | Contrato de eventos, `common/events.mh`, status por processo, instrumentação dos quatro agentes e da API, `operations/status.mh` (quem está fazendo o quê) e `operations/trace.mh` (o que foi feito), `/healthz` e healthchecks | OB-01 a OB-07 (a criar) | E2E `observability.test.mh` |
 
 Pendentes por dependência externa:
 - IN-06 precisa de tokens reais do GitHub;

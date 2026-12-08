@@ -1,0 +1,15 @@
+type EchoInput = { label: string }
+type EchoOutput = { label: string }
+
+/// Writes one line with log(), one with log.info() and one appended to /dev/stdout.
+workflow Echo(req: EchoInput): EchoOutput {
+    output: {
+        label: req.label
+    }
+
+    step Answer {
+        log("via-log ${req.label}")
+        log.info("via-log-info ${req.label}")
+        fs.append("/dev/stdout", "via-dev-stdout ${req.label}\n")
+    }
+}

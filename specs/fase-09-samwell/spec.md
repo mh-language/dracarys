@@ -36,7 +36,7 @@ MI-01 a MI-09, todos no Linux. Nenhum cenário de migração depende de host Win
 | F09-E10 | Variantes do monorepo de teste, testes MHL e cenários E2E | `src/tests/`, `src/agents/samwell/tests/*.test.mh`, `src/tests/e2e/migration.test.mh` |
 
 ## Tarefas
-- [ ] **F09-T01** Alinhar o código existente à migração por PR. Os nomes novos de colunas e valores entram antes no `doc/glossario.md`, na seção "Nomes acrescentados com a migração por pull request".
+- [x] **F09-T01** Alinhar o código existente à migração por PR. Os nomes novos de colunas e valores entram antes no `doc/glossario.md`, na seção "Nomes acrescentados com a migração por pull request".
   - Variáveis do Samwell:
     - sai `SAMWELL_VALIDATION_PROFILES`;
     - entram `SAMWELL_TARGET_PROFILE` (id de perfil, obrigatória) e `SAMWELL_BASE_BRANCH` (texto, obrigatória);
@@ -52,12 +52,12 @@ MI-01 a MI-09, todos no Linux. Nenhum cenário de migração depende de host Win
     - saem as releases e o escopo `releases`;
     - a listagem de PRs filtra por `state` (`open`, `closed`, `all`) e `head`, e informa `merged`;
     - a API de controle faz o merge e o fechamento sem merge de um PR, para os testes. (F09-E01)
-- [ ] **F09-T02** Escrever o ciclo diário. No horário `SAMWELL_DAILY_TIME` do fuso `SAMWELL_TIME_ZONE`, quando `SAMWELL_ENABLED=true`:
+- [x] **F09-T02** Escrever o ciclo diário. No horário `SAMWELL_DAILY_TIME` do fuso `SAMWELL_TIME_ZONE`, quando `SAMWELL_ENABLED=true`:
   - antes de reservar, conferir que `SAMWELL_TARGET_PROFILE` está no índice `dracarys.json` da ponta de `SAMWELL_BASE_BRANCH`, com `os: linux` e o runtime do .NET de `SAMWELL_TARGET_DOTNET`. Sem isso, o ciclo não reserva o dia e registra o problema no log, citando a variável;
   - criar `refs/dracarys/migration/<YYYY-MM-DD>` por compare-and-swap, com `{instance, automation_id, source_commit, target_framework, reserved_at}`, gravando a automação e o commit **antes** da avaliação;
   - se a ref já existir para a data, retomar a mesma automação e o mesmo commit (reinício ou retentativa);
   - se não houver candidata elegível, encerrar o ciclo registrando "sem candidata". (F09-E02)
-- [ ] **F09-T03** Escrever a seleção:
+- [x] **F09-T03** Escrever a seleção:
   - parte das automações de `SAMWELL_ELIGIBLE_AUTOMATIONS` listadas no índice da branch base; a pasta e o projeto vêm do índice e do manifesto que ele aponta;
   - é legada a automação cujo projeto:
     - usa .NET Framework de qualquer versão: `TargetFrameworkVersion` no formato antigo, ou TFM de `net20` a `net48x`;
@@ -70,7 +70,7 @@ MI-01 a MI-09, todos no Linux. Nenhum cenário de migração depende de host Win
     - as que têm um PR fechado sem merge na branch `migration/<automation>/<commit>` do commit de origem atual;
     - as que têm `refs/dracarys/migration-blocks/<automation>/<commit>`;
   - ordena pelo .NET Framework primeiro e, dentro de cada grupo, pelo id. (F09-E03)
-- [ ] **F09-T04** Escrever a avaliação, cobrindo:
+- [x] **F09-T04** Escrever a avaliação, cobrindo:
   - todos os projetos da solução;
   - `ProjectReference`, `PackageReference` e `packages.config`;
   - `Reference` com `HintPath`, DLLs nativas e COM (`COMReference`);
@@ -79,7 +79,7 @@ MI-01 a MI-09, todos no Linux. Nenhum cenário de migração depende de host Win
   - arquitetura e desktop.
 
   Para cada dependência, grava em `assessed_dependency` a compatibilidade com o .NET moderno no Linux, a substituição viável ou o bloqueio. A IA ajuda a classificar casos não catalogados, mas o registro é sempre estruturado. Um bloqueio encerra o ciclo `blocked` com `DEPENDENCY_BLOCKED` e o projeto que usa a dependência (MI-04). (F09-E04)
-- [ ] **F09-T05** Escrever o porte em `DRACARYS_DATA_DIR/migration/<cycle>/`:
+- [ ] **F09-T05** Escrever o porte em `DRACARYS_DATA_DIR/samwell/migration/<date>/` (a pasta do ciclo, decisão aprovada na F09-T04):
   - a IA converte o csproj para SDK-style com o `TargetFramework` de `SAMWELL_TARGET_DOTNET`, sem `-windows`, `UseWindowsForms` ou `UseWPF`;
   - para Windows Forms, separa a lógica da interface e troca as interações por argumentos, configuração, saída e códigos de retorno, no contrato da automação (`--dracarys-parameters` e `--dracarys-result`);
   - o manifesto da automação passa a ter `kind: console` e `profile` igual a `SAMWELL_TARGET_PROFILE`;

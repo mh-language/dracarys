@@ -1,0 +1,79 @@
+// Issue: Gendry's reading of a fix issue (F08-T01; step 1 of "Passo a passo do
+// Gendry" in doc/solucao.md). Pure rules: no GitHub, no SQLite, no environment.
+//
+// - read takes the body of the issue and the automation ids of the monorepo
+//   catalog and returns {ok, data, problem}:
+//   - data is every key/value of the Failure data block, read with
+//     FailureData.parse (common/issues.mh), the same contract that Drogon
+//     writes: the first "## Failure data" section wins, and a body without the
+//     section or without its yaml block gives {}. data comes back with any
+//     problem, so the flow still sees the automation_id of an issue that does
+//     not proceed;
+//   - problem is "" when ok, or else the first of these, checked in this order:
+//     1. AUTOMATION_ID_MISSING: automation_id is missing or blank, which is
+//        also the case of a body without the block (#44);
+//     2. AUTOMATION_UNKNOWN: the catalog does not list automation_id (#45);
+//     3. FIELD_MISSING:<name>: the first of execution_id, executed_version and
+//        failure_code that is missing or blank, in the order of the block.
+//     A blank value is a missing one: Drogon writes "" for a field it lacks.
+//   The identity of the automation comes first because it decides which
+//   instance serves the issue (CO-04); the other fields follow the block.
+// - catalog_ids turns the text of the monorepo index (dracarys.json, as
+//   AutomationContract reads it) into the ids that read takes: the automations
+//   that the index lists with a valid entry, the same ones that Drogon's catalog
+//   can hold. A version without a valid index has no catalog, so it fails
+//   instead of making every automation unknown.
+// - is_enabled says whether the instance fixes the automation: only the ids
+//   listed in GENDRY_ENABLED_AUTOMATIONS (Config.to_list of the variable). An
+//   automation outside the list is ignored, without a reservation, a label
+//   change or a pull request (CO-04).
+import {FailureData} from "../../common/issues.mh"
+import {AutomationContract} from "../../common/automations.mh"
+
+/// The reading of a fix issue: ok without a problem; data, the Failure data block.
+export type FixIssueReading = { ok: bool, data: any, problem: string }
+
+export tool FixIssue {
+    read(body: string, automation_ids: string[]): FixIssueReading {
+        var data = FailureData.parse(body)
+        var problem = self.problem(data, automation_ids)
+
+        return {ok: problem.is_empty(), data: data, problem: problem}
+    }
+
+    // The first problem of the data, "" without one.
+    problem(data: any, automation_ids: string[]): string {
+        var automation = self.value(data, "automation_id")
+
+        if (automation.trim().is_empty()) {
+            return "AUTOMATION_ID_MISSING"
+        }
+
+        if (!automation_ids.contains(automation)) {
+            return "AUTOMATION_UNKNOWN"
+        }
+
+        var missing = FailureData.fields().filter((name) -> name != "automation_id" && self.value(data, name).trim().is_empty())
+
+        return if (missing.is_empty()) "" else "FIELD_MISSING:${missing[0]}"
+    }
+
+    // The text of a field, "" when it is missing.
+    value(data: any, name: string): string -> "${data.get(name, "") ?? ""}"
+
+    // The automation ids of a version's index, sorted. Fails when the version
+    // has no valid index (text null when it has no dracarys.json).
+    catalog_ids(text: string, version: string): string[] {
+        var problem = AutomationContract.index_problem(text, version)
+
+        if (!problem.is_empty()) {
+            fail(problem)
+        }
+
+        var automations = json.parse(text).automations
+
+        return automations.keys().filter((id) -> AutomationContract.automation_entry_problems(id, automations.get(id)).is_empty())
+    }
+
+    is_enabled(automation_id: string, enabled: string[]): bool -> enabled.contains(automation_id)
+}

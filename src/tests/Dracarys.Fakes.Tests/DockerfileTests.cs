@@ -3,7 +3,7 @@ using Dracarys.Fakes.Tests.Support;
 namespace Dracarys.Fakes.Tests;
 
 /// <summary>
-/// F03-T11: the Dockerfiles of the three C# fakes, built from src/tests
+/// F03-T11, F09-T01: the Dockerfiles of the three C# fakes, built from src/tests
 /// (docker build -f src/tests/&lt;Fake&gt;/Dockerfile src/tests). The images themselves are built by
 /// docker build, outside dotnet test.
 /// </summary>
@@ -26,12 +26,13 @@ public sealed class DockerfileTests
     }
 
     [Fact]
-    public void The_fake_github_image_has_git_with_git_http_backend_and_a_repositories_volume()
+    public void The_fake_github_image_has_git_with_git_http_backend_merge_tree_and_a_repositories_volume()
     {
         var dockerfile = File.ReadAllText(Path.Combine(Sources.Tests, "FakeGitHub", "Dockerfile"));
 
         Assert.Contains("apt-get install -y --no-install-recommends git", dockerfile);
         Assert.Contains("git-http-backend", dockerfile);
+        Assert.Contains("git merge-tree -h 2>&1 | grep -q -- --write-tree", dockerfile);
         Assert.Contains("ENV FAKE_GITHUB_REPOS_DIR=/srv/git", dockerfile);
         Assert.Contains("VOLUME /srv/git", dockerfile);
     }

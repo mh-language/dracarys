@@ -1,0 +1,58 @@
+// Reads the status file rounds x reads times, as fast as it can, while a writer rewrites
+// it. Counts the reads that found no file, an empty file, or a text that is not
+// JSON (a torn read), and those that parsed.
+tool Reads {
+    classify(file: string): string {
+        if (!fs.exists(file)) {
+            return "missing"
+        }
+
+        var text = ""
+
+        try {
+            text = fs.read(file)
+        } catch (e) {
+            return "missing"
+        }
+
+        if (text.is_empty()) {
+            return "empty"
+        }
+
+        try {
+            json.parse(text)
+
+            return "ok"
+        } catch (e) {
+            return "torn"
+        }
+    }
+}
+
+workflow Reader {
+    input file: string
+    input reads: number = 9000
+    input rounds: number = 1
+
+    step Read {
+        var counts = {ok: 0, empty: 0, torn: 0, missing: 0}
+        var round = 0
+
+        // while stops a run after 10000 iterations, so the reads go in rounds.
+        while (round < rounds) {
+            round = round + 1
+
+            var i = 0
+
+            while (i < reads) {
+                i = i + 1
+
+                var kind = Reads.classify(file)
+
+                counts[kind] = counts.get(kind, 0) + 1
+            }
+        }
+
+        log("reader: ${json.stringify(counts)}")
+    }
+}

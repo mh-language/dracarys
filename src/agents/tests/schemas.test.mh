@@ -5,7 +5,8 @@
 // to a new file, so it checks the real path of the variable and an empty
 // database, and compares the tables and indexes of sqlite_master with the
 // expected ones. The in-process cases use the agents' test files.
-import {Agent, Db} from "../common/db.mh"
+import {Agent, Db, Sqlite} from "../common/db.mh"
+import {Deliveries} from "../common/deliveries.mh"
 import {TestSupport} from "support.mh"
 import {Schemas} from "schemas.mh"
 
@@ -67,9 +68,9 @@ test schemas {
 
     describe expected_ones_cover_the_f01_t07_tables {
         are_equal(Schemas.tables(Agent.Drogon), ["attempt", "automation", "catalog", "command", "delivery", "profile"])
-        are_equal(Schemas.tables(Agent.Raven), ["issue_execution_link", "notification", "pull_request", "release", "sync_run"])
+        are_equal(Schemas.tables(Agent.Raven), ["issue_execution_link", "notification", "pull_request", "sync_run"])
         are_equal(Schemas.tables(Agent.Gendry), ["candidate", "delivery", "fix_attempt", "handoff", "issue", "validation"])
-        are_equal(Schemas.tables(Agent.Samwell), ["assessed_dependency", "cycle", "cycle_attempt", "delivery", "migration_validation", "publication"])
+        are_equal(Schemas.tables(Agent.Samwell), ["assessed_dependency", "cycle", "cycle_attempt", "delivery", "migration_port", "migration_validation", "publication"])
     }
 
     describe delivery_has_the_same_ddl_in_the_three_senders {
@@ -121,5 +122,45 @@ test schemas {
         are_equal(Schemas.divergent_rejections(cases), [])
 
         Schemas.recreate(Agent.Drogon)
+    }
+
+    // F09-T01: the CHECK of delivery.operation is Deliveries.operations(), in
+    // the three senders; any other operation is refused.
+    describe delivery_accepts_exactly_the_operations_of_deliveries {
+        var accepted = []
+        var refused = []
+
+        for (var agent in [Agent.Drogon, Agent.Gendry, Agent.Samwell]) {
+            Schemas.recreate(agent)
+
+            for (var pair in Deliveries.operations().enumerate()) {
+                var row = {notification_id: "op-${pair.index}", operation: pair.value, payload: {}, created_at: "2026-12-07T10:00:00Z", updated_at: "2026-12-07T10:00:00Z"}
+
+                accepted += [Schemas.insert("delivery", row)]
+            }
+
+            refused += [Schemas.error("delivery", {notification_id: "op-x", operation: "UnknownOperation", payload: {}, created_at: "2026-12-07T10:00:00Z", updated_at: "2026-12-07T10:00:00Z"}).contains("CHECK")]
+
+            Sqlite.exec("DELETE FROM delivery")
+        }
+
+        are_equal(Deliveries.operations(), ["RegisterIssue", "OpenPullRequest"])
+        are_equal(accepted, [1, 1, 1, 1, 1, 1])
+        are_equal(refused, [true, true, true])
+    }
+
+    // A table removed from a schema is dropped by recreate, so the test file of
+    // an earlier run does not keep it.
+    describe recreate_drops_the_tables_a_schema_no_longer_has {
+        Db.open_test(Agent.Raven)
+
+        for (var table in Schemas.retired(Agent.Raven)) {
+            Sqlite.exec("CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY)")
+        }
+
+        Schemas.recreate(Agent.Raven)
+
+        are_equal(Db.objects().filter((object) -> Schemas.retired(Agent.Raven).contains(object.name)), [])
+        are_equal(Schemas.retired(Agent.Samwell), [])
     }
 }

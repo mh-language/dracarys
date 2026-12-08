@@ -45,6 +45,8 @@ export tool TestConfigs {
         RAVEN_GITHUB_TOKEN: "ghp_k9q2_raven_github"
     }
 
+    // Also the key of the AI provider (claude: ANTHROPIC_API_KEY), which the
+    // startup requires without declaring it (AiConfig.problems, F08-T03).
     gendry(): any -> self.common() with {
         GENDRY_DB: "C:\\Dracarys-k9q2\\gendry-k9q2.db",
         GENDRY_ENABLED_AUTOMATIONS: "extract-orders-k9q2",
@@ -52,30 +54,46 @@ export tool TestConfigs {
         GENDRY_MAX_ATTEMPTS: "918273645",
         GENDRY_MAX_CONCURRENT: "827364519",
         GENDRY_ATTEMPT_TIMEOUT: "7919s",
+        GENDRY_RESERVATION_TTL: "4517s",
         GENDRY_AI_MODE: "CLI",
         GENDRY_AI_PROVIDER: "claude",
         GENDRY_AI_MODEL: "model-k9q2-gendry",
+        GENDRY_AI_RETRY_HTTP: "429,503",
+        GENDRY_AI_API_URL: "https://ai-k9q2.invalid:8443",
+        ANTHROPIC_API_KEY: "sk-ant-k9q2-gendry-anthropic",
         GENDRY_GITHUB_TOKEN: "ghp_k9q2_gendry_github",
         GENDRY_API_URL: "http://api-k9q2.invalid:8080",
         GENDRY_RAVEN_URL: "https://raven-k9q2.invalid:8711",
         GENDRY_RAVEN_TOKEN: "secret_k9q2_gendry_raven"
     }
 
+    // SAMWELL_ENABLED=true is valid only on Linux (SamwellConfig.problems_on);
+    // the process tests that must pass on any host use samwell_disabled().
+    // Also the key of the AI provider (anthropic: ANTHROPIC_API_KEY), Samwell's
+    // own, which the startup requires without declaring it (F09-T04).
     samwell(): any -> self.common() with {
         SAMWELL_DB: "/var/lib/dracarys-k9q2/samwell-k9q2.db",
         SAMWELL_ENABLED: "true",
         SAMWELL_DAILY_TIME: "10:00",
         SAMWELL_TIME_ZONE: "America/Sao_Paulo",
         SAMWELL_ELIGIBLE_AUTOMATIONS: "extract-orders-k9q2",
+        SAMWELL_BASE_BRANCH: "main-k9q2-samwell",
         SAMWELL_TARGET_DOTNET: "net10.0",
-        SAMWELL_VALIDATION_PROFILES: "linux-dotnet10-k9q2",
+        SAMWELL_TARGET_PROFILE: "linux-dotnet10-k9q2",
         SAMWELL_AI_MODE: "API",
         SAMWELL_AI_PROVIDER: "anthropic",
         SAMWELL_AI_MODEL: "model-k9q2-samwell",
+        SAMWELL_AI_RETRY_HTTP: "429,502,503",
+        SAMWELL_AI_API_URL: "https://ai-k9q2.invalid:8444",
+        SAMWELL_AI_TIMEOUT: "7883s",
+        ANTHROPIC_API_KEY: "sk-ant-k9q2-samwell-anthropic",
         SAMWELL_GITHUB_TOKEN: "ghp_k9q2_samwell_github",
         SAMWELL_RAVEN_URL: "https://raven-k9q2.invalid:8712",
         SAMWELL_RAVEN_TOKEN: "secret_k9q2_samwell_raven"
     }
+
+    // Samwell's configuration with SAMWELL_ENABLED=false: valid on any platform.
+    samwell_disabled(): any -> self.with_value(self.samwell(), "SAMWELL_ENABLED", "false")
 
     // ["NAME=value", ...] for TestSupport.run_mhl_isolated.
     environment(raw: any): string[] -> raw.keys().map((name) -> "${name}=${raw.get(name, "")}")

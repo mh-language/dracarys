@@ -1,5 +1,9 @@
 // Git: clone, fetch, update, SHAs, refs, reading and materialization of a
-// version and push, on top of Shell.
+// version, commits of the empty tree, fetch of a single ref and push, on top of
+// Shell. Gendry's fix (F08-T04) adds the branch reset, the staging and commit of
+// a change, the archive of a commit, the SHA of a remote ref and the blob SHA
+// of a file. Samwell's selection (F09-T03) adds the last commit that changed a
+// path.
 //
 // - Every command with a remote resets the inherited credential helpers with an
 //   empty helper and only then sets the Dracarys helper, which reads the token from
@@ -9,6 +13,21 @@
 // - Shell removes every Dracarys credential from the child's environment. A command
 //   with a remote keeps Repository.credential (env_keep), because the helper reads
 //   it from the environment of the git child; a local command keeps none.
+// - Every command run in a directory (shell_options and remote_options with a
+//   cwd: every command on a Repository) gets GIT_CEILING_DIRECTORIES with the
+//   parent of that directory, through the env option of Shell. git then looks for
+//   the repository only in the directory itself (a bare repository, or its .git)
+//   and never climbs to a repository above it: a copy whose .git is missing or
+//   broken fails with "not a git repository" instead of acting on the repository
+//   around it (incident of 2026-12-07, in which a git config run in a broken copy
+//   inside .mhl/test-tmp rewrote the project's remote.origin.url). git resolves
+//   the symbolic links of the ceiling, so a link above the directory (macOS /var
+//   -> /private/var) keeps the guard; a directory that is itself a link to
+//   another place is resolved only by the system, so the ceiling stays at the
+//   parent of the link: Monorepo.copy_state also checks that the copy's git
+//   directory is its own. clone runs without a cwd (it creates the directory)
+//   and hash_object names its --git-dir, so neither looks for a repository.
+//   Through the env option, the guard also holds on Windows.
 // - MHL's git.rev_parse returns the short hash; sha() uses git rev-parse through cmd.
 // - Failures carry the classification at the start of the message: GIT_TRANSIENT or
 //   GIT_PERMANENT. classification(message) recovers it from a caught error.
@@ -155,6 +174,166 @@ export tool Git {
         return self.must_run_local(repo, ["cat-file", "blob", "${sha}:${path}"], "cat-file").stdout
     }
 
+    // A commit of the empty tree with the message (git mktree without input, then
+    // git commit-tree), unsigned and with Dracarys' own identity, so it needs no
+    // user configuration. Returns its SHA. The message goes into the argv, so it
+    // never carries a credential.
+    commit_empty_tree(repo: Repository, message: string): string {
+        var tree = self.must_run_local(repo, ["mktree"], "mktree").stdout.trim()
+
+        self.require_sha(tree)
+
+        var result = self.must_run_local(repo, ["-c", "user.name=Dracarys", "-c", "user.email=dracarys@localhost", "commit-tree", "--no-gpg-sign", tree, "-m", message], "commit-tree")
+        var sha = result.stdout.trim()
+
+        self.require_sha(sha)
+
+        return sha
+    }
+
+    // Fetches one ref of the remote into a local ref (git fetch +<ref>:<local>),
+    // without FETCH_HEAD, which concurrent processes on the same copy would share.
+    // One round trip gives the SHA and the objects together. Returns the SHA
+    // fetched, or "" when the ref does not exist on the remote.
+    fetch_ref(repo: Repository, ref: string, local: string): string {
+        self.require_ref(ref)
+
+        if (!local.starts_with("refs/")) {
+            fail("GIT_PERMANENT: ref outside refs/: ${local}")
+        }
+
+        var args = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", "+${ref}:${local}"]
+        var result = Shell.try_run(self.remote_argv(repo, args), self.remote_options(repo, repo.dir))
+
+        if (result.exit_code != 0 && self.is_missing_remote_ref(result.stderr)) {
+            return ""
+        }
+
+        if (result.exit_code != 0) {
+            fail(self.failure_message("fetch", result))
+        }
+
+        return self.sha(repo, local)
+    }
+
+    // git fetch reports a ref that the remote does not have with this message (LC_ALL=C).
+    is_missing_remote_ref(stderr: string): bool -> stderr.to_lower().contains("couldn't find remote ref")
+
+    // The last commit reachable from sha by first parents that changed the path
+    // (git log -1 --first-parent --format=%H <sha> -- <path>), or "" when none
+    // did. A merge counts as the commit that brought the change to that line of
+    // history. The path is read literally (--literal-pathspecs): * ? [ in a
+    // folder name are not patterns.
+    last_change(repo: Repository, sha: string, path: string): string {
+        self.require_sha(sha)
+        self.require_paths([path])
+
+        var result = self.must_run_local(repo, ["--literal-pathspecs", "log", "-1", "--first-parent", "--format=%H", sha, "--", path], "log")
+        var found = result.stdout.trim()
+
+        if (!found.is_empty()) {
+            self.require_sha(found)
+        }
+
+        return found
+    }
+
+    // The message of a commit (git log -1 --format=%B), without the final line break.
+    commit_message(repo: Repository, sha: string): string {
+        self.require_sha(sha)
+
+        return self.must_run_local(repo, ["log", "-1", "--format=%B", sha, "--"], "log").stdout.trim()
+    }
+
+    // Points the branch at the commit and checks it out, discarding every change
+    // and every untracked or ignored file of the copy (git checkout --force -B,
+    // then git clean -ffdx), so the step can run again from a clean copy.
+    reset_branch(repo: Repository, branch: string, sha: string): bool {
+        self.require_ref(branch)
+        self.require_sha(sha)
+        self.must_run_local(repo, ["checkout", "--quiet", "--force", "-B", branch, sha], "checkout")
+        self.must_run_local(repo, ["clean", "-ffdxq"], "clean")
+
+        return true
+    }
+
+    // Stages every change of the working tree (git add --all) and returns the
+    // paths staged against HEAD, as written in the repository (no quoting).
+    stage_all(repo: Repository): string[] {
+        self.must_run_local(repo, ["add", "--all"], "add")
+
+        var result = self.must_run_local(repo, ["-c", "core.quotePath=false", "diff", "--cached", "--name-only", "--no-renames"], "diff")
+
+        return self.lines(result.stdout)
+    }
+
+    // A commit of the index with the given identity, unsigned and without hooks.
+    // Returns the SHA of the new HEAD. The message goes into the argv, so it
+    // never carries a credential.
+    commit_staged(repo: Repository, name: string, email: string, message: string): string {
+        self.must_run_local(repo, ["-c", "user.name=${name}", "-c", "user.email=${email}", "commit", "--quiet", "--no-gpg-sign", "--no-verify", "-m", message], "commit")
+
+        return self.sha(repo, "HEAD")
+    }
+
+    // git archive of the whole commit into file (tar).
+    archive(repo: Repository, sha: string, file: string): bool {
+        self.require_sha(sha)
+
+        if (file.trim().is_empty() || file.starts_with("-")) {
+            fail("GIT_PERMANENT: invalid archive file")
+        }
+
+        self.must_run_local(repo, ["archive", "--format=tar", "-o", self.absolute(file), sha], "archive")
+
+        return true
+    }
+
+    // The SHA of a ref on the remote (git ls-remote origin <ref>), or "" when
+    // the remote does not have it.
+    remote_ref(repo: Repository, ref: string): string {
+        if (!ref.starts_with("refs/")) {
+            fail("GIT_PERMANENT: ref outside refs/: ${ref}")
+        }
+
+        var result = self.must_run_remote(repo, ["ls-remote", "origin", ref], "ls-remote", repo.dir)
+        var line = self.lines(result.stdout).find((item) -> item.ends_with("\t${ref}"))
+
+        if (line == null) {
+            return ""
+        }
+
+        var sha = line.split("\t")[0]
+
+        self.require_sha(sha)
+
+        return sha
+    }
+
+    // The SHA-1 of the file as a git blob (git hash-object --no-filters): the
+    // version of a text, which MHL cannot hash on its own. --git-dir names a
+    // directory that does not exist, so no repository around the process (which
+    // may use SHA-256 objects) changes the hash.
+    hash_object(file: string): string {
+        if (file.trim().is_empty() || file.starts_with("-")) {
+            fail("GIT_PERMANENT: invalid file to hash")
+        }
+
+        var path = self.absolute(file)
+        var nowhere = "--git-dir=${path}.no-repository"
+        var result = Shell.try_run(self.local_argv([nowhere, "hash-object", "--no-filters", "--", path]), {timeout: "60s"})
+
+        if (result.exit_code != 0) {
+            fail(self.failure_message("hash-object", result))
+        }
+
+        var sha = result.stdout.trim()
+
+        self.require_sha(sha)
+
+        return sha
+    }
+
     // git push --porcelain [--force-with-lease=<lease>] <remote> <refspec>. A
     // rejection by the remote comes back as a value; the other failures throw, classified.
     push(repo: Repository, refspec: string, options: PushOptions): PushResult {
@@ -269,12 +448,23 @@ export tool Git {
         return result
     }
 
+    // Options of a local command. With a cwd, the guard: git looks for the
+    // repository only in cwd itself, never above it (see the header).
     shell_options(repo: Repository, cwd: string): any {
         var timeout = repo?.timeout ?? ""
         var variable = repo?.timeout_variable ?? ""
 
-        return if (cwd.is_empty()) {timeout: timeout, timeout_variable: variable} else {cwd: cwd, timeout: timeout, timeout_variable: variable}
+        if (cwd.is_empty()) {
+            return {timeout: timeout, timeout_variable: variable}
+        }
+
+        return {cwd: cwd, timeout: timeout, timeout_variable: variable, env: {GIT_CEILING_DIRECTORIES: self.ceiling(cwd)}}
     }
+
+    // The ceiling of the guard: the parent of the directory, absolute, because
+    // git ignores a relative entry of GIT_CEILING_DIRECTORIES. git checks the
+    // directory itself and stops before the ceiling.
+    ceiling(dir: string): string -> fs.join(self.absolute(dir), "..")
 
     // Options of a command with a remote: the local ones, keeping the credential
     // that the helper reads.

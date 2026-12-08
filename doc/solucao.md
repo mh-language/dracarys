@@ -199,7 +199,7 @@ Em *Game of Thrones*, Drogon é o maior dos três dragões de Daenerys Targaryen
 5. **Avaliar a falha.** Se a execução falhar, o Drogon analisa o erro capturado para determinar se a automação precisa de correção. A avaliação deve distinguir mudanças na aplicação que exigem ajuste da automação de indisponibilidades temporárias.
 6. **Abrir a issue de correção e notificar o monitor.** Quando a avaliação indicar necessidade de correção, o Drogon abre uma issue no GitHub do monorepo. O corpo segue o padrão da solução e identifica a automação afetada e a falha observada. O Drogon informa ao Three-Eyed Raven o número da issue e o identificador da execução. O Gendry usa a issue no GitHub para iniciar a correção.
 
-Os critérios de abertura de issues e os campos obrigatórios do corpo da issue estão em aberto. As evidências capturadas estão em "Decisões de implementação", no item "Execução no Drogon".
+O Drogon abre a issue só para as falhas cujo código está em `DROGON_ISSUE_FAILURES` e nunca abre uma segunda issue para a mesma execução. O corpo e os campos obrigatórios estão em "Decisões de implementação", no item "Correção no Gendry". As evidências capturadas estão no item "Execução no Drogon".
 
 ## Passo a passo do Three-Eyed Raven
 
@@ -225,9 +225,7 @@ Em *Game of Thrones*, Gendry é um ferreiro que trabalha na forja de Winterfell.
 6. **Publicar a candidata e solicitar o pull request.** O Gendry cria um commit, publica a branch com `git push` e envia ao Three-Eyed Raven a issue, as branches de origem e destino, o commit validado, a descrição da correção e os resultados das verificações.
 7. **Confirmar o encaminhamento para revisão.** Após receber do monitor o número e a URL do pull request, o Gendry registra o encaminhamento no controle compartilhado e marca a issue como **Em revisão** no GitHub.
 
-Os campos obrigatórios da issue, o tratamento de issues incompletas ou de automações que não forem localizadas, a branch base e as verificações exigidas para abrir o pull request estão em aberto.
-
-A implementação do controle compartilhado, a representação dos estados no GitHub e a política de recuperação de reservas após interrupções estão em aberto.
+A issue precisa trazer os dados da falha que o Drogon grava no corpo. Uma issue sem esses dados, ou de uma automação desconhecida, recebe um comentário e não é corrigida. A branch base é a de `GENDRY_BASE_BRANCH`. Para pedir o pull request, a alteração precisa compilar e passar na validação da candidata pelo Drogon. Os estados são labels da issue. As reservas são refs no monorepo, com prazo, e outra instância assume a reserva vencida. Os detalhes estão em "Decisões de implementação", no item "Correção no Gendry".
 
 ## Passo a passo do Samwell Tarly
 
@@ -282,7 +280,7 @@ O MHL pode iniciar diferentes CLIs como subprocessos. O agente MHL define o exec
 
 A proposta é selecionar o fornecedor e o modo de integração do Gendry por variáveis de ambiente, junto com modelo, timeout e limite de tentativas. Os três CLIs podem ser empacotados na mesma imagem Docker em suas versões Linux. O instalador Windows pode configurar as versões nativas dos CLIs habilitados. As credenciais são fornecidas na inicialização e cada integração recebe somente as credenciais que usa.
 
-O Gendry entrega ao CLI o diretório de trabalho da issue ou recebe uma alteração proposta pela API. Em ambos os casos, o Gendry valida a alteração, publica a branch e solicita ao Three-Eyed Raven a abertura do pull request. O Drogon continua responsável por executar a automação quando o fluxo de validação exigir sua execução. A escolha do primeiro fornecedor e do modo padrão segue em aberto.
+O Gendry entrega ao CLI o diretório de trabalho da issue ou recebe uma alteração proposta pela API. Em ambos os casos, o Gendry valida a alteração, publica a branch e solicita ao Three-Eyed Raven a abertura do pull request. O Drogon continua responsável por executar a automação quando o fluxo de validação exigir sua execução. O padrão é o Claude Code CLI, e os demais fornecedores e o modo API são selecionáveis por configuração, como diz o item "IA" de "Decisões de implementação".
 
 ### Verificações realizadas
 
@@ -472,6 +470,37 @@ Estas decisões fecham pontos que esta especificação deixa abertos. Os testes 
 - **Controle compartilhado.** As reservas usam refs atômicas `refs/dracarys/...` no próprio monorepo do GitHub. Criar uma reserva é um `git push --force-with-lease=<ref>:`, que tem um único vencedor. Assumir uma reserva é uma troca condicional pelo SHA esperado. Há reservas por issue, pelo ciclo diário de migração e para os bloqueios de migração. O pull request único se apoia no 422 do GitHub, seguido da busca do PR existente.
 - **Notificações.** O Three-Eyed Raven roda um servidor A2A por remetente, cada um com seu token e só com a skill daquele remetente. O servidor em que a chamada chega identifica o remetente. O MHL 3.1.0 também pode identificar o chamador por um cabeçalho (`--principal-header`), mas o token é um só por servidor, e um remetente poderia se declarar outro; por isso o desenho por remetente continua. Uma tarefa A2A `failed` ou `rejected` é recusa definitiva. A falha passageira de uma skill do Raven, como o banco ocupado, volta como a resposta `{status: "retry", reason}`, que mantém a entrega pendente para reenvio com o mesmo identificador (decisão do usuário de 2026-12-06).
 - **IA.** O Gendry usa por padrão o Claude Code CLI. Codex CLI, Copilot CLI, Anthropic Messages API e OpenAI Responses API são selecionáveis por configuração. O Samwell Tarly reutiliza o mesmo módulo, com credencial própria.
+- **Correção no Gendry.**
+  - **Issue de correção:** o Drogon abre a issue com a label `dracarys:fix` e a seção `## Failure data`, um bloco YAML com quatro campos obrigatórios: `automation_id`, `execution_id`, `executed_version` e `failure_code`. O Gendry lê o mesmo bloco.
+  - **Dados insuficientes:**
+    - sem `automation_id`, ou com uma automação fora do catálogo, qualquer instância sinaliza a issue;
+    - uma automação conhecida, mas fora de `GENDRY_ENABLED_AUTOMATIONS`, é ignorada, sem nenhuma mudança na issue;
+    - a falta de outro campo é sinalizada só pelas instâncias que habilitam a automação.
+
+    Sinalizar é registrar o problema no SQLite e comentar na issue uma vez por versão do corpo, sem reserva, label nem edição de código. O comentário leva um marcador, para que várias instâncias não o repitam. Um corpo corrigido é lido de novo.
+  - **Branch:** a correção fica em `fix/<issue>-<automação>`, criada a partir de `GENDRY_BASE_BRANCH`, que também é o destino do pull request.
+  - **Verificações exigidas para o pull request:**
+    - a alteração não é vazia e fica dentro da pasta da automação;
+    - o projeto compila com `dotnet build`; o `msbuild` só roda no Windows, e fora dele a compilação fica com o Drogon, na validação;
+    - a candidata passa na validação pelo Drogon, pela API interna, com o perfil da automação e a aplicação-alvo como ela está.
+
+    Os resultados vão no pedido ao Three-Eyed Raven e no corpo do pull request. Os testes do projeto da automação não são exigidos (decisão do usuário de 2026-12-07).
+  - **Estados no GitHub:** são labels da issue: `dracarys:fix` (issue de correção), `dracarys:in-progress` (**Em andamento**), `dracarys:in-review` (**Em revisão**) e `dracarys:fix-failed`, que tira a issue da fila até um humano remover a label.
+  - **Reservas e recuperação:**
+    - a reserva da issue é a ref `refs/dracarys/reservations/issue-<n>` e vale por `GENDRY_RESERVATION_TTL` (padrão `30m`), contado da última renovação;
+    - o Gendry renova as reservas das tentativas em andamento a cada terço desse prazo;
+    - vencida a reserva, outra instância a assume por troca condicional;
+    - o dono antigo renova a reserva antes do push e antes de pedir o pull request; se a perdeu, desiste da tentativa e cancela o pedido pendente sem enviá-lo;
+    - uma reserva **Em revisão**, com o pull request aberto, não vence;
+    - na partida, a instância retoma as próprias tentativas em andamento;
+    - uma tentativa que perdeu a reserva antes do encerramento não conta para `GENDRY_MAX_ATTEMPTS`, porque perder a reserva não é falha da correção.
+  - **Falhas da IA:**
+    - uma falha de credencial conta uma tentativa, libera a reserva e devolve a issue à fila, e a instância para de pegar issues até reiniciar;
+    - as demais se repetem conforme `GENDRY_AI_RETRY_HTTP` até `GENDRY_MAX_ATTEMPTS`;
+    - ao esgotar as tentativas, ou numa falha que não se repete, o Gendry comenta a causa, aplica `dracarys:fix-failed`, libera a reserva e não abre pull request.
+  - **Validação nos dois layouts:** em produção, o Gendry não troca o layout da aplicação real. Por isso, só o teste de ponta a ponta confere a candidata também no layout original da aplicação simulada.
+
+  As regras de dados insuficientes, de reserva, de falha da IA e de validação foram decididas pelo usuário em 2026-12-07.
 - **Migração por pull request.** O Samwell Tarly porta para o .NET moderno no Linux as automações em .NET Framework, de qualquer versão, e em .NET Core ou .NET moderno anterior a `SAMWELL_TARGET_DOTNET`, com prioridade para o .NET Framework. A migração só conta quando a automação roda no Linux: Windows Forms precisa virar Console, e uma dependência que exige Windows bloqueia a migração. O Samwell não executa a origem nem compara resultados, porque uma automação legada pode nunca ter rodado no Drogon e muitas só rodam depois de portadas. As verificações automáticas são a compilação no perfil Linux de destino (`SAMWELL_TARGET_PROFILE`), os testes do projeto, quando existem, e o analisador CA1416 sem nenhuma API exclusiva do Windows. A validação do comportamento é humana: o Three-Eyed Raven abre o pull request da branch `migration/<automation>/<commit>`, e a equipe decide o merge. Não há tag, release nem catálogo de versões migradas; depois do merge, a versão migrada é a versão da branch base. Decisão do usuário de 2026-12-06.
 - **Sem agendamento.** O Dracarys não agenda execuções: o Drogon executa só o que chega pela API, os pedidos de `POST /v1/executions` (origem `manual`) e as validações (origem `validation`). Quem precisa de uma execução num horário usa um agendador externo que chama a API pelo gateway, como o cron no Linux ou o Agendador de Tarefas do Windows, sem código do Dracarys. A orientação para esse agendador:
   - cada disparo envia uma `Idempotency-Key` própria do horário, por exemplo `<automação>-<AAAA-MM-DD>-<HHMM>`, para que um disparo repetido dentro da janela de retenção devolva o mesmo comando em vez de criar outro;

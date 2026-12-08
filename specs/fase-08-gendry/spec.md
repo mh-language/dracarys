@@ -35,20 +35,21 @@ CO-01 a CO-10, MO-07, MO-08 e IN-01.
 | F08-E09 | Testes MHL e cenários E2E | `src/agents/gendry/tests/*.test.mh`, `src/tests/e2e/fix.test.mh` |
 
 ## Tarefas
-- [ ] **F08-T01** Escrever o leitor da issue:
+- [x] **F08-T01** Escrever o leitor da issue:
   - extrai o bloco entre ```` ```yaml ```` e ```` ``` ```` da seção `## Failure data`;
   - interpreta as linhas `key: value` (o MHL não tem parser YAML);
   - os campos obrigatórios são `automation_id`, `execution_id`, `executed_version` e `failure_code`;
   - devolve `{ok, data, problem}` com o problema `AUTOMATION_ID_MISSING`, `AUTOMATION_UNKNOWN` (fora do catálogo) ou `FIELD_MISSING:<name>`. (F08-E01)
-- [ ] **F08-T02** Escrever as reservas, conforme o plano:
+- [x] **F08-T02** Escrever as reservas, conforme o plano:
   - **criar:** `git push --force-with-lease=refs/dracarys/reservations/issue-<n>: origin <commit-json>:<ref>`;
   - **conteúdo:** `commit-tree` da árvore vazia com `{instance, reserved_at, renewed_at, state, pr?}`;
   - **renovar e assumir:** compare-and-swap;
   - **conferir a posse:** ler a ref remota e comparar a instância;
   - **liberar:** apagar a ref, por compare-and-swap.
   - A identidade é `DRACARYS_INSTANCE_ID`.
-  - A reserva expira em `GENDRY_RESERVATION_TTL` (padrão `30m`), contada desde `renewed_at`. (F08-E02)
-- [ ] **F08-T03** Escrever a integração de IA:
+  - A reserva expira em `GENDRY_RESERVATION_TTL` (padrão `30m`), contada desde `renewed_at`. Uma reserva `in_review`, com o PR aberto, não expira.
+  - Vencida a reserva, outra instância a assume por compare-and-swap. O dono antigo confere a posse antes do push e antes de pedir o PR, e desiste se a perdeu (decisão do usuário de 2026-12-07). (F08-E02)
+- [x] **F08-T03** Escrever a integração de IA:
   - um agente por CLI, com `cwd` vindo de input, `timeout` vindo de env e `retry: { max_attempts: 1 }`, sem `"timeout"` em `retry_on`. As tentativas são contadas no SQLite. Argumentos confirmados na Fase 00 (F00-T13):
     - Claude Code: `claude -p "<instruction>" --permission-mode acceptEdits --output-format text`, com credencial em `ANTHROPIC_API_KEY`;
     - Codex: `codex exec --sandbox workspace-write --ephemeral -o <response-file> "<instruction>"`, com `CODEX_API_KEY`;
@@ -58,10 +59,13 @@ CO-01 a CO-10, MO-07, MO-08 e IN-01.
   - O modo API usa `http.post` com o contexto da issue e dos arquivos da automação. A resposta exige um diff unificado, que é gravado em arquivo e aplicado com `git apply`.
   - Os prompts são `prompt` declarados e testados, com os dados delimitados.
   - Uma falha do fornecedor é classificada por status HTTP ou por código de saída. (F08-E03)
-- [ ] **F08-T04** Escrever o fluxo de correção, com cada etapa registrada em `fix_attempt`:
+- [x] **F08-T04** Escrever o fluxo de correção, com cada etapa registrada em `fix_attempt`:
   1. Ler a issue.
-  2. Se a automação não estiver habilitada em `GENDRY_ENABLED_AUTOMATIONS`, ignorar sem reserva nem mudança de estado (CO-04).
-  3. Se os dados forem insuficientes, registrar o problema localmente e comentar na issue, sem editar código (CO-05; a regra definitiva está em aberto).
+  2. Tratar os dados insuficientes e a habilitação nesta ordem (decisão do usuário de 2026-12-07 sobre a #45):
+     - `AUTOMATION_ID_MISSING` ou `AUTOMATION_UNKNOWN`: dados insuficientes, tratados por qualquer instância, antes da habilitação;
+     - automação fora de `GENDRY_ENABLED_AUTOMATIONS`: ignorar sem reserva nem mudança de estado (CO-04);
+     - `FIELD_MISSING:<name>`: dados insuficientes, tratados só pelas instâncias que habilitam a automação.
+  3. Com dados insuficientes, registrar o problema localmente e comentar na issue uma vez por versão do corpo, sem reserva, sem label e sem editar código. O comentário leva um marcador com a versão do corpo, e o Gendry procura o marcador antes de comentar, para que várias instâncias não repitam o comentário. Se o corpo mudar, reavaliar a issue na volta seguinte (CO-05; decisão do usuário de 2026-12-07).
   4. Reservar a issue. Se não conseguir, ou se a issue já estiver Em revisão, passar para a próxima.
   5. Aplicar a label `dracarys:in-progress` e registrar a tentativa.
   6. Clonar ou atualizar a cópia do Gendry e criar a branch `fix/<n>-<automation>` a partir de `GENDRY_BASE_BRANCH`.
@@ -74,22 +78,29 @@ CO-01 a CO-10, MO-07, MO-08 e IN-01.
   13. Se a resposta for `revalidate`, voltar à etapa 10.
 
   (F08-E04)
-- [ ] **F08-T05** Definir a política de falhas da IA e documentá-la como decisão provisória (CO-09):
-  - as respostas HTTP repetíveis vêm de `GENDRY_IA_REPETIR_HTTP` (padrão `503`);
-  - um 401 não se repete;
-  - ao esgotar `GENDRY_MAX_ATTEMPTS`:
-    - comentar a causa na issue;
-    - aplicar `dracarys:fix-failed`;
-    - liberar a reserva;
-    - não abrir PR. (F08-E04)
-- [ ] **F08-T06** Escrever o loop do Gendry:
-  - lista as issues abertas com `dracarys:fix` e sem `dracarys:in-review`;
+- [x] **F08-T05** Implementar a política de falhas da IA (CO-09; decisão do usuário de 2026-12-07):
+  - **Falha de credencial:** HTTP 401 ou 403 no modo API, ou um CLI que reporta falha de autenticação.
+    - Não se repete: conta uma tentativa.
+    - O Gendry libera a reserva e tira `dracarys:in-progress`, e a issue volta à fila.
+    - A instância para de pegar issues até reiniciar, como a entrega A2A segura um 401.
+  - **Falha da correção:** qualquer outra.
+    - As respostas HTTP repetíveis vêm de `GENDRY_AI_RETRY_HTTP` (padrão `503`). Um CLI que sai com erro ou estoura o timeout também se repete.
+    - Ao esgotar `GENDRY_MAX_ATTEMPTS`, ou numa falha que não se repete (patch que não aplica, build que falha), o Gendry:
+      - comenta a causa na issue;
+      - aplica `dracarys:fix-failed` e tira `dracarys:in-progress`;
+      - libera a reserva;
+      - não abre PR.
+    - O Gendry ignora as issues com `dracarys:fix-failed` até um humano tirar a label.
+  - **Reserva perdida:** a tentativa que outra instância encerrou ao assumir a reserva, antes da etapa de encerramento, não conta para `GENDRY_MAX_ATTEMPTS`. Perder a reserva não é falha da correção (decisão do usuário de 2026-12-07). (F08-E04)
+- [x] **F08-T06** Escrever o loop do Gendry:
+  - lista as issues abertas com `dracarys:fix`, sem `dracarys:in-review` e sem `dracarys:fix-failed`;
   - processa uma issue por vez em cada processo;
   - `GENDRY_MAX_CONCURRENT` define quantos processos workers a instância sobe;
-  - renova a reserva durante a correção;
+  - renova, a cada `GENDRY_RESERVATION_TTL`/3, as reservas das tentativas vivas da instância, pelo loop principal, que não fica preso na correção;
+  - depois de uma falha de credencial, não pega issue nova até reiniciar (F08-T05);
   - na partida, retoma as tentativas em andamento da própria instância;
   - processa as entregas pendentes. (F08-E05)
-- [ ] **F08-T07** Escrever `OpenPullRequest`. A entrada tipada é `notification_id`, `monorepo`, `issue_number`, `source_branch`, `target_branch`, `validated_commit`, `description` e `checks`. O fluxo:
+- [x] **F08-T07** Escrever `OpenPullRequest`. A entrada tipada é `notification_id`, `monorepo`, `issue_number`, `source_branch`, `target_branch`, `validated_commit`, `description` e `checks`. O fluxo:
   - conferir que a notificação veio do servidor do Gendry, o que vale como identidade;
   - conferir que `GET git/ref/heads/<source_branch>` é igual a `validated_commit`; se não for, devolver `{status: "revalidate"}` (MO-08);
   - procurar um PR aberto para o head; se não houver, criá-lo com o vínculo `#<issue>`, a descrição e as verificações;
@@ -97,14 +108,14 @@ CO-01 a CO-10, MO-07, MO-08 e IN-01.
   - gravar e devolver `{status: "opened", number, url}`.
 
   Uma entrega repetida devolve a resposta registrada. Só o servidor `raven-a2a-gendry` publica essa skill, com o token do Raven, que tem permissão de PR. (F08-E07)
-- [ ] **F08-T08** Configurar o E2E:
+- [x] **F08-T08** Configurar o E2E:
   - `gendry-a` e `gendry-b`, com `DRACARYS_INSTANCE_ID` diferentes;
   - `raven-a2a-gendry`;
   - FakeAiProvider;
   - o CLI simulado como `GENDRY_AI_PROVIDER`, com o comando de teste;
   - `GENDRY_API_URL` apontando para a API pelo nome do serviço. (F08-E08)
-- [ ] **F08-T09** Escrever os testes MHL (leitor da issue nos casos #42, #44 e #45; conteúdo da reserva; interpretação das respostas de IA; montagem do pedido de PR) e os cenários E2E listados nos critérios. (F08-E09)
-- [ ] **F08-T10** Fechar na `solucao.md` os pontos em aberto resolvidos e registrar como provisórios os que dependem do usuário:
+- [x] **F08-T09** Escrever os testes MHL (leitor da issue nos casos #42, #44 e #45; conteúdo da reserva; interpretação das respostas de IA; montagem do pedido de PR) e os cenários E2E listados nos critérios. (F08-E09)
+- [x] **F08-T10** Fechar na `solucao.md` os pontos em aberto resolvidos e registrar como provisórios os que dependem do usuário:
   - campos obrigatórios da issue;
   - tratamento de dados insuficientes;
   - branch base;
@@ -144,6 +155,7 @@ Uma falha corrigível percorre o fluxo inteiro sem intervenção: issue, reserva
   - Dada a candidata `candidate-42-01` e o `changed-layout`,
   - quando o Gendry solicita a validação com o perfil indicado,
   - então o Drogon executa a candidata com esse perfil (`origin: validation`, `executed_version: candidate-42-01`, `status: succeeded`, dois pedidos), e o resultado entra no pedido de PR.
+  - A candidata também passa com `original-layout`. O Gendry valida só com a aplicação-alvo como ela está, então o próprio teste pede essa validação pela API interna (decisão do usuário de 2026-12-07).
 - **F08-CA07 (CO-07)**
   - Dado o modo CLI com o CLI simulado,
   - quando o Gendry o chama,

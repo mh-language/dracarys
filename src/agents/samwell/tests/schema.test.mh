@@ -5,7 +5,27 @@ import {Agent, Sqlite} from "../../common/db.mh"
 import {Schemas} from "../../tests/schemas.mh"
 
 tool SamwellTest {
-    cycle(date: string): any -> {monorepo: "owner/monorepo", local_date: date, automation_id: "extract-orders-legacy", source_commit: "aaa", target_framework: "net10.0", instance: "samwell-a", started_at: "2026-12-03T13:00:00Z", updated_at: "2026-12-03T13:00:00Z"}
+    source(): string -> "0123456789abcdef0123456789abcdef01234567"
+
+    verified(): string -> "89abcdef0123456789abcdef0123456789abcdef"
+
+    cycle(date: string): any -> {monorepo: "owner/monorepo", local_date: date, automation_id: "extract-orders-legacy", source_commit: self.source(), target_framework: "net10.0", instance: "samwell-a", started_at: "2026-12-03T13:00:00Z", updated_at: "2026-12-03T13:00:00Z"}
+
+    // An open check of the candidate commit on the target profile.
+    check(kind: string): any -> {cycle_id: 1, profile_id: "linux-dotnet10-x64", commit_sha: self.verified(), kind: kind, started_at: "2026-12-03T13:30:00Z"}
+
+    // The same check, ended with the result.
+    ended(kind: string, result: string): any -> self.check(kind) with {result: result, ended_at: "2026-12-03T13:31:00Z"}
+
+    // A publication whose branch was created and not pushed yet.
+    publication(cycle_id: number): any -> {cycle_id: cycle_id, automation_id: "extract-orders-legacy", source_commit: self.source(), target_framework: "net10.0", branch: "migration/extract-orders-legacy/0123456789ab", target_branch: "main", verified_commit: self.verified(), created_at: "2026-12-03T14:00:00Z", updated_at: "2026-12-03T14:00:00Z"}
+
+    // Pushed, requested from the Raven and opened.
+    pushed(cycle_id: number): any -> self.publication(cycle_id) with {published_at: "2026-12-03T14:01:00Z"}
+
+    requested(cycle_id: number): any -> self.pushed(cycle_id) with {notification_id: "0190f0aa-0000-7000-8000-0000000000c1", requested_at: "2026-12-03T14:02:00Z"}
+
+    opened(cycle_id: number): any -> self.requested(cycle_id) with {pr_number: 7, pr_url: "https://github.com/owner/monorepo/pull/7", opened_at: "2026-12-03T14:03:00Z"}
 }
 
 test samwell_schema {
@@ -25,49 +45,142 @@ test samwell_schema {
         var closed = cycle with {status: "closed", closed_at: "2026-12-03T14:00:00Z"}
         var cases = [
             {name: "closed_without_outcome", table: "cycle", row: closed with {local_date: "2026-12-05"}, constraint: "CHECK"},
-            {name: "outcome_in_progress", table: "cycle", row: cycle with {local_date: "2026-12-06", outcome: "published"}, constraint: "CHECK"},
-            {name: "blocked_without_justification", table: "cycle", row: closed with {local_date: "2026-12-07", outcome: "blocked"}, constraint: "CHECK"},
-            {name: "published_without_automation", table: "cycle", row: closed with {local_date: "2026-12-08", outcome: "published", automation_id: null}, constraint: "CHECK"},
+            {name: "outcome_in_progress", table: "cycle", row: cycle with {local_date: "2026-12-06", outcome: "proposed"}, constraint: "CHECK"},
+            {name: "blocked_without_justification", table: "cycle", row: closed with {local_date: "2026-12-07", outcome: "blocked", block_code: "DEPENDENCY_BLOCKED"}, constraint: "CHECK"},
+            {name: "blocked_without_code", table: "cycle", row: closed with {local_date: "2026-12-15", outcome: "blocked", justification: "x"}, constraint: "CHECK"},
+            {name: "code_without_block", table: "cycle", row: closed with {local_date: "2026-12-16", outcome: "failed", block_code: "DEPENDENCY_BLOCKED"}, constraint: "CHECK"},
+            {name: "unknown_code", table: "cycle", row: closed with {local_date: "2026-12-17", outcome: "blocked", justification: "x", block_code: "SOMETHING_ELSE"}, constraint: "CHECK"},
+            {name: "proposed_without_automation", table: "cycle", row: closed with {local_date: "2026-12-08", outcome: "proposed", automation_id: null}, constraint: "CHECK"},
+            {name: "published_is_no_outcome", table: "cycle", row: closed with {local_date: "2026-12-13", outcome: "published"}, constraint: "CHECK"},
             {name: "local_date_with_time", table: "cycle", row: cycle with {local_date: "2026-12-09T10:00"}, constraint: "CHECK"},
             {name: "unknown_decision", table: "cycle", row: cycle with {local_date: "2026-12-10", decision_kind: "wpf"}, constraint: "CHECK"}
         ]
 
         are_equal(Schemas.divergent_rejections(cases), [])
-        are_equal(Schemas.insert("cycle", closed with {local_date: "2026-12-11", outcome: "blocked", justification: "VALIDATION_ENVIRONMENT_UNAVAILABLE", evidence: {profile: "windows"}}), 1)
+        are_equal(Schemas.insert("cycle", closed with {local_date: "2026-12-11", outcome: "blocked", block_code: "DEPENDENCY_BLOCKED", justification: "DEPENDENCY_BLOCKED: package Interop.Excel used by Legacy.csproj: x", evidence: {project: "Legacy.csproj", dependency: "Interop.Excel"}}), 1)
+        are_equal(["CONSOLE_CONVERSION_BLOCKED", "BUILD_FAILED", "TESTS_FAILED", "WINDOWS_ONLY_API"].map((code) -> Schemas.insert("cycle", closed with {local_date: "2026-12-20", monorepo: "owner/${code}", outcome: "blocked", block_code: code, justification: code})), [1, 1, 1, 1])
         are_equal(Schemas.insert("cycle", closed with {local_date: "2026-12-12", outcome: "no_candidate", automation_id: null, source_commit: null}), 1)
+        are_equal(Schemas.insert("cycle", closed with {local_date: "2026-12-14", outcome: "proposed", decision_kind: "winforms"}), 1)
     }
 
-    describe dependencies_attempts_and_validations {
+    describe dependencies_and_attempts {
         Schemas.recreate(Agent.Samwell)
 
-        var dependency = {cycle_id: 1, kind: "package", name: "Newtonsoft.Json", version: "6.0.8", compatibility: "compatible", assessed_at: "2026-12-03T13:05:00Z"}
+        var dependency = {cycle_id: 1, project: "automations/x/X.csproj", kind: "package", name: "Newtonsoft.Json", version: "6.0.8", compatibility: "compatible", classified_by: "catalog", assessed_at: "2026-12-03T13:05:00Z"}
 
         are_equal(Schemas.insert("assessed_dependency", dependency), 1)
         is_true(Schemas.error("assessed_dependency", dependency).contains("UNIQUE"))
         is_true(Schemas.error("assessed_dependency", dependency with {name: "System.Web", compatibility: "replaceable"}).contains("CHECK"))
         is_true(Schemas.error("assessed_dependency", dependency with {name: "COM", compatibility: "maybe"}).contains("CHECK"))
+        is_true(Schemas.error("assessed_dependency", dependency with {name: "Interop.Excel", compatibility: "blocking"}).contains("CHECK"))
+        is_true(Schemas.error("assessed_dependency", dependency with {name: "Vendor.Reports", classified_by: "guess"}).contains("CHECK"))
+        is_true(Schemas.error("assessed_dependency", dependency with {name: "Vendor.Reports", project: null}).contains("NOT NULL"))
+        is_true(Schemas.error("assessed_dependency", dependency with {name: "Vendor.Reports", classified_by: null}).contains("NOT NULL"))
+
+        // The same dependency in another project of the solution is another row.
+        are_equal(Schemas.insert("assessed_dependency", dependency with {project: "libs/Core/Core.csproj"}), 1)
+        are_equal(Schemas.insert("assessed_dependency", dependency with {name: "System.Web", compatibility: "replaceable", replacement: "ASP.NET Core"}), 1)
+        are_equal(Schemas.insert("assessed_dependency", dependency with {kind: "windows_api", name: ".NET Remoting", compatibility: "blocking", detail: ".NET Remoting does not exist in modern .NET", classified_by: "ai"}), 1)
 
         var attempt = {cycle_id: 1, number: 1, instance: "samwell-a", stage: "assessment", started_at: "2026-12-03T13:00:00Z"}
 
         are_equal(Schemas.insert("cycle_attempt", attempt), 1)
         is_true(Schemas.error("cycle_attempt", attempt with {number: 2, outcome: "failed"}).contains("CHECK"))
-
-        var validation = {cycle_id: 1, profile_id: "linux-dotnet10-x64", started_at: "2026-12-03T13:30:00Z"}
-
-        are_equal(Schemas.insert("migration_validation", validation), 1)
-        is_true(Schemas.error("migration_validation", validation with {result: "approved"}).contains("CHECK"))
-        are_equal(Schemas.insert("migration_validation", validation with {result: "divergent", code: "DIVERGENCE", ended_at: "2026-12-03T13:40:00Z", source_result: {data: {total: 2}}, candidate_result: {data: {total: 3}}}), 1)
     }
 
-    describe publication_reuses_the_tag_and_waits_for_the_confirmation {
+    // F09-T05: one port per cycle, with the base and candidate commits and
+    // the lists of the port as JSON arrays.
+    describe the_port_of_a_cycle {
         Schemas.recreate(Agent.Samwell)
 
-        var publication = {cycle_id: 1, automation_id: "extract-orders-legacy", version: "2.0.0", source_commit: "aaa", target_commit: "ccc", target_framework: "net10.0", branch: "migration/extract-orders-legacy/2.0.0", tag: "migration/extract-orders-legacy/2.0.0", manifest: {automation_id: "extract-orders-legacy", version: "2.0.0"}}
+        var port = {cycle_id: 1, attempt: 2, base_commit: SamwellTest.source(), candidate_commit: SamwellTest.verified(), summary: "converted to console", files: ["automations/a/A.csproj"], changes: ["SDK-style project"], interactions: [{interaction: "reference date", replacement: "argument", detail: "parameter reference_date"}], ported_at: "2026-12-03T13:20:00Z"}
 
-        are_equal(Schemas.insert("publication", publication), 1)
-        are_equal(Sqlite.query("SELECT confirmation FROM publication")[0].confirmation, "pending")
-        is_true(Schemas.error("publication", publication with {cycle_id: 2}).contains("UNIQUE constraint failed: publication.tag"))
-        is_true(Schemas.error("publication", publication with {cycle_id: 3, tag: "t-3", confirmation: "consumed"}).contains("CHECK"))
-        are_equal(Sqlite.exec("UPDATE publication SET confirmation = 'consumed', confirmed_at = ?1", "2026-12-03T16:00:00Z"), 1)
+        are_equal(Schemas.insert("migration_port", port), 1)
+        is_true(Schemas.error("migration_port", port).contains("UNIQUE constraint failed: migration_port.cycle_id"))
+        are_equal(Schemas.insert("migration_port", port with {cycle_id: 2, interactions: []}), 1)
+
+        var cases = [
+            {name: "attempt_zero", table: "migration_port", row: port with {cycle_id: 3, attempt: 0}, constraint: "CHECK"},
+            {name: "short_base", table: "migration_port", row: port with {cycle_id: 4, base_commit: "0123456789ab"}, constraint: "CHECK"},
+            {name: "short_candidate", table: "migration_port", row: port with {cycle_id: 5, candidate_commit: "89abcdef0123"}, constraint: "CHECK"},
+            {name: "files_object", table: "migration_port", row: port with {cycle_id: 6, files: {path: "x"}}, constraint: "CHECK"},
+            {name: "changes_number", table: "migration_port", row: port with {cycle_id: 7, changes: 7}, constraint: "CHECK"},
+            {name: "interactions_object", table: "migration_port", row: port with {cycle_id: 8, interactions: {interaction: "x"}}, constraint: "CHECK"},
+            {name: "without_summary", table: "migration_port", row: port with {cycle_id: 9, summary: null}, constraint: "NOT NULL"},
+            {name: "without_candidate", table: "migration_port", row: port with {cycle_id: 10, candidate_commit: null}, constraint: "NOT NULL"}
+        ]
+
+        are_equal(Schemas.divergent_rejections(cases), [])
+    }
+
+    // F09-T01: one row per check (build, tests, ca1416) of a candidate
+    // commit, passed, failed with its blocking code, or skipped.
+    describe the_checks_of_a_candidate_commit {
+        Schemas.recreate(Agent.Samwell)
+
+        are_equal(Schemas.insert("migration_validation", SamwellTest.check("build")), 1)
+        are_equal(Schemas.insert("migration_validation", SamwellTest.ended("build", "passed")), 1)
+        are_equal(Schemas.insert("migration_validation", SamwellTest.ended("tests", "skipped")), 1)
+        are_equal(Schemas.insert("migration_validation", SamwellTest.ended("ca1416", "failed") with {code: "WINDOWS_ONLY_API", output: "Program.cs(12,9): error CA1416: This call site is reachable on all platforms. 'Registry.GetValue' is only supported on: 'windows'.", details: {api: "Microsoft.Win32.Registry.GetValue", location: "Program.cs(12,9)"}}), 1)
+        are_equal(Schemas.insert("migration_validation", SamwellTest.ended("build", "failed") with {code: "BUILD_FAILED"}), 1)
+        are_equal(Schemas.insert("migration_validation", SamwellTest.ended("tests", "failed") with {code: "TESTS_FAILED"}), 1)
+        are_equal(Sqlite.query("SELECT kind, result, code FROM migration_validation WHERE code IS NOT NULL ORDER BY id").map((row) -> [row.kind, row.result, row.code]), [["ca1416", "failed", "WINDOWS_ONLY_API"], ["build", "failed", "BUILD_FAILED"], ["tests", "failed", "TESTS_FAILED"]])
+
+        var cases = [
+            {name: "unknown_kind", table: "migration_validation", row: SamwellTest.check("run"), constraint: "CHECK"},
+            {name: "ended_without_result", table: "migration_validation", row: SamwellTest.check("build") with {ended_at: "2026-12-03T13:31:00Z"}, constraint: "CHECK"},
+            {name: "result_while_open", table: "migration_validation", row: SamwellTest.check("build") with {result: "passed"}, constraint: "CHECK"},
+            {name: "removed_result", table: "migration_validation", row: SamwellTest.ended("build", "approved"), constraint: "CHECK"},
+            {name: "failed_without_code", table: "migration_validation", row: SamwellTest.ended("build", "failed"), constraint: "CHECK"},
+            {name: "passed_with_code", table: "migration_validation", row: SamwellTest.ended("build", "passed") with {code: "BUILD_FAILED"}, constraint: "CHECK"},
+            {name: "open_with_code", table: "migration_validation", row: SamwellTest.check("build") with {code: "BUILD_FAILED"}, constraint: "CHECK"},
+            {name: "removed_code", table: "migration_validation", row: SamwellTest.ended("build", "failed") with {code: "DIVERGENCE"}, constraint: "CHECK"},
+            {name: "without_commit", table: "migration_validation", row: SamwellTest.check("build") with {commit_sha: null}, constraint: "NOT NULL"},
+            {name: "text_details", table: "migration_validation", row: SamwellTest.check("build") with {details: "{"}, constraint: "CHECK"}
+        ]
+
+        are_equal(Schemas.divergent_rejections(cases), [])
+    }
+
+    // F09-T01: the branch migration/<automation>/<12 characters of the source
+    // commit>, the verified commit, the delivery and the pull request.
+    describe the_publication_records_the_branch_the_delivery_and_the_pull_request {
+        Schemas.recreate(Agent.Samwell)
+
+        are_equal(Schemas.insert("publication", SamwellTest.publication(1)), 1)
+        are_equal(Schemas.insert("publication", SamwellTest.pushed(2)), 1)
+        are_equal(Schemas.insert("publication", SamwellTest.requested(3)), 1)
+        are_equal(Schemas.insert("publication", SamwellTest.opened(4)), 1)
+        is_true(Schemas.error("publication", SamwellTest.publication(1)).contains("UNIQUE constraint failed: publication.cycle_id"))
+
+        // A resumed publication moves verified_commit and gets a new delivery.
+        are_equal(Sqlite.exec("UPDATE publication SET verified_commit = ?2, notification_id = ?3, requested_at = ?4 WHERE cycle_id = ?1", 3, SamwellTest.source(), "0190f0aa-0000-7000-8000-0000000000c2", "2026-12-03T15:00:00Z"), 1)
+
+        var cases = [
+            {name: "branch_of_another_commit", table: "publication", row: SamwellTest.publication(10) with {branch: "migration/extract-orders-legacy/89abcdef0123"}, constraint: "publication_branch"},
+            {name: "branch_of_another_automation", table: "publication", row: SamwellTest.publication(11) with {branch: "migration/extract-orders/0123456789ab"}, constraint: "publication_branch"},
+            {name: "branch_with_the_full_commit", table: "publication", row: SamwellTest.publication(12) with {branch: "migration/extract-orders-legacy/${SamwellTest.source()}"}, constraint: "publication_branch"},
+            {name: "short_source_commit", table: "publication", row: SamwellTest.publication(13) with {source_commit: "0123456", branch: "migration/extract-orders-legacy/0123456"}, constraint: "publication_branch"},
+            {name: "without_target_branch", table: "publication", row: SamwellTest.publication(14) with {target_branch: null}, constraint: "NOT NULL"},
+            {name: "without_verified_commit", table: "publication", row: SamwellTest.publication(15) with {verified_commit: null}, constraint: "NOT NULL"},
+            {name: "requested_before_the_push", table: "publication", row: SamwellTest.publication(16) with {notification_id: "0190f0aa-0000-7000-8000-0000000000c3", requested_at: "2026-12-03T14:02:00Z"}, constraint: "CHECK"},
+            {name: "delivery_without_its_time", table: "publication", row: SamwellTest.requested(17) with {requested_at: null}, constraint: "CHECK"},
+            {name: "pull_request_without_delivery", table: "publication", row: SamwellTest.pushed(18) with {pr_number: 7, pr_url: "u", opened_at: "2026-12-03T14:03:00Z"}, constraint: "CHECK"},
+            {name: "number_without_url", table: "publication", row: SamwellTest.opened(19) with {pr_url: null}, constraint: "CHECK"},
+            {name: "number_without_opened_at", table: "publication", row: SamwellTest.opened(20) with {opened_at: null}, constraint: "CHECK"},
+            {name: "number_zero", table: "publication", row: SamwellTest.opened(21) with {pr_number: 0}, constraint: "CHECK"}
+        ]
+
+        are_equal(Schemas.divergent_rejections(cases), [])
+        are_equal(Sqlite.query("SELECT cycle_id, pr_number FROM publication WHERE pr_number IS NOT NULL"), [{cycle_id: 4, pr_number: 7}])
+    }
+
+    // The columns are exactly those of the migration by pull request.
+    describe the_publication_columns_are_those_of_the_pull_request {
+        Schemas.recreate(Agent.Samwell)
+
+        var columns = Sqlite.query("SELECT name FROM pragma_table_info('publication') ORDER BY cid").map((row) -> row.name)
+
+        are_equal(columns, ["cycle_id", "automation_id", "source_commit", "target_framework", "branch", "target_branch", "verified_commit", "notification_id", "pr_number", "pr_url", "created_at", "published_at", "requested_at", "opened_at", "updated_at"])
     }
 }

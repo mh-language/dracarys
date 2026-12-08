@@ -115,7 +115,8 @@ test startup {
 
     describe ca04_gendry_with_valid_config_exits_with_0 {
         var raw = TestConfigs.gendry()
-        var run = Startup.run_validate("gendry", raw, TestConfigs.searched_values(GendryConfig.declaration(), raw))
+        var searched = [...TestConfigs.searched_values(GendryConfig.declaration(), raw), raw.ANTHROPIC_API_KEY]
+        var run = Startup.run_validate("gendry", raw, searched)
 
         are_equal(run.exit_code, 0)
         are_equal(run.stderr, "")
@@ -123,29 +124,71 @@ test startup {
         are_equal(run.leaks, [])
     }
 
+    describe gendry_without_the_key_of_its_ai_provider_exits_with_1 {
+        var raw = TestConfigs.with_value(TestConfigs.with_value(TestConfigs.gendry(), "GENDRY_AI_PROVIDER", "codex"), "GENDRY_AI_TEST_COMMAND", "mhl,run")
+        var run = Startup.run_validate("gendry", raw, [...TestConfigs.searched_values(GendryConfig.declaration(), raw), raw.ANTHROPIC_API_KEY])
+
+        are_equal(run.exit_code, 1)
+        are_equal(Startup.message(run.stderr), "CODEX_API_KEY: missing (required by the AI provider codex); GENDRY_AI_TEST_COMMAND: only for the AI provider test")
+        are_equal(run.leaks, [])
+    }
+
+    // SAMWELL_ENABLED=false, valid on any host; enabled, below.
     describe ca04_samwell_with_valid_config_exits_with_0 {
-        var raw = TestConfigs.samwell()
+        var raw = TestConfigs.samwell_disabled()
+        var run = Startup.run_validate("samwell", raw, [...TestConfigs.searched_values(SamwellConfig.declaration(), raw), raw.ANTHROPIC_API_KEY])
+
+        are_equal(run.exit_code, 0)
+        are_equal(run.stderr, "")
+        greater_than(run.state_files, 0)
+        are_equal(run.leaks, [])
+    }
+
+    // Minimal credentials (decision of 2026-12-08): a disabled Samwell starts
+    // without the AI provider's key in its environment.
+    describe a_disabled_samwell_starts_without_the_ai_credential {
+        var raw = TestConfigs.without(TestConfigs.samwell_disabled(), "ANTHROPIC_API_KEY")
         var run = Startup.run_validate("samwell", raw, TestConfigs.searched_values(SamwellConfig.declaration(), raw))
 
         are_equal(run.exit_code, 0)
         are_equal(run.stderr, "")
-        greater_than(run.state_files, 0)
+        are_equal(run.leaks, [])
+    }
+
+    // F09-T01: with SAMWELL_ENABLED=true, the real os.platform() decides. On
+    // Linux the startup passes; on any other host (the development one) it
+    // exits with 1 and says why, without the values.
+    describe samwell_enabled_starts_only_on_linux {
+        var raw = TestConfigs.samwell()
+        var run = Startup.run_validate("samwell", raw, [...TestConfigs.searched_values(SamwellConfig.declaration(), raw), raw.ANTHROPIC_API_KEY])
+
+        if (os.platform() == "linux") {
+            are_equal(run.exit_code, 0)
+            are_equal(run.stderr, "")
+        } else {
+            are_equal(run.exit_code, 1)
+            are_equal(Startup.message(run.stderr), "SAMWELL_ENABLED: Samwell runs only on Linux, since the checks of a migration run on the Linux target profile (this instance runs ${os.platform()})")
+        }
+
         are_equal(run.leaks, [])
     }
 
     describe empty_environment_cites_every_required_one_of_each_agent {
+        // Gendry's default AI provider (claude) also needs its key (F08-T03).
+        // Samwell without SAMWELL_ENABLED is disabled and needs no AI key
+        // (decision of 2026-12-08).
         var agents = [
-            {name: "drogon", declaration: DrogonConfig.declaration()},
-            {name: "raven", declaration: RavenConfig.declaration()},
-            {name: "gendry", declaration: GendryConfig.declaration()},
-            {name: "samwell", declaration: SamwellConfig.declaration()}
+            {name: "drogon", declaration: DrogonConfig.declaration(), extra: []},
+            {name: "raven", declaration: RavenConfig.declaration(), extra: []},
+            {name: "gendry", declaration: GendryConfig.declaration(), extra: ["ANTHROPIC_API_KEY: missing (required by the AI provider claude)"]},
+            {name: "samwell", declaration: SamwellConfig.declaration(), extra: []}
         ]
 
         for (var agent in agents) {
             var run = Startup.run_validate(agent.name, {}, [])
 
             are_equal(run.exit_code, 1)
-            are_equal(Startup.message(run.stderr), Startup.missing(agent.declaration))
+            are_equal(Startup.message(run.stderr), [Startup.missing(agent.declaration), ...agent.extra].join("; "))
         }
     }
 
@@ -162,8 +205,8 @@ test startup {
     }
 
     describe invalid_credential_and_url_values_do_not_appear {
-        var raw = TestConfigs.with_value(TestConfigs.samwell(), "SAMWELL_RAVEN_URL", "raven-k9q2-no-scheme")
-        var searched = TestConfigs.searched_values(SamwellConfig.declaration(), raw)
+        var raw = TestConfigs.with_value(TestConfigs.samwell_disabled(), "SAMWELL_RAVEN_URL", "raven-k9q2-no-scheme")
+        var searched = [...TestConfigs.searched_values(SamwellConfig.declaration(), raw), raw.ANTHROPIC_API_KEY]
         var run = Startup.run_validate("samwell", raw, searched)
 
         are_equal(run.exit_code, 1)

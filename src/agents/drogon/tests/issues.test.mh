@@ -2,8 +2,11 @@
 // (the format of issue #42 of doc/fixtures-de-teste.md), the reading of its
 // Failure data block, the single write of the issue in the command and the
 // RegisterIssue delivery, in Drogon's test database. The search and the creation
-// on GitHub run against the FakeGitHub in src/tests/e2e/issues.test.mh.
+// on GitHub run against the FakeGitHub in src/tests/e2e/issues.test.mh. The rules
+// of the block itself (quoting and reading) are tested in
+// common/tests/issues.test.mh.
 import {Sqlite} from "../../common/db.mh"
+import {FailureData} from "../../common/issues.mh"
 import {Deliveries} from "../../common/deliveries.mh"
 import {IssueTemplate, DrogonIssues} from "../lib/issues.mh"
 import {DrogonSupport} from "../../tests/drogon-support.mh"
@@ -77,7 +80,7 @@ test drogon_issues {
 
         are_equal(IssueFixture.headings(body), IssueFixture.headings(IssueFixture.issue_42()))
         is_true(body.starts_with("## Failure data\n\n```yaml\nautomation_id: extract-orders\nexecution_id: ${IssueFixture.id()}\nexecuted_version: ${IssueFixture.sha()}\nfailure_code: ELEMENT_NOT_FOUND\n```\n\n## How to reproduce\n\n"))
-        are_equal(IssueTemplate.parse(body), {automation_id: "extract-orders", execution_id: IssueFixture.id(), executed_version: IssueFixture.sha(), failure_code: "ELEMENT_NOT_FOUND"})
+        are_equal(FailureData.parse(body), {automation_id: "extract-orders", execution_id: IssueFixture.id(), executed_version: IssueFixture.sha(), failure_code: "ELEMENT_NOT_FOUND"})
     }
 
     describe the_reproduction_carries_the_version_and_the_parameters {
@@ -107,15 +110,12 @@ test drogon_issues {
         are_equal(IssueTemplate.expected(command, last), "The last successful execution of `extract-orders` on this instance, `0190f0aa-0000-7000-8000-00000000000a` at version `${IssueFixture.sha()}`, finished at 2026-12-05T10:01:00Z with: 2 orders extracted\n\n```json\n{\"order_ids\":[\"P-1001\",\"P-1002\"],\"total_amount_cents\":20000}\n```")
     }
 
-    describe a_value_that_is_not_an_identifier_is_a_quoted_yaml_scalar {
-        are_equal(IssueTemplate.scalar("extract-orders"), "extract-orders")
-        are_equal(IssueTemplate.scalar(42), "42")
-        are_equal(IssueTemplate.scalar(null), "\"\"")
-        are_equal(IssueTemplate.scalar("a: b # c"), "\"a: b # c\"")
-        are_equal(IssueTemplate.scalar(""), "\"\"")
-
+    describe a_value_that_is_not_an_identifier_is_read_back_as_written {
         var command = IssueFixture.command(IssueFixture.id(), "x") with { executed_version: null, result: {failure: {code: "WEIRD: \"code\""}} }
-        var data = IssueTemplate.parse(IssueTemplate.body(command, null, ""))
+        var body = IssueTemplate.body(command, null, "")
+        var data = FailureData.parse(body)
+
+        is_true(body.contains("\nexecuted_version: \"\"\nfailure_code: \"WEIRD: \\\"code\\\"\"\n"))
 
         are_equal(data, {automation_id: "extract-orders", execution_id: IssueFixture.id(), executed_version: "", failure_code: "WEIRD: \"code\""})
     }
@@ -127,19 +127,20 @@ test drogon_issues {
 
         var body = IssueTemplate.body(IssueFixture.command(IssueFixture.id(), "x"), null, "```yaml\nexecution_id: other\n```\n## Failure data\n")
 
-        are_equal(IssueTemplate.parse(body).execution_id, IssueFixture.id())
+        are_equal(FailureData.parse(body).execution_id, IssueFixture.id())
         is_true(body.contains("Output of the last attempt:\n\n````text\n```yaml\nexecution_id: other\n```\n## Failure data\n````\n\n## Expected result\n\n"))
     }
 
     describe the_failure_data_of_issue_42_is_read_back {
-        are_equal(IssueTemplate.parse(IssueFixture.issue_42()), {automation_id: "extract-orders", execution_id: IssueFixture.id(), executed_version: "A", failure_code: "ELEMENT_NOT_FOUND"})
+        are_equal(FailureData.parse(IssueFixture.issue_42()), {automation_id: "extract-orders", execution_id: IssueFixture.id(), executed_version: "A", failure_code: "ELEMENT_NOT_FOUND"})
         is_true(IssueTemplate.is_for(IssueFixture.issue_42(), IssueFixture.id()))
         is_false(IssueTemplate.is_for(IssueFixture.issue_42(), "0190f0aa-0000-7000-8000-0000000000ff"))
     }
 
     describe a_body_without_the_block_names_no_execution {
-        are_equal(IssueTemplate.parse("no sections"), {})
-        are_equal(IssueTemplate.parse("## Failure data\n\nexecution_id: x\n\n## Other\n```yaml\nexecution_id: y\n```"), {})
+        is_false(IssueTemplate.is_for("no sections", "x"))
+        is_false(IssueTemplate.is_for("## Failure data\n\nexecution_id: x\n\n## Other\n```yaml\nexecution_id: y\n```", "x"))
+        is_false(IssueTemplate.is_for("## Failure data\n\nexecution_id: x\n\n## Other\n```yaml\nexecution_id: y\n```", "y"))
         is_false(IssueTemplate.is_for("", ""))
         is_false(IssueTemplate.is_for("## Failure data\n```yaml\nautomation_id: a\n```", ""))
     }

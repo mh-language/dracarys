@@ -10,7 +10,12 @@
 //   passes through tail, limited to 64 KiB;
 // - the child would get mhl's whole environment, --env-file included. try_run
 //   removes the Dracarys credentials (CommonVariables.credential_names) with
-//   env_remove:, except those that the call names in env_keep.
+//   env_remove:, except those that the call names in env_keep;
+// - env sets variables in the child's environment through the env: option of
+//   cmd.exec, on every platform, after the removal. It never carries a
+//   credential: a name of the credential list fails (those reach a child only
+//   from mhl's environment, through env_keep). Git sets GIT_CEILING_DIRECTORIES
+//   with it (see git.mh).
 //
 // The arguments can be left out of messages with sensitive: true. The argv
 // never carries credentials: they stay in the environment (see git.mh).
@@ -19,8 +24,9 @@ import {CommonVariables} from "variables.mh"
 /// Options of a call. The timeout comes from env: timeout_variable names the
 /// variable with the duration, and timeout is the default when it is empty.
 /// env_keep names the credentials of CommonVariables.credential_names that the
-/// child needs; the others never reach it.
-export type ShellOptions = { cwd?: string, timeout?: string, timeout_variable?: string, sensitive?: bool, env_keep?: string[] }
+/// child needs; the others never reach it. env sets variables in the child's
+/// environment ({NAME: "value"}), never a credential.
+export type ShellOptions = { cwd?: string, timeout?: string, timeout_variable?: string, sensitive?: bool, env_keep?: string[], env?: any }
 
 /// Result of a call. failure is empty when the process ended on its own; in
 /// the other cases, exit_code is negative and failure states the reason.
@@ -42,14 +48,16 @@ export tool Shell {
     // Runs the command and returns {stdout, stderr, exit_code, failure} without throwing.
     // Own codes: -1 TIMEOUT, -2 EXECUTABLE_NOT_FOUND, -3 CWD_NOT_FOUND
     // and -4 START_FAILED. It throws only on a wrong call: a missing timeout
-    // variable or an env_keep name outside the credential list.
+    // variable, an env_keep name outside the credential list or an env entry
+    // that is refused (child_variables).
     try_run(argv: string[], options: ShellOptions): ShellResult {
         var timeout = self.timeout_from(options)
         var cwd = options?.cwd ?? ""
         var removed = self.removed_credentials(options?.env_keep ?? [])
+        var variables = self.child_variables(options?.env ?? {})
 
         try {
-            var r = if (cwd.is_empty()) cmd.exec(argv, timeout: timeout, on_timeout: "result", env_remove: removed) else cmd.exec(argv, timeout: timeout, cwd: cwd, on_timeout: "result", env_remove: removed)
+            var r = if (cwd.is_empty()) cmd.exec(argv, timeout: timeout, on_timeout: "result", env_remove: removed, env: variables) else cmd.exec(argv, timeout: timeout, cwd: cwd, on_timeout: "result", env_remove: removed, env: variables)
 
             return self.from_result(r, timeout)
         } catch (e) {
@@ -68,6 +76,28 @@ export tool Shell {
         }
 
         return names.filter((name) -> !keep.contains(name))
+    }
+
+    // The variables of the env option, checked: each name is a variable name and
+    // each value a string, and no name is a credential of the list, which reaches
+    // a child only from mhl's environment (env_keep). The message cites names,
+    // never values.
+    child_variables(variables: any): any {
+        var names = variables.keys()
+        var invalid = names.filter((name) -> !name.matches("[A-Za-z_][A-Za-z0-9_]*") || !is_string(variables.get(name)))
+
+        if (!invalid.is_empty()) {
+            fail("env: not a variable name with a text value: ${invalid.join(", ")}")
+        }
+
+        var credentials = CommonVariables.credential_names()
+        var refused = names.filter((name) -> credentials.contains(name))
+
+        if (!refused.is_empty()) {
+            fail("env: a credential reaches a child only through env_keep: ${refused.join(", ")}")
+        }
+
+        return variables
     }
 
     // Turns the value returned by cmd.exec into a result. A timed-out process

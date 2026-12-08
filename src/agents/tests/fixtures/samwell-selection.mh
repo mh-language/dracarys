@@ -1,0 +1,33 @@
+// Fixture of the process tests of Samwell's selection (F09-T03,
+// samwell/tests/selection.test.mh): the selection of samwell/lib/selection.mh
+// in a process with Samwell's environment, where the GitHub token lives. The
+// run:
+// - validates Samwell's variables (formats only);
+// - fetches the base copy and reads the tip of SAMWELL_BASE_BRANCH
+//   (MigrationCycle.check_profile, as the cycle does before the selection);
+// - runs the selection at that tip and writes its lines with the date of the
+//   input, as the cycle does;
+// - prints "selection: <json>": the report (commit, candidates in order,
+//   automations left out with the skip as text).
+// A failure of the selection fails the run, with its message on stderr.
+import {Config} from "../../common/config.mh"
+import {SamwellConfig} from "../../samwell/validate.mh"
+import {CycleConfig, MigrationCycle} from "../../samwell/lib/cycle.mh"
+import {MigrationSelection} from "../../samwell/lib/selection.mh"
+
+/// Runs Samwell's selection at the tip of the base branch and prints the report.
+workflow SamwellSelectionRun {
+    /// The date of the lines (YYYY-MM-DD).
+    input date: string = "2026-12-08"
+
+    step Run {
+        Config.require_valid(SamwellConfig.declaration())
+
+        var settings = CycleConfig.read()
+        var check = MigrationCycle.check_profile(settings)
+        var report = MigrationSelection.at_commit(MigrationCycle.selection_settings(settings), MigrationCycle.base(settings), MigrationCycle.control(settings), check.commit)
+
+        MigrationSelection.note(date, report)
+        log("selection: ${json.stringify(report)}")
+    }
+}

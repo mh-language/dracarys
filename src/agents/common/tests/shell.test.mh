@@ -216,6 +216,44 @@ test shell {
         is_true(message.contains("env_keep: not a credential of CommonVariables.credential_names: HOME, X_GITHUB_PAT"))
     }
 
+    describe env_sets_variables_in_the_child_with_or_without_a_cwd {
+        var print = ["sh", "-c", "printf '%s|%s' \"$DRACARYS_SHELL_PROBE\" \"$HOME\""]
+
+        are_equal(Shell.must_run(print, {env: {DRACARYS_SHELL_PROBE: "set by env"}}).stdout, "set by env|${env("HOME")}")
+        are_equal(Shell.must_run(print, {cwd: "/", env: {DRACARYS_SHELL_PROBE: "with cwd"}}).stdout, "with cwd|${env("HOME")}")
+        are_equal(Shell.must_run(print, {}).stdout, "|${env("HOME")}")
+        are_equal(Shell.child_variables({}), {})
+    }
+
+    describe env_refuses_a_credential_an_invalid_name_and_a_non_text_value {
+        var credential = ""
+        var name = ""
+        var value = ""
+
+        try {
+            Shell.try_run(["true"], {env: {DRACARYS_SHELL_PROBE: "x", GITHUB_TOKEN: "env-value-never-cited"}})
+        } catch (e) {
+            credential = "${e}"
+        }
+
+        try {
+            Shell.try_run(["true"], {env: {"BAD-NAME": "x"}})
+        } catch (e) {
+            name = "${e}"
+        }
+
+        try {
+            Shell.try_run(["true"], {env: {DRACARYS_SHELL_PROBE: 1}})
+        } catch (e) {
+            value = "${e}"
+        }
+
+        is_true(credential.contains("env: a credential reaches a child only through env_keep: GITHUB_TOKEN"))
+        is_false(credential.contains("env-value-never-cited"))
+        is_true(name.contains("env: not a variable name with a text value: BAD-NAME"))
+        is_true(value.contains("env: not a variable name with a text value: DRACARYS_SHELL_PROBE"))
+    }
+
     describe tail_keeps_short_text {
         are_equal(Shell.tail("abc", 10), "abc")
         are_equal(Shell.tail("", 10), "")

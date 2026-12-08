@@ -1,12 +1,13 @@
 // Deliveries: the pending A2A notifications of a sender (Drogon, Gendry,
 // Samwell) to the Three-Eyed Raven (F07-E04): RegisterIssue from Drogon and
-// OpenPullRequest from Gendry and Samwell (the migration by pull request
-// removed RegisterRelease; the delivery table drops it in F09-T01). The table delivery lives in the
-// sender's own SQLite (the same DDL in the three schemas); the caller opens it
-// with Db.open(Agent.<sender>) before calling here.
+// OpenPullRequest from Gendry (fix pull requests) and Samwell (migration pull
+// requests). operations() is the list, and the CHECK of delivery.operation
+// accepts exactly it. The table delivery lives in the sender's own SQLite (the
+// same DDL in the three schemas); the caller opens it with
+// Db.open(Agent.<sender>) before calling here.
 //
 // - record writes the delivery, pending, before any send, with a new
-//   notification_id (UUID v7). Every resend repeats that id, and the skill on the
+//   notification_id (UUID v7); record_as, with an id the caller chose. Every resend repeats that id, and the skill on the
 //   Raven is idempotent by it: the A2A server does not deduplicate.
 // - process sends the due pending deliveries (message/send) and asks the server
 //   about the sent ones (tasks/get), and writes each transition:
@@ -36,6 +37,10 @@
 //   every call.
 // - Each write is conditional on the status read, so a delivery is never moved
 //   from a status it no longer has.
+// - cancel ends a pending delivery that the sender must no longer send
+//   (Gendry: the attempt lost its reservation, F08-CA10): terminal, never
+//   sent again, with the reason in error. A sent one is already with the
+//   Raven and stays as it is.
 import {Sqlite} from "db.mh"
 import {Shell} from "shell.mh"
 import {A2a, A2aTarget, A2aOutcome, A2aOutcomeKind} from "a2a.mh"
@@ -69,7 +74,12 @@ export tool Deliveries {
     }
 
     // Writes a pending delivery, before any send. Returns its notification_id.
-    record(operation: string, payload: any, now: string): string {
+    record(operation: string, payload: any, now: string): string -> self.record_as(uuid.v7(), operation, payload, now)
+
+    // Like record, with a notification_id that the caller generated and wrote
+    // first (Gendry's handoff, F08-T04). A delivery with that id already
+    // recorded is left as it is, so the caller can repeat the call.
+    record_as(notification_id: string, operation: string, payload: any, now: string): string {
         if (!self.operations().contains(operation)) {
             fail("unknown delivery operation: ${operation}")
         }
@@ -78,11 +88,13 @@ export tool Deliveries {
             fail("the payload of a delivery must be an object")
         }
 
-        var id = uuid.v7()
+        if (!uuid.is_valid(notification_id)) {
+            fail("the notification_id of a delivery must be a UUID")
+        }
 
-        Sqlite.exec("INSERT INTO delivery (notification_id, operation, payload, status, attempts, created_at, updated_at) VALUES (?1, ?2, ?3, 'pending', 0, ?4, ?4)", id, operation, payload, now)
+        Sqlite.exec("INSERT INTO delivery (notification_id, operation, payload, status, attempts, created_at, updated_at) VALUES (?1, ?2, ?3, 'pending', 0, ?4, ?4) ON CONFLICT (notification_id) DO NOTHING", notification_id, operation, payload, now)
 
-        return id
+        return notification_id
     }
 
     find(notification_id: string): any -> Sqlite.queryRow("SELECT notification_id, operation, payload, status, a2a_task, attempts, response, error, created_at, updated_at FROM delivery WHERE notification_id = ?1", notification_id)
@@ -228,6 +240,10 @@ export tool Deliveries {
 
         return Sqlite.exec(sql, row.notification_id, change.status, change?.a2a_task, change.attempts, change?.response, change?.error, now, row.status) == 1
     }
+
+    // Ends a pending delivery without sending it: terminal, with error
+    // "cancelled: <reason>". Returns whether it was pending.
+    cancel(notification_id: string, reason: string, now: string): bool -> Sqlite.exec("UPDATE delivery SET status = 'terminal', error = ?2, updated_at = ?3 WHERE notification_id = ?1 AND status = 'pending'", notification_id, "cancelled: ${Shell.summary(reason)}", now) == 1
 
     // At the sender's start: the deliveries held by a 401 get one more try.
     // Returns how many.

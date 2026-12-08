@@ -1,0 +1,136 @@
+// Issues: the "Failure data" block of the fix issue, the contract between its
+// writer, Drogon (drogon/lib/issues.mh, F07-T02), and its reader, Gendry
+// (gendry/lib/issue.mh, F08-T01). It is the block of issue #42 of
+// doc/fixtures-de-teste.md:
+//
+//     ## Failure data
+//
+//     ```yaml
+//     automation_id: extract-orders
+//     execution_id: cd1d4754-e57a-4162-8f4a-d9ab2df7f107
+//     executed_version: A
+//     failure_code: ELEMENT_NOT_FOUND
+//     ```
+//
+// - MHL has no YAML parser, so the block is a subset of YAML: one "key: value"
+//   line per field, at the top level.
+// - The writer (section, yaml, scalar) writes the four fields in order. A value
+//   is plain when it is an identifier and a JSON string otherwise (a valid YAML
+//   double-quoted scalar), so a value never breaks the block.
+// - The reader (parse) takes the first "## Failure data" section of the body
+//   and, in it, the first ```yaml (or ```yml) block before the next "## "
+//   heading. A later section, and a fenced block in the output that Drogon
+//   quotes in other sections, are never read. In the block:
+//   - a line is "key: value", with a key of lowercase letters and underscores;
+//     other lines are skipped;
+//   - the first line of a key wins;
+//   - a value in double quotes is read as a JSON string, one in single quotes
+//     with '' as an escaped quote, and a plain one ends before a " #" comment;
+//     a quoted value that does not parse stays as written.
+//   The result is {} without the section or without its block.
+
+export tool FailureData {
+    heading(): string -> "## Failure data"
+
+    // The fields of the block, in order.
+    fields(): string[] -> ["automation_id", "execution_id", "executed_version", "failure_code"]
+
+    // The section of the body: the heading and the yaml block of the data.
+    section(data: any): string -> "${self.heading()}\n\n```yaml\n${self.yaml(data)}\n```"
+
+    yaml(data: any): string -> self.fields().map((name) -> "${name}: ${self.scalar(data.get(name, null))}").join("\n")
+
+    // A YAML scalar: plain for an identifier, a JSON string (a valid YAML
+    // double-quoted scalar) for anything else.
+    scalar(value: any): string {
+        if (value == null) {
+            return "\"\""
+        }
+
+        var text = "${value}"
+
+        if (text.matches("[A-Za-z0-9][A-Za-z0-9._/@+-]*")) {
+            return text
+        }
+
+        return json.stringify(text)
+    }
+
+    // The fields of the first Failure data block of a body ({} without one).
+    parse(body: string): any {
+        var data = {}
+        var stage = 0
+
+        for (var line in body.replace("\r\n", "\n").split("\n")) {
+            var text = line.trim()
+
+            if (stage == 0 && text == self.heading()) {
+                stage = 1
+            } else if (stage == 1 && (text == "```yaml" || text == "```yml")) {
+                stage = 2
+            } else if (stage == 1 && text.starts_with("## ")) {
+                stage = 3
+            } else if (stage == 2 && text.starts_with("```")) {
+                stage = 3
+            } else if (stage == 2) {
+                data = self.add_pair(data, text)
+            }
+        }
+
+        return data
+    }
+
+    // data with the "key: value" of the line, when the key is new.
+    add_pair(data: any, line: string): any {
+        var parts = line.split(":")
+
+        if (parts.size() < 2) {
+            return data
+        }
+
+        var key = parts[0].trim()
+
+        if (!key.matches("[a-z_]+") || data.keys().contains(key)) {
+            return data
+        }
+
+        var result = data
+
+        result[key] = self.unquote(parts[1..].join(":").trim())
+
+        return result
+    }
+
+    // The text of a trimmed YAML scalar.
+    unquote(value: string): string {
+        if (value.starts_with("\"")) {
+            return self.double_quoted(value)
+        }
+
+        if (value.size() >= 2 && value.starts_with("'") && value.ends_with("'")) {
+            return value.substring(1, value.size() - 1).replace("''", "'")
+        }
+
+        return self.plain(value)
+    }
+
+    // A JSON string, or the value as written when it is not one.
+    double_quoted(value: string): string {
+        try {
+            var parsed = json.parse(value)
+
+            return if (is_string(parsed)) parsed else value
+        } catch (e) {
+            return value
+        }
+    }
+
+    // A plain scalar without its comment: "#" at the start or after a blank.
+    plain(value: string): string {
+        if (value.starts_with("#")) {
+            return ""
+        }
+
+        return value.replace("\t#", " #").split(" #")[0].trim()
+    }
+}

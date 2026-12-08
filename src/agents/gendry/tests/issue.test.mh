@@ -1,0 +1,215 @@
+// Tests of gendry/lib/issue.mh (F08-T01, F08-T09): the reading of the fix issue
+// with the bodies of issues #42 to #45 of doc/fixtures-de-teste.md and the
+// catalog of the test monorepo (src/tests/test-monorepo/dracarys.json): the
+// problems in their order (F08-CA05), the enablement of CO-04 (F08-CA04), a
+// missing field, a body without the section and a body with two sections.
+import {FixIssue} from "../lib/issue.mh"
+import {FailureData} from "../../common/issues.mh"
+import {Config} from "../../common/config.mh"
+import {TestSupport} from "../../tests/support.mh"
+
+tool FixIssueFixture {
+    // The automations of the test monorepo's index.
+    catalog(): string[] -> FixIssue.catalog_ids(fs.read(fs.join(TestSupport.agents_root(), "..", "tests", "test-monorepo", "dracarys.json")), "test-monorepo")
+
+    // GENDRY_ENABLED_AUTOMATIONS of an instance that fixes only extract-orders.
+    enabled(): string[] -> Config.to_list("extract-orders")
+
+    // The body of issue #42 of doc/fixtures-de-teste.md, as written there.
+    // Built from its lines: a """ string keeps the indentation of the source.
+    issue_42(): string -> [
+        "## Failure data",
+        "",
+        "```yaml",
+        "automation_id: extract-orders",
+        "execution_id: cd1d4754-e57a-4162-8f4a-d9ab2df7f107",
+        "executed_version: A",
+        "failure_code: ELEMENT_NOT_FOUND",
+        "```",
+        "",
+        "## How to reproduce",
+        "",
+        "Run `extract-orders` with `reference_date` set to `2026-12-03` and select `changed-layout` in the test application.",
+        "",
+        "## Observed result",
+        "",
+        "Version A looks for `orders`. The application returns `orders-v2` and the automation exits with code 2.",
+        "",
+        "## Expected result",
+        "",
+        "The automation extracts P-1001 and P-1002 in order, with a total amount of 20000 cents. The original layout is still accepted."
+    ].join("\n")
+
+    data_42(): any -> {automation_id: "extract-orders", execution_id: "cd1d4754-e57a-4162-8f4a-d9ab2df7f107", executed_version: "A", failure_code: "ELEMENT_NOT_FOUND"}
+
+    // Issue #42 with a line of its block replaced ("" removes the line).
+    variant(name: string, line: string): string {
+        var old = "${name}: ${self.data_42().get(name)}\n"
+        var body = self.issue_42()
+
+        if (!body.contains(old)) {
+            fail("issue #42 has no line ${old}")
+        }
+
+        return body.replace(old, if (line.is_empty()) "" else "${line}\n")
+    }
+
+    // The variations of doc/fixtures-de-teste.md, each with its own execution_id.
+    issue_43(): string -> self.variant("automation_id", "automation_id: extract-orders-audit").replace("cd1d4754-e57a-4162-8f4a-d9ab2df7f107", "0190f0aa-0000-7000-8000-000000000043")
+
+    issue_44(): string -> self.variant("automation_id", "").replace("cd1d4754-e57a-4162-8f4a-d9ab2df7f107", "0190f0aa-0000-7000-8000-000000000044")
+
+    issue_45(): string -> self.variant("automation_id", "automation_id: unknown-automation").replace("cd1d4754-e57a-4162-8f4a-d9ab2df7f107", "0190f0aa-0000-7000-8000-000000000045")
+}
+
+test fix_issue {
+    describe the_catalog_is_the_index_of_the_test_monorepo {
+        are_equal(FixIssueFixture.catalog(), ["extract-orders", "extract-orders-audit", "extract-orders-winforms"])
+    }
+
+    describe issue_42_is_valid_and_enabled {
+        var reading = FixIssue.read(FixIssueFixture.issue_42(), FixIssueFixture.catalog())
+
+        are_equal(reading, {ok: true, data: FixIssueFixture.data_42(), problem: ""})
+        is_true(FixIssue.is_enabled(reading.data.automation_id, FixIssueFixture.enabled()))
+    }
+
+    // F08-CA04: a valid issue of an automation outside the enabled set.
+    describe issue_43_is_valid_but_not_enabled {
+        var reading = FixIssue.read(FixIssueFixture.issue_43(), FixIssueFixture.catalog())
+
+        is_true(reading.ok)
+        are_equal(reading.problem, "")
+        are_equal(reading.data, {automation_id: "extract-orders-audit", execution_id: "0190f0aa-0000-7000-8000-000000000043", executed_version: "A", failure_code: "ELEMENT_NOT_FOUND"})
+        is_false(FixIssue.is_enabled(reading.data.automation_id, FixIssueFixture.enabled()))
+        is_true(FixIssue.is_enabled(reading.data.automation_id, Config.to_list("extract-orders, extract-orders-audit")))
+    }
+
+    // F08-CA05: the automation id is not given.
+    describe issue_44_has_no_automation_id {
+        var reading = FixIssue.read(FixIssueFixture.issue_44(), FixIssueFixture.catalog())
+
+        are_equal(reading, {ok: false, data: {execution_id: "0190f0aa-0000-7000-8000-000000000044", executed_version: "A", failure_code: "ELEMENT_NOT_FOUND"}, problem: "AUTOMATION_ID_MISSING"})
+    }
+
+    describe a_blank_automation_id_is_a_missing_one {
+        var blank = ["automation_id:", "automation_id: \"\"", "automation_id: ''", "automation_id: \"  \"", "automation_id: # none"]
+
+        are_equal(blank.map((line) -> FixIssue.read(FixIssueFixture.variant("automation_id", line), FixIssueFixture.catalog()).problem), ["AUTOMATION_ID_MISSING", "AUTOMATION_ID_MISSING", "AUTOMATION_ID_MISSING", "AUTOMATION_ID_MISSING", "AUTOMATION_ID_MISSING"])
+    }
+
+    // F08-CA05: the automation is not in the catalog, and the data still names it.
+    describe issue_45_names_an_unknown_automation {
+        var reading = FixIssue.read(FixIssueFixture.issue_45(), FixIssueFixture.catalog())
+
+        are_equal(reading.problem, "AUTOMATION_UNKNOWN")
+        is_false(reading.ok)
+        are_equal(reading.data.automation_id, "unknown-automation")
+        is_false(FixIssue.is_enabled(reading.data.automation_id, FixIssueFixture.enabled()))
+    }
+
+    describe the_catalog_decides_what_is_unknown {
+        are_equal(FixIssue.read(FixIssueFixture.issue_42(), []).problem, "AUTOMATION_UNKNOWN")
+        are_equal(FixIssue.read(FixIssueFixture.issue_45(), ["unknown-automation"]).problem, "")
+        are_equal(FixIssue.read(FixIssueFixture.variant("automation_id", "automation_id: Extract-Orders"), FixIssueFixture.catalog()).problem, "AUTOMATION_UNKNOWN")
+    }
+
+    describe each_missing_required_field_is_named {
+        var names = ["execution_id", "executed_version", "failure_code"]
+        var removed = names.map((name) -> FixIssue.read(FixIssueFixture.variant(name, ""), FixIssueFixture.catalog()))
+
+        are_equal(removed.map((reading) -> reading.problem), ["FIELD_MISSING:execution_id", "FIELD_MISSING:executed_version", "FIELD_MISSING:failure_code"])
+        are_equal(removed.map((reading) -> reading.ok), [false, false, false])
+        are_equal(removed[1].data, {automation_id: "extract-orders", execution_id: "cd1d4754-e57a-4162-8f4a-d9ab2df7f107", failure_code: "ELEMENT_NOT_FOUND"})
+    }
+
+    // Drogon writes "" for a field it lacks: a command without a version.
+    describe a_blank_required_field_is_a_missing_one {
+        var body = "${FailureData.section({automation_id: "extract-orders", execution_id: "e1", executed_version: null, failure_code: "TIMEOUT"})}\n\n## How to reproduce\n"
+
+        are_equal(FixIssue.read(body, FixIssueFixture.catalog()), {ok: false, data: {automation_id: "extract-orders", execution_id: "e1", executed_version: "", failure_code: "TIMEOUT"}, problem: "FIELD_MISSING:executed_version"})
+        are_equal(FixIssue.read(FixIssueFixture.variant("failure_code", "failure_code: '   '"), FixIssueFixture.catalog()).problem, "FIELD_MISSING:failure_code")
+    }
+
+    // automation_id first, then the catalog, then the other fields in block order.
+    describe the_problems_follow_a_stable_order {
+        var catalog = FixIssueFixture.catalog()
+        var without_id_and_code = FixIssueFixture.variant("automation_id", "").replace("failure_code: ELEMENT_NOT_FOUND\n", "")
+        var unknown_without_execution = FixIssueFixture.issue_45().replace("execution_id: 0190f0aa-0000-7000-8000-000000000045\n", "")
+        var without_execution_and_code = FixIssueFixture.variant("execution_id", "").replace("failure_code: ELEMENT_NOT_FOUND\n", "")
+        var without_version_and_code = FixIssueFixture.variant("executed_version", "").replace("failure_code: ELEMENT_NOT_FOUND\n", "")
+
+        are_equal(FixIssue.read(without_id_and_code, catalog).problem, "AUTOMATION_ID_MISSING")
+        are_equal(FixIssue.read(unknown_without_execution, catalog).problem, "AUTOMATION_UNKNOWN")
+        are_equal(FixIssue.read(without_execution_and_code, catalog).problem, "FIELD_MISSING:execution_id")
+        are_equal(FixIssue.read(without_version_and_code, catalog).problem, "FIELD_MISSING:executed_version")
+    }
+
+    describe a_body_without_the_section_has_no_automation_id {
+        var catalog = FixIssueFixture.catalog()
+        var no_heading = FixIssueFixture.issue_42().replace("## Failure data", "## Failure details")
+        var no_block = FixIssueFixture.issue_42().replace("```yaml", "```text")
+
+        are_equal(FixIssue.read("", catalog), {ok: false, data: {}, problem: "AUTOMATION_ID_MISSING"})
+        are_equal(FixIssue.read(no_heading, catalog), {ok: false, data: {}, problem: "AUTOMATION_ID_MISSING"})
+        are_equal(FixIssue.read(no_block, catalog), {ok: false, data: {}, problem: "AUTOMATION_ID_MISSING"})
+    }
+
+    // The first "## Failure data" section wins, as in Drogon's reading.
+    describe a_body_with_two_sections_is_read_from_the_first {
+        var catalog = FixIssueFixture.catalog()
+        var valid_then_unknown = "${FixIssueFixture.issue_42()}\n\n${FixIssueFixture.issue_45()}"
+        var unknown_then_valid = "${FixIssueFixture.issue_45()}\n\n${FixIssueFixture.issue_42()}"
+
+        are_equal(FixIssue.read(valid_then_unknown, catalog), {ok: true, data: FixIssueFixture.data_42(), problem: ""})
+        are_equal(FixIssue.read(unknown_then_valid, catalog).problem, "AUTOMATION_UNKNOWN")
+        are_equal(FixIssue.read(unknown_then_valid, catalog).data.execution_id, "0190f0aa-0000-7000-8000-000000000045")
+
+        // A later section does not complete the first one.
+        var incomplete_then_valid = "${FixIssueFixture.variant("failure_code", "")}\n\n${FixIssueFixture.issue_42()}"
+
+        are_equal(FixIssue.read(incomplete_then_valid, catalog).problem, "FIELD_MISSING:failure_code")
+    }
+
+    describe data_keeps_the_other_keys_of_the_block {
+        var body = FixIssueFixture.variant("failure_code", "failure_code: ELEMENT_NOT_FOUND\nprofile: linux-dotnet8-x64")
+        var reading = FixIssue.read(body, FixIssueFixture.catalog())
+
+        is_true(reading.ok)
+        are_equal(reading.data, FixIssueFixture.data_42() with { profile: "linux-dotnet8-x64" })
+    }
+
+    describe the_catalog_takes_only_valid_entries_of_a_valid_index {
+        var index = "{\"automations\": {\"b-one\": \"automations/b/dracarys.json\", \"a-two\": \"a/dracarys.json\", \"Bad_Id\": \"x/dracarys.json\", \"no-manifest\": \"x/other.json\", \"outside\": \"../x/dracarys.json\"}, \"profiles\": {}}"
+
+        are_equal(FixIssue.catalog_ids(index, "v1"), ["a-two", "b-one"])
+        are_equal(FixIssue.catalog_ids("{\"automations\": {}, \"profiles\": {}}", "v1"), [])
+    }
+
+    describe a_version_without_a_valid_index_has_no_catalog {
+        var messages = []
+
+        for (var text in [null, "not json", "{\"automations\": {}}", "{\"automations\": [], \"profiles\": {}}"]) {
+            try {
+                FixIssue.catalog_ids(text, "v1")
+                messages += ["no failure"]
+            } catch (e) {
+                messages += ["${e}"]
+            }
+        }
+
+        are_equal(messages.size(), 4)
+        is_true(messages[0].contains("dracarys.json is not in version v1"))
+        is_true(messages[1].contains("dracarys.json: not a JSON object"))
+        is_true(messages[2].contains("dracarys.json: missing field profiles"))
+        is_true(messages[3].contains("dracarys.json: automations must be an object"))
+    }
+
+    describe is_enabled_is_membership_in_the_list {
+        are_equal(FixIssue.is_enabled("extract-orders", ["extract-orders"]), true)
+        are_equal(FixIssue.is_enabled("extract-orders", []), false)
+        are_equal(FixIssue.is_enabled("Extract-Orders", ["extract-orders"]), false)
+        are_equal(FixIssue.is_enabled("", ["extract-orders"]), false)
+        are_equal(FixIssue.is_enabled("extract-orders-audit", Config.to_list("extract-orders,extract-orders-audit")), true)
+    }
+}

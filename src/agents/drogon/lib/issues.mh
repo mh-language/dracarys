@@ -9,9 +9,9 @@
 //   parameters), "Observed result" (the summary, the failure message, the exit
 //   code and the end of the output of the last attempt) and "Expected result"
 //   (the last successful execution of the automation on this instance, or a
-//   default text), with the label dracarys:fix. The YAML values are plain when
-//   they are identifiers and JSON strings otherwise, so a value never breaks the
-//   block. parse reads the block back: the first "## Failure data" section wins.
+//   default text), with the label dracarys:fix. The Failure data block is
+//   FailureData (common/issues.mh), the contract that Gendry reads with the same
+//   rule: the first "## Failure data" section wins.
 // - DrogonIssues opens the issue without duplicates: before creating, it looks
 //   for an open issue with the label whose Failure data has the same
 //   execution_id; after creating, it writes the number in command.issue_number
@@ -24,6 +24,7 @@
 //   Deliveries module sends it.
 import {Config} from "../../common/config.mh"
 import {Shell} from "../../common/shell.mh"
+import {FailureData} from "../../common/issues.mh"
 import {Sqlite} from "../../common/db.mh"
 import {GitHub, GitHubRepository, GitHubIssue} from "../../common/github.mh"
 import {A2aTarget} from "../../common/a2a.mh"
@@ -43,7 +44,7 @@ export tool IssueTemplate {
 
     title(command: any): string -> "${command.automation_id} fails with ${self.failure_code(command)}"
 
-    // The four fields of the Failure data block, in order.
+    // The four fields of the Failure data block (FailureData.fields()).
     failure_data(command: any): any -> {
         automation_id: command.automation_id,
         execution_id: command.id,
@@ -51,15 +52,12 @@ export tool IssueTemplate {
         failure_code: self.failure_code(command)
     }
 
-    field_names(): string[] -> ["automation_id", "execution_id", "executed_version", "failure_code"]
-
     // The body of the issue. last is the last successful execution of the
     // automation (null when there is none); output is the end of the output of
     // the last attempt ("" when there is none).
     body(command: any, last: any, output: string): string {
         var sections = [
-            "## Failure data",
-            "```yaml\n${self.yaml(self.failure_data(command))}\n```",
+            FailureData.section(self.failure_data(command)),
             "## How to reproduce",
             self.reproduce(command),
             "## Observed result",
@@ -69,24 +67,6 @@ export tool IssueTemplate {
         ]
 
         return "${sections.join("\n\n")}\n"
-    }
-
-    yaml(data: any): string -> self.field_names().map((name) -> "${name}: ${self.scalar(data.get(name, null))}").join("\n")
-
-    // A YAML scalar: plain for an identifier, a JSON string (a valid YAML
-    // double-quoted scalar) for anything else.
-    scalar(value: any): string {
-        if (value == null) {
-            return "\"\""
-        }
-
-        var text = "${value}"
-
-        if (text.matches("[A-Za-z0-9][A-Za-z0-9._/@+-]*")) {
-            return text
-        }
-
-        return json.stringify(text)
     }
 
     reproduce(command: any): string {
@@ -137,67 +117,8 @@ export tool IssueTemplate {
         return "${fence}${language}\n${text}\n${fence}"
     }
 
-    // The fields of the first Failure data block of a body ({} without one).
-    parse(body: string): any {
-        var data = {}
-        var stage = 0
-
-        for (var line in body.replace("\r\n", "\n").split("\n")) {
-            var text = line.trim()
-
-            if (stage == 0 && text == "## Failure data") {
-                stage = 1
-            } else if (stage == 1 && (text == "```yaml" || text == "```yml")) {
-                stage = 2
-            } else if (stage == 1 && text.starts_with("## ")) {
-                stage = 3
-            } else if (stage == 2 && text.starts_with("```")) {
-                stage = 3
-            } else if (stage == 2) {
-                data = self.add_pair(data, text)
-            }
-        }
-
-        return data
-    }
-
-    // data with the "key: value" of the line, when the key is new.
-    add_pair(data: any, line: string): any {
-        var parts = line.split(":")
-
-        if (parts.size() < 2) {
-            return data
-        }
-
-        var key = parts[0].trim()
-
-        if (!key.matches("[a-z_]+") || data.get(key, null) != null) {
-            return data
-        }
-
-        var result = data
-
-        result[key] = self.unquote(parts[1..].join(":").trim())
-
-        return result
-    }
-
-    unquote(value: string): string {
-        if (!value.starts_with("\"")) {
-            return value
-        }
-
-        try {
-            var parsed = json.parse(value)
-
-            return if (is_string(parsed)) parsed else value
-        } catch (e) {
-            return value
-        }
-    }
-
     // True when the body's Failure data names the execution (never for an empty id).
-    is_for(body: string, execution_id: string): bool -> !execution_id.trim().is_empty() && "${self.parse(body).get("execution_id", "") ?? ""}" == execution_id
+    is_for(body: string, execution_id: string): bool -> !execution_id.trim().is_empty() && "${FailureData.parse(body).get("execution_id", "") ?? ""}" == execution_id
 }
 
 export tool DrogonIssues {

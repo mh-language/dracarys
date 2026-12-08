@@ -1,0 +1,135 @@
+// Tests of common/issues.mh (F07-T02, F08-T01): the Failure data block of the
+// fix issue, as Drogon writes it and as Drogon and Gendry read it. The body of
+// issue #42 is the one of doc/fixtures-de-teste.md.
+import {FailureData} from "../issues.mh"
+
+tool FailureFixture {
+    data_42(): any -> {automation_id: "extract-orders", execution_id: "cd1d4754-e57a-4162-8f4a-d9ab2df7f107", executed_version: "A", failure_code: "ELEMENT_NOT_FOUND"}
+
+    // A body whose Failure data block has these lines.
+    body(lines: string[]): string -> "## Failure data\n\n```yaml\n${lines.join("\n")}\n```\n\n## How to reproduce\n\nRun it.\n"
+
+    // The body of issue #42 of doc/fixtures-de-teste.md, as written there.
+    // Built from its lines: a """ string keeps the indentation of the source.
+    issue_42(): string -> [
+        "## Failure data",
+        "",
+        "```yaml",
+        "automation_id: extract-orders",
+        "execution_id: cd1d4754-e57a-4162-8f4a-d9ab2df7f107",
+        "executed_version: A",
+        "failure_code: ELEMENT_NOT_FOUND",
+        "```",
+        "",
+        "## How to reproduce",
+        "",
+        "Run `extract-orders` with `reference_date` set to `2026-12-03` and select `changed-layout` in the test application.",
+        "",
+        "## Observed result",
+        "",
+        "Version A looks for `orders`. The application returns `orders-v2` and the automation exits with code 2.",
+        "",
+        "## Expected result",
+        "",
+        "The automation extracts P-1001 and P-1002 in order, with a total amount of 20000 cents. The original layout is still accepted."
+    ].join("\n")
+}
+
+test failure_data {
+    describe the_section_is_the_block_of_issue_42 {
+        are_equal(FailureData.fields(), ["automation_id", "execution_id", "executed_version", "failure_code"])
+        are_equal(FailureData.section(FailureFixture.data_42()), "## Failure data\n\n```yaml\nautomation_id: extract-orders\nexecution_id: cd1d4754-e57a-4162-8f4a-d9ab2df7f107\nexecuted_version: A\nfailure_code: ELEMENT_NOT_FOUND\n```")
+        is_true(FailureFixture.issue_42().starts_with(FailureData.section(FailureFixture.data_42())))
+    }
+
+    describe the_block_of_issue_42_is_read_back {
+        are_equal(FailureData.parse(FailureFixture.issue_42()), FailureFixture.data_42())
+        are_equal(FailureData.parse(FailureData.section(FailureFixture.data_42())), FailureFixture.data_42())
+        are_equal(FailureData.parse(FailureFixture.issue_42().replace("\n", "\r\n")), FailureFixture.data_42())
+        are_equal(FailureData.parse(FailureFixture.issue_42().replace("```yaml", "```yml")), FailureFixture.data_42())
+    }
+
+    // Only the four fields are written, in order; a missing one is "".
+    describe the_writer_writes_the_four_fields_in_order {
+        var data = {failure_code: "TIMEOUT", extra: "x", automation_id: "a"}
+
+        are_equal(FailureData.yaml(data), "automation_id: a\nexecution_id: \"\"\nexecuted_version: \"\"\nfailure_code: TIMEOUT")
+    }
+
+    describe a_value_that_is_not_an_identifier_is_a_quoted_yaml_scalar {
+        are_equal(FailureData.scalar("extract-orders"), "extract-orders")
+        are_equal(FailureData.scalar("0123456789abcdef0123456789abcdef01234567"), "0123456789abcdef0123456789abcdef01234567")
+        are_equal(FailureData.scalar(42), "42")
+        are_equal(FailureData.scalar(null), "\"\"")
+        are_equal(FailureData.scalar("a: b # c"), "\"a: b # c\"")
+        are_equal(FailureData.scalar("'quoted'"), "\"'quoted'\"")
+        are_equal(FailureData.scalar(""), "\"\"")
+    }
+
+    describe every_written_value_reads_back_as_written {
+        var values = ["extract-orders", "a: b # c", "WEIRD: \"code\"", "'single'", "# not a comment", "tab\there", "line\nbreak", "ção", ""]
+        var read = values.map((value) -> FailureData.parse(FailureData.section({automation_id: value})).automation_id)
+
+        are_equal(read, values)
+    }
+
+    describe a_body_without_the_section_or_its_block_has_no_data {
+        are_equal(FailureData.parse(""), {})
+        are_equal(FailureData.parse("no sections"), {})
+        are_equal(FailureData.parse("```yaml\nautomation_id: a\n```"), {})
+        are_equal(FailureData.parse("## Failure data\n\nautomation_id: a\n\n## Other\n```yaml\nautomation_id: b\n```"), {})
+        are_equal(FailureData.parse("## Failure data\n\n```json\n{\"automation_id\": \"a\"}\n```"), {})
+        are_equal(FailureData.parse("### Failure data\n\n```yaml\nautomation_id: a\n```"), {})
+    }
+
+    describe the_first_section_wins {
+        var other = FailureFixture.body(["automation_id: other", "execution_id: x"])
+
+        are_equal(FailureData.parse("${FailureFixture.issue_42()}\n${other}"), FailureFixture.data_42())
+        are_equal(FailureData.parse("${other}\n${FailureFixture.issue_42()}"), {automation_id: "other", execution_id: "x"})
+
+        // A first section without a block hides a later one.
+        are_equal(FailureData.parse("## Failure data\n\nnone\n\n${FailureFixture.issue_42()}"), {})
+    }
+
+    describe the_first_block_of_the_section_wins {
+        var body = "## Failure data\n\n```yaml\nautomation_id: a\n```\n\n```yaml\nautomation_id: b\nexecution_id: c\n```"
+
+        are_equal(FailureData.parse(body), {automation_id: "a"})
+    }
+
+    describe the_first_line_of_a_key_wins {
+        are_equal(FailureData.parse(FailureFixture.body(["automation_id: a", "automation_id: b"])), {automation_id: "a"})
+        are_equal(FailureData.parse(FailureFixture.body(["automation_id:", "automation_id: b"])), {automation_id: ""})
+    }
+
+    describe only_key_value_lines_with_a_lowercase_key_count {
+        var lines = ["# a comment", "- item", "plain text", "Automation_Id: x", "automation-id: y", "  failure_code:  TIMEOUT  ", "note: a: b"]
+
+        are_equal(FailureData.parse(FailureFixture.body(lines)), {failure_code: "TIMEOUT", note: "a: b"})
+    }
+
+    describe quoted_values_and_comments_follow_yaml {
+        var lines = [
+            "automation_id: \"extract-orders\"",
+            "execution_id: 'it''s'",
+            "executed_version: A # the version",
+            "failure_code: # nothing",
+            "message: \"a \\\"b\\\" \\u00e7\"",
+            "broken: \"not closed",
+            "url: http://host:8080/a#b",
+            "empty: ''"
+        ]
+
+        are_equal(FailureData.parse(FailureFixture.body(lines)), {
+            automation_id: "extract-orders",
+            execution_id: "it's",
+            executed_version: "A",
+            failure_code: "",
+            message: "a \"b\" ç",
+            broken: "\"not closed",
+            url: "http://host:8080/a#b",
+            empty: ""
+        })
+    }
+}

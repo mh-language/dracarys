@@ -1,11 +1,14 @@
-// Tests of the pure rule of samwell/validate.mh (F01-T08, F01-T10). The process
+// Tests of the pure rules of samwell/validate.mh (F01-T08, F01-T10, F09-T01,
+// F09-T04): the variables, the combination of the AI variables and, with
+// SAMWELL_ENABLED=true, the platform. The process
 // (mhl run with env -i) is in tests/startup.test.mh.
 import {SamwellConfig} from "../validate.mh"
 import {Config} from "../../common/config.mh"
+import {AutomationContract} from "../../common/automations.mh"
 import {TestConfigs} from "../../tests/configs.mh"
 
 test validate_samwell {
-    describe declares_the_f01_t08_variables_in_order {
+    describe declares_the_variables_in_order {
         are_equal(Config.names(SamwellConfig.declaration()), [
             "DRACARYS_INSTANCE_ID",
             "DRACARYS_DATA_DIR",
@@ -17,11 +20,16 @@ test validate_samwell {
             "SAMWELL_DAILY_TIME",
             "SAMWELL_TIME_ZONE",
             "SAMWELL_ELIGIBLE_AUTOMATIONS",
+            "SAMWELL_BASE_BRANCH",
             "SAMWELL_TARGET_DOTNET",
-            "SAMWELL_VALIDATION_PROFILES",
+            "SAMWELL_TARGET_PROFILE",
             "SAMWELL_AI_MODE",
             "SAMWELL_AI_PROVIDER",
             "SAMWELL_AI_MODEL",
+            "SAMWELL_AI_RETRY_HTTP",
+            "SAMWELL_AI_API_URL",
+            "SAMWELL_AI_TEST_COMMAND",
+            "SAMWELL_AI_TIMEOUT",
             "SAMWELL_GITHUB_TOKEN",
             "SAMWELL_RAVEN_URL",
             "SAMWELL_RAVEN_TOKEN"
@@ -33,12 +41,17 @@ test validate_samwell {
         are_equal(SamwellConfig.problems(TestConfigs.samwell()), [])
     }
 
+    // Without SAMWELL_ENABLED, Samwell is disabled: the AI key is not required
+    // (decision of 2026-12-08); with it, the default provider's key is.
     describe empty_environment_reports_every_required_one_in_order {
         var declaration = SamwellConfig.declaration()
         var expected = TestConfigs.required(declaration).map((name) -> "${name}: missing")
 
         are_equal(SamwellConfig.problems({}), expected)
-        are_equal(expected.size(), 13)
+        are_equal(SamwellConfig.problems({SAMWELL_ENABLED: "true"}), [...expected, "ANTHROPIC_API_KEY: missing (required by the AI provider claude)"])
+        are_equal(expected.size(), 14)
+        includes(expected, "SAMWELL_BASE_BRANCH: missing")
+        includes(expected, "SAMWELL_TARGET_PROFILE: missing")
     }
 
     describe each_required_one_missing_or_empty_is_reported_alone {
@@ -58,7 +71,11 @@ test validate_samwell {
             "SAMWELL_ENABLED=false",
             "SAMWELL_AI_MODE=CLI",
             "SAMWELL_AI_PROVIDER=claude",
-            "SAMWELL_AI_MODEL="
+            "SAMWELL_AI_MODEL=",
+            "SAMWELL_AI_RETRY_HTTP=503",
+            "SAMWELL_AI_API_URL=",
+            "SAMWELL_AI_TEST_COMMAND=",
+            "SAMWELL_AI_TIMEOUT=30m"
         ])
         are_equal(TestConfigs.divergent_optional(declaration, TestConfigs.samwell()), [])
     }
@@ -67,6 +84,7 @@ test validate_samwell {
         var declaration = SamwellConfig.declaration()
         var valid = TestConfigs.samwell()
         var target = "expected format: modern .NET TargetFramework netX.Y (for example, net10.0)"
+        var profile = "expected format: profile id of the index dracarys.json (letters, digits, dots, hyphens or underscores, starting with a letter or digit)"
         var cases = [
             {name: "SAMWELL_ENABLED", value: "1", problem: "expected format: true or false"},
             {name: "SAMWELL_DAILY_TIME", value: "10h", problem: "expected format: HH:MM, from 00:00 to 23:59"},
@@ -75,7 +93,14 @@ test validate_samwell {
             {name: "SAMWELL_TARGET_DOTNET", value: "10", problem: target},
             {name: "SAMWELL_TARGET_DOTNET", value: "net48", problem: target},
             {name: "SAMWELL_TARGET_DOTNET", value: "net10.0-windows", problem: target},
-            {name: "SAMWELL_AI_PROVIDER", value: "Claude", problem: "expected format: one of claude, codex, copilot, anthropic, openai"},
+            {name: "SAMWELL_TARGET_PROFILE", value: "linux dotnet10", problem: profile},
+            {name: "SAMWELL_TARGET_PROFILE", value: "-linux", problem: profile},
+            {name: "SAMWELL_TARGET_PROFILE", value: "../linux", problem: profile},
+            {name: "SAMWELL_TARGET_PROFILE", value: "linux,windows", problem: profile},
+            {name: "SAMWELL_AI_PROVIDER", value: "Claude", problem: "expected format: one of claude, codex, copilot, anthropic, openai, test"},
+            {name: "SAMWELL_AI_TIMEOUT", value: "30", problem: "expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)"},
+            {name: "SAMWELL_AI_RETRY_HTTP", value: "99", problem: "expected format: comma-separated list of HTTP status codes from 100 to 599 (for example, 503 or 429,503)"},
+            {name: "SAMWELL_AI_API_URL", value: "ai-host", problem: "expected format: URL https:// or http://"},
             {name: "SAMWELL_RAVEN_URL", value: "raven", problem: "expected format: URL https:// or http://"}
         ]
         var divergent = cases.filter((item) -> TestConfigs.problems_with(declaration, valid, item.name, item.value) != ["${item.name}: ${item.problem}"])
@@ -89,6 +114,96 @@ test validate_samwell {
         for (var value in ["net8.0", "net10.0", "net12.0"]) {
             are_equal(SamwellConfig.problems(TestConfigs.with_value(valid, "SAMWELL_TARGET_DOTNET", value)), [])
         }
+    }
+
+    // The format of SAMWELL_TARGET_PROFILE is the rule of the index's profile
+    // ids (AutomationContract.is_profile_id): the same values pass and fail.
+    describe target_profile_takes_the_profile_ids_of_the_index {
+        var valid = TestConfigs.samwell()
+        var values = ["linux-dotnet10-x64", "Linux_Net10.x64", "a", "9", "-a", ".a", "a/b", "a b", "a,b", "linux-dotnet10-x64-windows"]
+        var divergent = values.filter((value) -> SamwellConfig.problems(TestConfigs.with_value(valid, "SAMWELL_TARGET_PROFILE", value)).is_empty() != AutomationContract.is_profile_id(value))
+
+        are_equal(divergent, [])
+        are_equal(values.filter((value) -> AutomationContract.is_profile_id(value)), ["linux-dotnet10-x64", "Linux_Net10.x64", "a", "9", "linux-dotnet10-x64-windows"])
+    }
+
+    describe the_base_branch_is_required_text {
+        var valid = TestConfigs.samwell()
+
+        are_equal(SamwellConfig.problems(TestConfigs.with_value(valid, "SAMWELL_BASE_BRANCH", "trunk/2026")), [])
+        are_equal(SamwellConfig.problems(TestConfigs.without(valid, "SAMWELL_BASE_BRANCH")), ["SAMWELL_BASE_BRANCH: missing"])
+    }
+
+    describe the_validation_profiles_variable_is_gone {
+        var names = Config.names(SamwellConfig.declaration())
+
+        is_false(names.contains("SAMWELL_VALIDATION_PROFILES"))
+        are_equal(SamwellConfig.problems(TestConfigs.samwell() with { SAMWELL_VALIDATION_PROFILES: "linux-dotnet10-x64" }), [])
+    }
+
+    // F09-T01: the checks run on the Linux target profile, so Samwell enabled
+    // runs only on Linux; disabled, it validates anywhere.
+    describe enabled_samwell_runs_only_on_linux {
+        var enabled = TestConfigs.samwell()
+        var disabled = TestConfigs.samwell_disabled()
+        var outside = (platform) -> "SAMWELL_ENABLED: Samwell runs only on Linux, since the checks of a migration run on the Linux target profile (this instance runs ${platform})"
+
+        are_equal(enabled.SAMWELL_ENABLED, "true")
+        are_equal(SamwellConfig.problems_on(enabled, "linux"), [])
+        are_equal(SamwellConfig.problems_on(enabled, "darwin"), [outside("darwin")])
+        are_equal(SamwellConfig.problems_on(enabled, "windows"), [outside("windows")])
+        are_equal(SamwellConfig.problems_on(enabled with { SAMWELL_ENABLED: " true " }, "windows"), [outside("windows")])
+
+        for (var platform in ["linux", "darwin", "windows"]) {
+            are_equal(SamwellConfig.problems_on(disabled, platform), [])
+            are_equal(SamwellConfig.problems_on(TestConfigs.without(enabled, "SAMWELL_ENABLED"), platform), [])
+        }
+    }
+
+    // The platform's problem comes after the variables', in the same message,
+    // and an invalid SAMWELL_ENABLED has only its own problem.
+    describe the_platform_problem_follows_the_problems_of_the_variables {
+        var enabled = TestConfigs.samwell()
+
+        are_equal(SamwellConfig.problems_on(TestConfigs.without(enabled, "SAMWELL_TARGET_PROFILE"), "windows"), [
+            "SAMWELL_TARGET_PROFILE: missing",
+            "SAMWELL_ENABLED: Samwell runs only on Linux, since the checks of a migration run on the Linux target profile (this instance runs windows)"
+        ])
+        are_equal(SamwellConfig.problems_on(enabled with { SAMWELL_ENABLED: "TRUE" }, "windows"), ["SAMWELL_ENABLED: expected format: true or false"])
+        are_equal(SamwellConfig.platform_problems({}, "windows"), [])
+    }
+
+    // Minimal credentials (decision of 2026-12-08): a disabled Samwell never
+    // calls the AI, so neither the provider's key nor the combination of the
+    // AI variables is required; the format of each one still is.
+    describe a_disabled_samwell_needs_no_ai_credential {
+        var disabled = TestConfigs.samwell_disabled()
+        var without_key = TestConfigs.without(disabled, "ANTHROPIC_API_KEY")
+        var wrong_mode = TestConfigs.with_value(without_key, "SAMWELL_AI_MODE", "CLI")
+
+        are_equal(SamwellConfig.problems(without_key), [])
+        are_equal(SamwellConfig.problems(wrong_mode), [])
+        are_equal(SamwellConfig.problems(TestConfigs.without(disabled, "SAMWELL_AI_MODEL")), [])
+        are_equal(SamwellConfig.problems(TestConfigs.with_value(without_key, "SAMWELL_AI_PROVIDER", "Claude")), ["SAMWELL_AI_PROVIDER: expected format: one of claude, codex, copilot, anthropic, openai, test"])
+        are_equal(SamwellConfig.ai_problems(without_key), [])
+        are_equal(SamwellConfig.ai_problems(TestConfigs.with_value(without_key, "SAMWELL_ENABLED", "true")), ["ANTHROPIC_API_KEY: missing (required by the AI provider anthropic)"])
+        are_equal([SamwellConfig.is_enabled(disabled), SamwellConfig.is_enabled(TestConfigs.samwell()), SamwellConfig.is_enabled({}), SamwellConfig.is_enabled({SAMWELL_ENABLED: "TRUE"})], [false, true, false, false])
+    }
+
+    // F09-T04: the combination of the AI variables, as Gendry's
+    // (AiConfig.problems): the provider of the mode, its key, the model of the
+    // API mode and the test command only with the provider test.
+    describe the_ai_variables_are_checked_together {
+        var valid = TestConfigs.samwell()
+        var cli = TestConfigs.with_value(TestConfigs.without(valid, "ANTHROPIC_API_KEY"), "SAMWELL_AI_MODE", "CLI")
+
+        are_equal(SamwellConfig.problems(TestConfigs.without(valid, "ANTHROPIC_API_KEY")), ["ANTHROPIC_API_KEY: missing (required by the AI provider anthropic)"])
+        are_equal(SamwellConfig.problems(cli), ["SAMWELL_AI_PROVIDER: expected format: one of claude, codex, copilot, test in CLI mode"])
+        are_equal(SamwellConfig.problems(TestConfigs.with_value(cli, "SAMWELL_AI_PROVIDER", "codex")), ["CODEX_API_KEY: missing (required by the AI provider codex)"])
+        are_equal(SamwellConfig.problems(TestConfigs.without(valid, "SAMWELL_AI_MODEL")), ["SAMWELL_AI_MODEL: missing (required in API mode)"])
+        are_equal(SamwellConfig.problems(TestConfigs.with_value(cli, "SAMWELL_AI_PROVIDER", "test")), ["SAMWELL_AI_TEST_COMMAND: missing (required by the AI provider test)"])
+        are_equal(SamwellConfig.problems(TestConfigs.with_value(TestConfigs.with_value(cli, "SAMWELL_AI_PROVIDER", "test"), "SAMWELL_AI_TEST_COMMAND", "sh,-c,exit 3")), [])
+        are_equal(SamwellConfig.problems(TestConfigs.with_value(valid, "SAMWELL_AI_TEST_COMMAND", "sh")), ["SAMWELL_AI_TEST_COMMAND: only for the AI provider test"])
     }
 
     describe credentials_are_sensitive_and_end_in_token {

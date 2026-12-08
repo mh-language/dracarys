@@ -1,7 +1,8 @@
-// Tests of fake-cli.mh (F03-T10, F03-CA11). The copies of version A live in
-// .mhl/test-tmp/fake-cli/ and are deleted at the end of each case. The process
-// cases run `mhl run fake-cli.mh` with the copy as cwd, as the agents of Phase 08
-// start an AI CLI, and with the state outside the copy.
+// Tests of fake-cli.mh (F03-T10, F03-CA11) and of its E2E wrapper, fake-cli.sh
+// (F08-T09). The copies of version A live in .mhl/test-tmp/fake-cli/ and are
+// deleted at the end of each case. The process cases run `mhl run fake-cli.mh`
+// (or `sh fake-cli.sh`) with the copy as cwd, as the agents of Phase 08 start
+// an AI CLI, and with the state outside the copy.
 import {FakeCli, FakeAiCli} from "fake-cli.mh"
 import {FixturePatch} from "fixture-patch.mh"
 import {FixtureDocument} from "fixture-document.mh"
@@ -42,6 +43,17 @@ tool FakeCliFixture {
         var flags = inputs.flat_map((input) -> ["--input", input])
 
         return cmd.exec([os.executable(), "run", file, "--env-file", "/dev/null", "--state-dir", fs.join(root, "state"), ...flags], cwd: cwd, timeout: 120s)
+    }
+
+    // Runs the E2E's wrapper, `sh fake-cli.sh <mode> <root>/cwd.log
+    // <root>/state [<snapshot> <root>/snapshot.log]`, in cwd, with the
+    // directory of this mhl first in PATH. snapshot: a URL, or "" for none.
+    run_wrapper(cwd: string, mode: string, root: string, snapshot: string): any {
+        var file = fs.join(FixtureDocument.repository_root(), "src", "tests", "fake-ai", "fake-cli.sh")
+        var path = "${fs.join(os.executable(), "..")}:${env("PATH")}"
+        var extra = if (snapshot.is_empty()) [] else [snapshot, fs.join(root, "snapshot.log")]
+
+        return cmd.exec(["sh", file, mode, fs.join(root, "cwd.log"), fs.join(root, "state"), ...extra], cwd: cwd, env: {PATH: path}, timeout: 120s)
     }
 
     // The leftover patches of fake-cli.mh in the system temporary directory.
@@ -223,6 +235,44 @@ test fake_cli {
         is_true(result.stdout.contains("fake AI CLI: simulated failure (mode cli-failure)"))
         is_true(result.stderr.contains("fake AI CLI: simulated failure (mode cli-failure)"))
         are_equal(FakeCliFixture.selectors(copy), FixtureDocument.selectors_a())
+
+        TestSupport.discard("fake-cli")
+    }
+
+    // F08-T09: the E2E's wrapper (fake-cli.sh) records its working directory
+    // and the snapshot outside the copy, and prints the summary first,
+    // without mhl's own lines.
+    describe the_e2e_wrapper_records_its_directory_and_prints_the_summary_first {
+        var root = TestSupport.temp_dir("fake-cli")
+        var copy = FakeCliFixture.copy_of_a(root)
+        var state = fs.join(root, "github-state.json")
+
+        fs.write(state, "{\"repositories\":[]}")
+
+        var result = FakeCliFixture.run_wrapper(copy, "cli-success", root, "file://${Shell.must_run(["pwd", "-P"], {cwd: root}).stdout.trim()}/github-state.json")
+        var lines = result.stdout.split("\n").map((line) -> line.trim()).filter((line) -> !line.is_empty())
+        var real = Shell.must_run(["pwd", "-P"], {cwd: copy}).stdout.trim()
+
+        are_equal(result.exit_code, 0)
+        are_equal(lines, [FixturePatch.summary()])
+        are_equal(fs.read(fs.join(root, "cwd.log")), "${real}\n")
+        are_equal(fs.read(fs.join(root, "snapshot.log")), "{\"repositories\":[]}\n")
+        are_equal(FakeCliFixture.selectors(copy), FixtureDocument.selectors_b())
+        are_equal(TestSupport.files(copy), [fs.join(copy, FixturePatch.file())])
+
+        TestSupport.discard("fake-cli")
+    }
+
+    describe the_e2e_wrapper_keeps_the_failure_and_its_exit_code {
+        var root = TestSupport.temp_dir("fake-cli")
+        var copy = FakeCliFixture.copy_of_a(root)
+        var result = FakeCliFixture.run_wrapper(copy, "cli-failure", root, "")
+
+        are_not_equal(result.exit_code, 0)
+        are_equal(result.stdout.trim(), "fake AI CLI: simulated failure (mode cli-failure)")
+        is_true(result.stderr.contains("fake AI CLI: simulated failure (mode cli-failure)"))
+        are_equal(FakeCliFixture.selectors(copy), FixtureDocument.selectors_a())
+        is_false(fs.exists(fs.join(root, "snapshot.log")))
 
         TestSupport.discard("fake-cli")
     }

@@ -16,6 +16,8 @@
 -- "Failure data" block; problem, the reason of an issue that does not
 -- proceed (AUTOMATION_ID_MISSING, AUTOMATION_UNKNOWN, FIELD_MISSING:<name>).
 -- ignored: automation outside GENDRY_ENABLED_AUTOMATIONS (CO-04).
+-- body_version is the git blob SHA-1 of the body read (F08-T04): with
+-- insufficient_data, the comment of that version is already on the issue.
 CREATE TABLE IF NOT EXISTS issue (
     number           INTEGER PRIMARY KEY CHECK (number >= 1),
     automation_id    TEXT,
@@ -25,6 +27,7 @@ CREATE TABLE IF NOT EXISTS issue (
     data             JSON CHECK (data IS NULL OR json_type(data) IS 'object'),
     state            TEXT NOT NULL DEFAULT 'new' CHECK (state IN ('new', 'ignored', 'insufficient_data', 'in_progress', 'in_review', 'failed')),
     problem          TEXT,
+    body_version     TEXT,
     read_at          TEXT NOT NULL,
     updated_at       TEXT NOT NULL
 );
@@ -34,12 +37,14 @@ CREATE INDEX IF NOT EXISTS issue_state ON issue (state, updated_at);
 -- Fix attempts of each issue (the initial one counts toward
 -- GENDRY_MAX_ATTEMPTS). stage is the last recorded stage of the flow; the
 -- open attempt has no outcome, and startup resumes those of its own
--- instance.
+-- instance. closing is the last stage of an attempt whose end is decided
+-- (details.closing: in_review, fix_failed or release); details carries what
+-- each stage records for the next one (gendry/lib/fix.mh).
 CREATE TABLE IF NOT EXISTS fix_attempt (
     issue_number INTEGER NOT NULL CHECK (issue_number >= 1),
     number       INTEGER NOT NULL CHECK (number >= 1),
     instance     TEXT NOT NULL,                      -- DRACARYS_INSTANCE_ID
-    stage        TEXT NOT NULL,                      -- reservation, branch, ai, verification, candidate, validation, publication, handoff
+    stage        TEXT NOT NULL,                      -- reservation, branch, ai, verification, candidate, validation, publication, handoff, closing
     branch       TEXT,                               -- fix/<n>-<automation>
     ai_provider  TEXT,
     started_at   TEXT NOT NULL,
@@ -58,7 +63,7 @@ CREATE INDEX IF NOT EXISTS fix_attempt_open ON fix_attempt (instance, ended_at);
 -- Prepared candidates: the local commit of the fix and the tar exported to
 -- DRACARYS_DATA_DIR/candidates/<id>.tar, which Drogon materializes in the validation.
 CREATE TABLE IF NOT EXISTS candidate (
-    id            TEXT PRIMARY KEY,                  -- candidate-<issue>-<attempt>
+    id            TEXT PRIMARY KEY,                  -- candidate-<issue>-<NN>[-<instance>]
     issue_number  INTEGER NOT NULL CHECK (issue_number >= 1),
     attempt       INTEGER NOT NULL CHECK (attempt >= 1),
     automation_id TEXT NOT NULL,
@@ -110,11 +115,13 @@ CREATE INDEX IF NOT EXISTS handoff_issue ON handoff (issue_number, status);
 -- begin: delivery (the same DDL in drogon, gendry and samwell)
 -- Pending deliveries of A2A notifications to the Three-Eyed Raven (Phase 07). The
 -- same notification_id (UUID v7) goes in every resend, until a terminal
--- response. operation is the A2A skill; a2a_task, the task id on the server;
--- error, the reason for a refusal or for a 401. Dates ISO 8601 UTC with Z.
+-- response. operation is the A2A skill (Deliveries.operations(): RegisterIssue
+-- from Drogon, OpenPullRequest from Gendry and Samwell); a2a_task, the task id
+-- on the server; error, the reason for a refusal or for a 401. Dates ISO 8601
+-- UTC with Z.
 CREATE TABLE IF NOT EXISTS delivery (
     notification_id TEXT PRIMARY KEY,
-    operation       TEXT NOT NULL CHECK (operation IN ('RegisterIssue', 'OpenPullRequest', 'RegisterRelease')),
+    operation       TEXT NOT NULL CHECK (operation IN ('RegisterIssue', 'OpenPullRequest')),
     payload         JSON NOT NULL CHECK (json_type(payload) IS 'object'),
     status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'terminal')),
     a2a_task        TEXT,

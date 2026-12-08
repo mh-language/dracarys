@@ -1,0 +1,457 @@
+// Tests of Gendry's loop (F08-T06, gendry/gendry.mh and gendry/lib/loop.mh).
+//
+// - Pure rules: the holds after each outcome, the attempts to resume, the
+//   issues of the listing that the loop may take, the cadence of the renewal
+//   and of the listing, the end of a worker (the hold and the stop of the
+//   intake) and the loop's log lines.
+// - Process tests: hooks do not run under mhl test and Name.run refuses a loop,
+//   so the loop runs with mhl run, in the background, over FixWorld (the
+//   FakeGitHub, the Dracarys API and raven/a2a-gendry, each from the local
+//   build: incomplete when a build or dotnet is missing), with the AI test
+//   command and a fake dotnet first in PATH. Drogon is played by the test: it
+//   ends the validation command in its database. The assertions read the
+//   database, the FakeGitHub, the reservation refs and the log lines (the
+//   loop's output and each worker's gendry/logs/<n>.log). Each describe kills
+//   its loops and workers, and stops its servers, in finally.
+import {Db, Agent, Sqlite} from "../../common/db.mh"
+import {GendryLoop, GendrySchemaSql} from "../lib/loop.mh"
+import {GendryWorkers} from "../lib/workers.mh"
+import {FixRecords} from "../lib/fix-records.mh"
+import {FixScripts, FixWorld, GendryLogs, GendryLoopWorld} from "../../tests/gendry-support.mh"
+import {Schemas} from "../../tests/schemas.mh"
+import {TestSupport} from "../../tests/support.mh"
+
+tool GendryLoopTest {
+    issue(number: number, labels: string[]): any -> {number: number, html_url: "", title: "t", body: "", state: "open", labels: labels}
+
+    attempt(number: number, attempt: number, stage: string): any -> {issue_number: number, number: attempt, stage: stage, started_at: "2026-12-07T10:00:00Z"}
+
+    // The origin, the scripts and the servers over a new temporary directory.
+    start(name: string): any {
+        var root = TestSupport.temp_dir(name)
+        var bare = FixScripts.origin(root)
+        var script = FixScripts.ai_script(root)
+        var dotnet = FixScripts.dotnet(root)
+
+        FixWorld.start(root)
+        Schemas.recreate(Agent.Gendry)
+
+        return {root: root, bare: bare, script: script, dotnet: dotnet, data: fs.join(root, "data")}
+    }
+
+    stop(name: string): bool {
+        var root = fs.join(os.cwd(), ".mhl", "test-tmp", name)
+
+        GendryLoopWorld.kill_all(root)
+        FixWorld.stop(root)
+
+        return true
+    }
+
+    // Waits until Drogon's test database has the validation command.
+    // FixWorld opens Drogon's database: Gendry's is open again at the end.
+    wait_commands(seconds: number): bool {
+        var waited = 0
+
+        while (waited < seconds * 2 && FixWorld.commands().is_empty()) {
+            time.sleep(500ms)
+            waited = waited + 1
+        }
+
+        var found = !FixWorld.commands().is_empty()
+
+        Db.open_test(Agent.Gendry)
+
+        return found
+    }
+
+    // Drogon ends the validation of the candidate; Gendry's database is open again.
+    validate(candidate: string): number {
+        var changed = FixWorld.complete_validation(candidate, "succeeded", "2 orders extracted under changed-layout")
+
+        Db.open_test(Agent.Gendry)
+
+        return changed
+    }
+
+    // The id of the validation command; Gendry's database is open again.
+    command_id(): string {
+        var id = FixWorld.commands()[0].id
+
+        Db.open_test(Agent.Gendry)
+
+        return id
+    }
+
+    // The texts after a marker of a log's lines: the stages of
+    // "issue #<n>: attempt <k>: stage <s>".
+    after(lines: string[], marker: string): string[] -> lines.map((line) -> line.split(marker)[1])
+
+    // The texts where no token may appear: the loop's logs and the workers'
+    // logs of the data directory.
+    texts(world: any, logs: string[]): any {
+        var texts = {}
+
+        for (var file in [...logs, ...TestSupport.files(GendryWorkers.log_dir(world.data))]) {
+            texts[file] = if (fs.exists(file)) fs.read(file) else ""
+        }
+
+        return texts
+    }
+}
+
+test gendry_loop {
+    describe the_holds_follow_the_outcome_of_the_worker {
+        var now = "2026-12-07T10:00:00Z"
+
+        GendryLoop.reset()
+
+        are_equal(["Waiting", "Deferred", "Skipped", "failed", "died", "start_failed", "InReview", "FixFailed", "Released", "Lost", "Ignored", "InsufficientData"].map((outcome) -> GendryLoop.retry_after(outcome)), [300, 60, 60, 60, 60, 60, 0, 0, 0, 0, 0, 0])
+
+        is_true(GendryLoop.hold(42, "Waiting", now))
+        is_true(GendryLoop.hold(43, "Deferred", now))
+        is_false(GendryLoop.hold(44, "InReview", now))
+
+        var holds = GendryLoop.holds()
+
+        are_equal(holds.get("42", null), {until: "2026-12-07T10:05:00Z", outcome: "Waiting"})
+        are_equal([GendryLoop.is_held(holds, 42, now, false), GendryLoop.is_held(holds, 42, now, true), GendryLoop.is_held(holds, 42, "2026-12-07T10:05:00Z", false)], [true, false, false])
+        are_equal([GendryLoop.is_held(holds, 43, now, true), GendryLoop.is_held(holds, 43, "2026-12-07T10:00:59Z", false), GendryLoop.is_held(holds, 44, now, false)], [true, true, false])
+
+        // An outcome without a hold clears the previous one.
+        is_false(GendryLoop.hold(42, "InReview", now))
+        is_false(GendryLoop.is_held(GendryLoop.holds(), 42, now, false))
+        GendryLoop.reset()
+    }
+
+    describe the_open_attempts_are_resumed_unless_a_worker_has_them_or_they_are_held {
+        var now = "2026-12-07T10:00:00Z"
+        var open = [GendryLoopTest.attempt(45, 1, "validation"), GendryLoopTest.attempt(42, 2, "handoff"), GendryLoopTest.attempt(43, 1, "ai")]
+        var holds = {"42": {until: "2026-12-07T10:05:00Z", outcome: "Waiting"}}
+
+        are_equal(GendryLoop.resumable(open, [], [43], holds, now).map((row) -> row.issue_number), [45])
+        are_equal(GendryLoop.resumable(open, [42], [43], holds, now).map((row) -> row.issue_number), [42, 45])
+        are_equal(GendryLoop.resumable(open, [], [], {}, now).map((row) -> [row.issue_number, row.number]), [[42, 2], [43, 1], [45, 1]])
+    }
+
+    describe the_listing_keeps_only_the_issues_the_loop_may_take {
+        var now = "2026-12-07T10:00:00Z"
+        var issues = [
+            GendryLoopTest.issue(46, ["dracarys:fix", "dracarys:in-review"]),
+            GendryLoopTest.issue(45, ["dracarys:fix"]),
+            GendryLoopTest.issue(44, ["dracarys:fix-failed", "dracarys:fix"]),
+            GendryLoopTest.issue(43, ["dracarys:fix", "dracarys:in-progress"]),
+            GendryLoopTest.issue(42, ["dracarys:fix"]),
+            GendryLoopTest.issue(47, ["bug"]),
+            GendryLoopTest.issue(48, ["dracarys:fix"]),
+            GendryLoopTest.issue(49, ["dracarys:fix"]),
+            GendryLoopTest.issue(50, ["dracarys:fix"])
+        ]
+        var holds = {"48": {until: "2026-12-07T10:01:00Z", outcome: "Skipped"}}
+
+        are_equal(GendryLoop.candidates(issues, [49], [50], holds, now).map((issue) -> issue.number), [42, 43, 45])
+        are_equal(GendryLoop.candidates(issues, [], [], holds, "2026-12-07T10:01:00Z").map((issue) -> issue.number), [42, 43, 45, 48, 49, 50])
+    }
+
+    // F08-CA10: an instance that comes back after losing a reservation does
+    // not send the request of the pull request it had pending.
+    describe the_loop_delivers_neither_for_a_live_worker_nor_for_a_lost_reservation {
+        var rows = [42, 43, 44].map((n) -> {notification_id: "n-${n}", operation: "OpenPullRequest", payload: {issue_number: n}, status: "pending"})
+        var renewed = [{issue_number: 43, outcome: "Lost"}, {issue_number: 44, outcome: "Renewed"}, {issue_number: 45, outcome: "error: GIT_TRANSIENT: x"}, {issue_number: 46, outcome: "InReview"}]
+
+        are_equal(GendryLoop.lost_issues(renewed), [43])
+        are_equal(GendryLoop.deliverable(rows, [], []).map((row) -> row.notification_id), ["n-42", "n-43", "n-44"])
+        are_equal(GendryLoop.deliverable(rows, [42], GendryLoop.lost_issues(renewed)).map((row) -> row.notification_id), ["n-44"])
+        are_equal(GendryLoop.deliverable([{notification_id: "n-0", payload: {}}], [], [43]).map((row) -> row.notification_id), ["n-0"])
+    }
+
+    describe the_renewal_runs_every_third_of_the_ttl_and_the_listing_every_30_seconds {
+        var now = "2026-12-07T10:00:00Z"
+
+        are_equal([GendryLoop.renewal_due("", now, 1800), GendryLoop.renewal_due("2026-12-07T09:50:01Z", now, 1800), GendryLoop.renewal_due("2026-12-07T09:50:00Z", now, 1800)], [true, false, true])
+        are_equal([GendryLoop.renewal_due("2026-12-07T09:59:51Z", now, 30), GendryLoop.renewal_due("2026-12-07T09:59:50Z", now, 30)], [false, true])
+        are_equal([GendryLoop.intake_due("", now), GendryLoop.intake_due("2026-12-07T09:59:31Z", now), GendryLoop.intake_due("2026-12-07T09:59:30Z", now)], [true, false, true])
+    }
+
+    describe the_loop_ends_after_max_cycles_and_applies_its_own_schema {
+        are_equal([GendryLoop.is_last(3, 0), GendryLoop.is_last(2, 3), GendryLoop.is_last(3, 3)], [false, false, true])
+        are_equal([GendryLoop.max_cycles_variable().name, GendryLoop.max_cycles_variable().required], ["DRACARYS_MAX_CYCLES", false])
+        is_true(GendrySchemaSql().trim() == fs.read(fs.join(TestSupport.agents_root(), "gendry", "schema.sql")).trim())
+    }
+
+    describe the_end_of_a_worker_holds_and_stops_only_what_this_process_started {
+        var now = "2026-12-07T10:00:00Z"
+        var released = {issue_number: 42, outcome: "Released", attempt: 1, code: "AI_AUTH_FAILED", stop: true}
+        var log_file = "/data/gendry/logs/42.log"
+
+        GendryLoop.reset()
+
+        are_equal([GendryLoop.end_level(released), GendryLoop.end_level(released with { stop: false }), GendryLoop.end_level(released with { outcome: "died", stop: false }), GendryLoop.end_level(released with { outcome: "InReview", stop: false })], ["error", "info", "warn", "info"])
+
+        // A worker of a previous process: a line, no hold, no stop.
+        is_false(GendryLoop.finished(released with { issue_number: 41 }, now, false, log_file))
+        is_null(GendryLoop.stopped())
+        is_false(GendryLoop.is_held(GendryLoop.holds(), 41, now, false))
+
+        // Its own worker stops the intake once.
+        is_true(GendryLoop.finished(released, now, true, log_file))
+        is_true(GendryLoop.finished(released with { issue_number: 43 }, now, true, log_file))
+        are_equal(GendryLoop.stopped(), {issue_number: 42, code: "AI_AUTH_FAILED"})
+        is_false(GendryLoop.stop_intake(43, "AI_AUTH_FAILED", ""))
+
+        // A worker without a result is held back for 1 min.
+        GendryLoop.finished({issue_number: 44, outcome: "died", attempt: 0, code: "", stop: false}, now, true, log_file)
+        is_true(GendryLoop.is_held(GendryLoop.holds(), 44, now, false))
+        GendryLoop.reset()
+    }
+
+    describe the_lines_of_the_loop_say_the_issue_and_what_happened {
+        var released = {issue_number: 42, outcome: "Released", attempt: 1, code: "AI_AUTH_FAILED", stop: true}
+
+        are_equal(GendryLoop.started_line(42, "process", 0), "issue #42: worker started (mode process)")
+        are_equal(GendryLoop.started_line(42, "resume", 2), "issue #42: worker started (mode resume, attempt 2)")
+        are_equal(GendryLoop.end_line(released, "/data/gendry/logs/42.log"), "issue #42: worker ended: Released (attempt 1, AI_AUTH_FAILED); log /data/gendry/logs/42.log")
+        are_equal(GendryLoop.end_line({issue_number: 44, outcome: "died", attempt: 0, code: "", stop: false}, "l"), "issue #44: worker ended: died without a result; log l")
+        are_equal(GendryLoop.end_line({issue_number: 45, outcome: "InReview", attempt: 2, code: "", stop: false}, "l"), "issue #45: worker ended: InReview (attempt 2); log l")
+        are_equal(GendryLoop.stop_line(42, "AI_AUTH_FAILED", ""), "gendry stopped taking new issues after issue #42 (AI_AUTH_FAILED); the open attempts go on; restart the process to take new issues")
+        are_equal(GendryLoop.stop_line(43, "GIT_PERMANENT", "denied\n"), "gendry stopped taking new issues after issue #43 (GIT_PERMANENT): denied; the open attempts go on; restart the process to take new issues")
+        are_equal(GendryLoop.failed_line("dispatch", "  HTTP 503\n"), "gendry dispatch failed: HTTP 503")
+        are_equal(GendryLoop.failed("reap", "x"), 1)
+    }
+
+    describe a_worker_that_does_not_start_is_held_back {
+        var data = TestSupport.temp_dir("gendry-loop-launch")
+        var settings = FixScripts.settings(data, "http://127.0.0.1:9/owner/monorepo.git", "ai.sh", "dotnet")
+        var now = "2026-12-07T10:00:00Z"
+
+        GendryLoop.reset()
+
+        is_false(GendryLoop.launch(settings, 77, "fix", [], 0, now))
+        are_equal(GendryLoop.holds().get("77", null), {until: "2026-12-07T10:01:00Z", outcome: "start_failed"})
+        are_equal(GendryLoop.live(), [])
+        is_false(dir.exists(GendryWorkers.folder(data, 77)))
+        GendryLoop.reset()
+        TestSupport.discard("gendry-loop-launch")
+    }
+
+    describe an_invalid_configuration_ends_the_loop_with_1 {
+        var root = TestSupport.temp_dir("gendry-loop-invalid")
+        var environment = GendryLoopWorld.environment(root, fs.join(root, "ai.sh"), {DRACARYS_MAX_CYCLES: "1", GENDRY_MAX_CONCURRENT: "0"})
+        var run = TestSupport.run_mhl_with_env(GendryLoopWorld.loop_file(), environment, GendryLoopWorld.loop_state(root, 1))
+
+        are_not_equal(run.exit_code, 0)
+        is_true("${run.stdout}${run.stderr}".contains("GENDRY_MAX_CONCURRENT"))
+        is_false(run.stdout.contains("gendry started"))
+        TestSupport.discard("gendry-loop-invalid")
+    }
+
+    describe a_failing_phase_is_an_error_line_and_the_loop_goes_on {
+        var root = TestSupport.temp_dir("gendry-loop-failing")
+        var data = fs.join(root, "data")
+        var environment = GendryLoopWorld.environment(root, fs.join(root, "ai.sh"), {DRACARYS_MAX_CYCLES: "2", GITHUB_API_URL: "http://127.0.0.1:9", DRACARYS_MONOREPO_URL: "http://127.0.0.1:9/owner/monorepo.git"})
+
+        Schemas.recreate(Agent.Gendry)
+
+        var run = TestSupport.run_mhl_with_env(GendryLoopWorld.loop_file(), environment, GendryLoopWorld.loop_state(root, 1))
+        var lines = run.stdout.split("\n")
+
+        are_equal(run.exit_code, 0)
+        is_true(run.stdout.contains("DRACARYS_MAX_CYCLES reached"))
+        are_equal(lines.filter((line) -> line.contains("[INFO] gendry started (instance gendry-a, at most 1 workers); deliveries held by HTTP 401 released: 0")).size(), 1)
+        are_equal(lines.filter((line) -> line.starts_with("[ERROR] gendry dispatch failed: ")).size(), 2)
+        are_equal(lines.filter((line) -> line.contains(" failed: ") && !line.contains("gendry dispatch failed")).size(), 0)
+        is_true(fs.exists(fs.join(data, "gendry", "control")))
+        TestSupport.discard("gendry-loop-failing")
+    }
+
+    describe the_loop_takes_an_issue_to_review_through_a_worker_and_logs_each_stage {
+        var reason = FixWorld.unavailable()
+
+        if (!reason.is_empty()) {
+            incomplete(reason)
+        } else {
+            try {
+                var world = GendryLoopTest.start("gendry-loop-review")
+                var data = world.data
+                var number = FixWorld.create_issue("extract-orders fails with ELEMENT_NOT_FOUND", FixScripts.body("extract-orders", "cd1d4754-e57a-4162-8f4a-d9ab2df7f107"))
+                var environment = GendryLoopWorld.environment(world.root, world.script, {DRACARYS_MAX_CYCLES: "150"})
+                var base = fs.join(world.root, "loop-1")
+
+                GendryLoopWorld.start_loop(environment, GendryLoopWorld.loop_state(world.root, 1), base)
+
+                // The worker takes the issue to the validation.
+                is_true(GendryLoopWorld.wait_stage(number, 1, "validation", 60))
+                is_true(GendryLoopTest.wait_commands(30))
+                is_true(GendryLoopWorld.has_process(GendryWorkers.state_dir(data, number)))
+
+                // Drogon validates; the worker publishes and the Raven opens the PR.
+                are_equal(GendryLoopTest.validate("candidate-42-01"), 1)
+                is_true(GendryLogs.wait_for("${base}.log", ["issue #${number}: worker ended: "], 1, 60))
+
+                var command = GendryLoopTest.command_id()
+                var attempt = FixRecords.attempt(number, 1)
+                var sha = FixRecords.candidate(number, 1).commit_sha
+                var head = "issue #${number}: attempt 1"
+                var worker_log = GendryWorkers.log_file(data, number)
+
+                are_equal([attempt.outcome, attempt.details.pr_number, FixWorld.labels(number).filter((label) -> label != "dracarys:fix")], ["handed_off", 100, ["dracarys:in-review"]])
+
+                // The loop's lines: its start, the worker's start and its end.
+                are_equal(GendryLogs.matching("${base}.log", ["[INFO] gendry started (instance gendry-a"]).size(), 1)
+                are_equal(GendryLogs.matching("${base}.log", ["issue #${number}: worker started"]), ["[INFO] issue #${number}: worker started (mode process)"])
+                are_equal(GendryLogs.matching("${base}.log", ["issue #${number}: worker ended"]), ["[INFO] issue #${number}: worker ended: InReview (attempt 1); log ${worker_log}"])
+
+                // The worker's lines, all with the issue: the attempt, each stage,
+                // the AI, the candidate, the validation, the push, the delivery
+                // and the end in review.
+                are_equal(GendryLogs.matching(worker_log, ["${head} started"]), ["[INFO] ${head} started (automation extract-orders, branch fix/42-extract-orders, reservation Reserved)"])
+                are_equal(GendryLoopTest.after(GendryLogs.matching(worker_log, ["${head}: stage "]), "${head}: stage "), ["branch", "ai", "verification", "candidate", "validation", "publication", "handoff", "closing (in_review)"])
+                are_equal(GendryLogs.matching(worker_log, ["${head}: AI finished"]).size(), 1)
+                are_equal(GendryLogs.matching(worker_log, ["${head}: candidate "]), ["[INFO] ${head}: candidate candidate-42-01 created (commit ${sha})"])
+                are_equal(GendryLogs.matching(worker_log, ["${head}: validation "]), ["[INFO] ${head}: validation of candidate candidate-42-01 requested (command ${command})", "[INFO] ${head}: validation of candidate candidate-42-01 (command ${command}) succeeded"])
+                are_equal(GendryLogs.matching(worker_log, ["${head}: branch "]), ["[INFO] ${head}: branch fix/42-extract-orders pushed (commit ${sha})"])
+                are_equal(GendryLogs.matching(worker_log, ["${head}: OpenPullRequest "]), ["[INFO] ${head}: OpenPullRequest recorded as delivery ${attempt.details.notification_id}"])
+                is_true(GendryLogs.matching(worker_log, ["[INFO] issue #${number}: delivery ${attempt.details.notification_id} (OpenPullRequest): ", " -> terminal: "]).size() == 1)
+                are_equal(GendryLogs.matching(worker_log, ["${head} ended"]), ["[INFO] ${head} ended: handed off"])
+                are_equal(GendryLogs.matching(worker_log, ["${head}: in review"]).size(), 1)
+                are_equal(GendryLogs.matching(worker_log, ["issue #${number}: worker finished"]), ["[INFO] issue #${number}: worker finished (InReview)"])
+                are_equal(GendryLogs.lines(worker_log).filter((line) -> line.starts_with("[") && !line.contains("issue #${number}")), [])
+                are_equal(GendryLogs.lines(worker_log).filter((line) -> line.starts_with("[WARN]") || line.starts_with("[ERROR]")), [])
+                is_false(dir.exists(GendryWorkers.folder(data, number)))
+
+                // No token in the logs, and the AI had none.
+                GendryLoopWorld.kill_all(world.root)
+                are_equal(FixScripts.lines(fs.join(world.root, "ai.env")), [])
+                are_equal(TestSupport.occurrences([FixWorld.gendry_token(), FixWorld.serve_token()], GendryLoopTest.texts(world, ["${base}.log"]), GendryLoopWorld.loop_state(world.root, 1)), [])
+            } catch (e) {
+                // An error stops the processes and fails this describe only.
+                are_equal("${e}", "")
+            } finally {
+                GendryLoopTest.stop("gendry-loop-review")
+            }
+
+            TestSupport.discard("gendry-loop-review")
+        }
+    }
+
+    describe a_credential_failure_stops_the_intake_until_a_restart {
+        var reason = FixWorld.unavailable()
+
+        if (!reason.is_empty()) {
+            incomplete(reason)
+        } else {
+            try {
+                var world = GendryLoopTest.start("gendry-loop-stop")
+                var data = world.data
+
+                FixScripts.ai_mode(world.root, "auth")
+
+                var first = FixWorld.create_issue("extract-orders fails", FixScripts.body("extract-orders", "0193f1a2-0000-7000-8000-00000000000c"))
+                var second = FixWorld.create_issue("extract-orders fails again", FixScripts.body("extract-orders", "0193f1a2-0000-7000-8000-00000000000d"))
+                var environment = GendryLoopWorld.environment(world.root, world.script, {DRACARYS_MAX_CYCLES: "12"})
+
+                // The first run: #42 releases the issue and stops the intake; #43,
+                // free in the next listing, is never taken.
+                var loop_log = fs.join(world.root, "loop-1.log")
+                var worker_log = GendryWorkers.log_file(data, first)
+
+                GendryLoopWorld.start_loop(environment, GendryLoopWorld.loop_state(world.root, 1), fs.join(world.root, "loop-1"))
+                is_true(GendryLogs.wait_for(loop_log, ["gendry stopped taking new issues"], 1, 60))
+                are_equal(GendryLoopWorld.wait_exit(fs.join(world.root, "loop-1"), 60), 0)
+
+                are_equal(GendryLogs.matching(loop_log, ["worker started"]), ["[INFO] issue #${first}: worker started (mode process)"])
+                are_equal(GendryLogs.matching(loop_log, ["worker ended"]), ["[ERROR] issue #${first}: worker ended: Released (attempt 1, AI_AUTH_FAILED); log ${worker_log}"])
+                are_equal(GendryLogs.matching(loop_log, ["gendry stopped taking new issues"]), ["[ERROR] gendry stopped taking new issues after issue #${first} (AI_AUTH_FAILED); the open attempts go on; restart the process to take new issues"])
+                are_equal(GendryLogs.matching(loop_log, ["DRACARYS_MAX_CYCLES reached"]).size(), 1)
+                are_equal([FixRecords.attempts(first).size(), FixRecords.attempts(second).size()], [1, 0])
+
+                // The worker's own lines: the failure with its class and action,
+                // and the release of the reservation.
+                are_equal(GendryLogs.matching(worker_log, ["[ERROR] issue #${first}: attempt 1: failed in stage ai (AI_AUTH_FAILED, class Credential, action Release)"]).size(), 1)
+                are_equal(GendryLogs.matching(worker_log, ["[ERROR] issue #${first}: attempt 1: reservation released; no new issue until a restart (AI_AUTH_FAILED)"]).size(), 1)
+
+                // A restart takes issues again (and stops again on the same key).
+                var rerun = TestSupport.run_mhl_with_env(GendryLoopWorld.loop_file(), environment, GendryLoopWorld.loop_state(world.root, 2))
+                var lines = rerun.stdout.split("\n")
+
+                are_equal(rerun.exit_code, 0)
+                are_equal(lines.filter((line) -> line.contains("worker started")), ["[INFO] issue #${first}: worker started (mode process)"])
+                are_equal(lines.filter((line) -> line.contains("gendry stopped taking new issues")).size(), 1)
+                are_equal(GendryLogs.matching(worker_log, ["issue #${first}: attempt 2 started"]).size(), 1)
+                are_equal([FixRecords.attempts(first).size(), FixRecords.attempts(second).size()], [2, 0])
+            } catch (e) {
+                // An error stops the processes and fails this describe only.
+                are_equal("${e}", "")
+            } finally {
+                GendryLoopTest.stop("gendry-loop-stop")
+            }
+
+            TestSupport.discard("gendry-loop-stop")
+        }
+    }
+
+    describe the_loop_renews_while_a_worker_waits_and_resumes_the_attempt_after_a_restart {
+        var reason = FixWorld.unavailable()
+
+        if (!reason.is_empty()) {
+            incomplete(reason)
+        } else {
+            try {
+                var world = GendryLoopTest.start("gendry-loop-resume")
+                var data = world.data
+                var first = FixWorld.create_issue("extract-orders fails", FixScripts.body("extract-orders", "0193f1a2-0000-7000-8000-00000000000e"))
+                var second = FixWorld.create_issue("extract-orders fails again", FixScripts.body("extract-orders", "0193f1a2-0000-7000-8000-00000000000f"))
+                var environment = GendryLoopWorld.environment(world.root, world.script, {DRACARYS_MAX_CYCLES: "150", GENDRY_RESERVATION_TTL: "30s", GENDRY_ATTEMPT_TIMEOUT: "120s"})
+
+                var log_1 = fs.join(world.root, "loop-1.log")
+                var log_2 = fs.join(world.root, "loop-2.log")
+
+                GendryLoopWorld.start_loop(environment, GendryLoopWorld.loop_state(world.root, 1), fs.join(world.root, "loop-1"))
+                is_true(GendryLoopWorld.wait_stage(first, 1, "validation", 60))
+                is_true(GendryLoopTest.wait_commands(30))
+
+                // While the worker waits for the validation, the loop renews its
+                // reservation (every 10 s with a TTL of 30 s); the only slot is
+                // taken, so #43 waits.
+                var before = GendryLoopWorld.renewed_at(world.bare, first)
+                var renewed = GendryLoopWorld.wait_renewal(world.bare, first, before, 25)
+
+                is_false(renewed.is_empty())
+                is_true(GendryLogs.wait_for(log_1, ["[INFO] issue #${first}: attempt 1: reservation refs/dracarys/reservations/issue-${first} renewed"], 1, 10))
+                is_true(GendryLoopWorld.in_stage(first, 1, "validation"))
+                are_equal([FixRecords.attempts(second).size(), GendryLogs.matching(log_1, ["issue #${second}: worker started"]).size()], [0, 0])
+
+                // The loop and the worker die; the attempt stays open.
+                GendryLoopWorld.kill_all(world.root)
+                is_true(GendryLoopWorld.in_stage(first, 1, "validation"))
+
+                // At startup the new loop finds the dead worker and resumes the attempt.
+                GendryLoopWorld.start_loop(environment, GendryLoopWorld.loop_state(world.root, 2), fs.join(world.root, "loop-2"))
+                is_true(GendryLogs.wait_for(log_2, ["issue #${first}: worker started"], 1, 30))
+
+                are_equal(GendryLogs.matching(log_1, ["issue #${first}: worker started"]), ["[INFO] issue #${first}: worker started (mode process)"])
+                are_equal(GendryLogs.matching(log_2, ["issue #${first}: worker started"]), ["[INFO] issue #${first}: worker started (mode resume, attempt 1)"])
+                are_equal(GendryLogs.matching(log_2, ["issue #${first}: worker ended"]).map((line) -> line.split("; log ")[0]), ["[WARN] issue #${first}: worker ended: died without a result"])
+
+                // Drogon validates: the resumed worker takes the issue to review,
+                // and the freed slot goes to #43.
+                are_equal(GendryLoopTest.validate("candidate-42-01"), 1)
+                is_true(GendryLogs.wait_for(log_2, ["issue #${first}: worker ended: InReview"], 1, 60))
+                is_true(GendryLogs.wait_for(log_2, ["[INFO] issue #${second}: worker started (mode process)"], 1, 30))
+
+                var ended = GendryLogs.matching(log_2, ["issue #${first}: worker ended: "]).map((line) -> line.split("worker ended: ")[1].split(" ")[0])
+
+                are_equal(ended, ["died", "InReview"])
+                are_equal(FixRecords.attempts(first).map((row) -> [row.number, row.outcome]), [[1, "handed_off"]])
+                are_equal(FixWorld.labels(first).filter((label) -> label != "dracarys:fix"), ["dracarys:in-review"])
+            } catch (e) {
+                // An error stops the processes and fails this describe only.
+                are_equal("${e}", "")
+            } finally {
+                GendryLoopTest.stop("gendry-loop-resume")
+            }
+
+            TestSupport.discard("gendry-loop-resume")
+        }
+    }
+}

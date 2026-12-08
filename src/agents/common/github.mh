@@ -1,5 +1,9 @@
 // GitHub: the REST API of the monorepo on GitHub, the part of the issues
-// (F07-E01): create, list by label and state, read, labels and comments.
+// (F07-E01): create, list by label and state, read, labels and comments; and the
+// part of the pull requests and branch refs (F08-E06): the ref of a branch, the
+// open pull requests of a head and the creation of a pull request; and the list
+// of the pull requests by state and head, with merged (F09-T03, Samwell's
+// selection).
 //
 // - The base URL comes from GITHUB_API_URL and the repository from
 //   DRACARYS_MONOREPO (owner/repo); the caller builds a GitHubRepository from
@@ -18,7 +22,16 @@
 //   and the error. Neither carries the token.
 // - A list follows the pages (per_page=100) until a page comes back short, with
 //   at most 50 pages. GitHub's issue list also returns pull requests: they are
-//   left out.
+//   left out. GitHub's pull request list has no merged field, only merged_at:
+//   merged_of reads either.
+// - The pull request calls are data (GitHubCall), built by the *_call methods
+//   and made by perform, which returns the response whatever its status: to the
+//   caller, a 404 of a branch or the 422 "A pull request already exists" is an
+//   answer, not a failure. The pure rules read the responses: ref_sha,
+//   pull_of, pulls_of, merged_of, already_exists and is_transient. list_pulls,
+//   like list_issues, must succeed on every page.
+// - A branch goes in a path or a query only when it follows git's rules that
+//   matter here (is_branch): letters, digits and . _ - in parts split by /.
 import {Config} from "config.mh"
 import {Shell} from "shell.mh"
 
@@ -37,6 +50,16 @@ export type GitHubComment = { id: number, body: string, user: string }
 /// What an HTTP call gave: status, body text and the parsed JSON (null when the
 /// body is not JSON). error is not empty on a transport failure.
 export type GitHubResponse = { status: number, body: string, json: any, error: string }
+
+/// A pull request as the agents read it. head and base are branch names;
+/// head_label is <owner>:<branch>; head_sha is the commit of the head when
+/// GitHub answered; html_url is the page of the pull request; user is the login
+/// of its author; merged is true for a closed pull request that was merged.
+export type GitHubPull = { number: number, html_url: string, state: string, title: string, body: string, head: string, head_label: string, head_sha: string, base: string, user: string, merged: bool }
+
+/// One REST call of the repository, as data: the method, the path under
+/// /repos/{owner}/{repo}, the query and the body (null for none).
+export type GitHubCall = { method: string, path: string, query: any, body: any }
 
 export tool GitHub {
     // POST /repos/{owner}/{repo}/issues with the labels. Returns the new issue.
@@ -126,6 +149,145 @@ export tool GitHub {
         return comments
     }
 
+    // GET /repos/{owner}/{repo}/pulls?state=<state>, every page: the pull
+    // requests in the state (open, closed or all) of every head when branch is
+    // "", or only those of that branch of the repository (head=<owner>:<branch>,
+    // the exact branch, as GitHub filters it).
+    list_pulls(repo: GitHubRepository, state: string, branch: string): GitHubPull[] {
+        if (!["open", "closed", "all"].contains(state)) {
+            fail("GitHub: the state of a pull request list must be open, closed or all")
+        }
+
+        var pulls = []
+        var page = 1
+        var more = true
+
+        while (more) {
+            var items = self.call(repo, "GET", "/pulls", self.pulls_query(repo.repository, state, branch, page), null).json
+
+            pulls = [...pulls, ...self.pulls_of(items)]
+            more = items.size() >= self.per_page() && page < self.max_pages()
+            page = page + 1
+        }
+
+        return pulls
+    }
+
+    // The query of a page of list_pulls.
+    pulls_query(repository: string, state: string, branch: string, page: number): any {
+        var query = {state: state, per_page: "${self.per_page()}", page: "${page}"}
+
+        if (!branch.is_empty()) {
+            query["head"] = "${self.owner(repository)}:${self.branch_segment(branch)}"
+        }
+
+        return query
+    }
+
+    // GET /repos/{owner}/{repo}/git/ref/heads/{branch}: the commit of a branch
+    // (ref_sha), or 404 when the branch does not exist.
+    branch_ref_call(branch: string): GitHubCall -> {method: "GET", path: "/git/ref/heads/${self.branch_segment(branch)}", query: {}, body: null}
+
+    // GET /repos/{owner}/{repo}/pulls?state=open&head=<owner>:<branch>&base=<base>:
+    // the open pull requests from a branch of the repository into the base.
+    // GitHub keeps at most one, so a single page is read.
+    open_pulls_call(repository: string, branch: string, base: string): GitHubCall {
+        var head = "${self.owner(repository)}:${self.branch_segment(branch)}"
+        var query = {state: "open", head: head, base: self.branch_segment(base), per_page: "${self.per_page()}"}
+
+        return {method: "GET", path: "/pulls", query: query, body: null}
+    }
+
+    // POST /repos/{owner}/{repo}/pulls: a pull request from a branch of the
+    // repository into the base. GitHub answers 422 "A pull request already
+    // exists" when one is open for the same head and base (already_exists).
+    create_pull_call(title: string, branch: string, base: string, body: string): GitHubCall {
+        if (title.trim().is_empty()) {
+            fail("GitHub: a pull request needs a title")
+        }
+
+        return {method: "POST", path: "/pulls", query: {}, body: {title: title, head: self.branch_segment(branch), base: self.branch_segment(base), body: body}}
+    }
+
+    // Makes a call with the repository's token and timeout. Never fails on the
+    // status nor on a transport failure: the response carries them.
+    perform(repo: GitHubRepository, call: GitHubCall): GitHubResponse -> self.request(repo, call.method, call.path, call.query, call.body)
+
+    // Pure rule: a 2xx status, without a transport failure.
+    succeeded(response: GitHubResponse): bool -> response.error.is_empty() && response.status >= 200 && response.status <= 299
+
+    // Pure rule: a failure that a later try may not meet: the transport, 408,
+    // 429, a 5xx or the 403 of a rate limit.
+    is_transient(response: GitHubResponse): bool {
+        if (!response.error.is_empty() || [408, 429].contains(response.status) || response.status >= 500) {
+            return true
+        }
+
+        return response.status == 403 && self.error_message(response).to_lower().contains("rate limit")
+    }
+
+    // Pure rule: the 422 of a pull request that already exists for the head and
+    // the base.
+    already_exists(response: GitHubResponse): bool -> response.error.is_empty() && response.status == 422 && self.error_message(response).to_lower().contains("pull request already exists")
+
+    // The commit of a ref (object.sha).
+    ref_sha(json: any): string {
+        var target = if (is_object(json)) json.get("object", null) else null
+        var sha = if (is_object(target)) target.get("sha", null) else null
+
+        if (!is_string(sha) || sha.is_empty()) {
+            fail("GitHub: the response is not a git ref")
+        }
+
+        return sha
+    }
+
+    pull_of(json: any): GitHubPull {
+        if (!is_object(json) || !is_number(json.get("number", null))) {
+            fail("GitHub: the response is not a pull request")
+        }
+
+        var head = json.get("head", null)
+        var base = json.get("base", null)
+
+        return {
+            number: json.number,
+            html_url: json.get("html_url", "") ?? "",
+            state: json.get("state", "") ?? "",
+            title: json.get("title", "") ?? "",
+            body: json.get("body", "") ?? "",
+            head: self.side_field(head, "ref"),
+            head_label: self.side_field(head, "label"),
+            head_sha: self.side_field(head, "sha"),
+            base: self.side_field(base, "ref"),
+            user: json?.user?.login ?? "",
+            merged: self.merged_of(json)
+        }
+    }
+
+    // Pure rule: a merged pull request. GitHub gives merged in a pull request
+    // and only merged_at in a list; the FakeGitHub gives both.
+    merged_of(json: any): bool {
+        var at = json.get("merged_at", null)
+
+        return json.get("merged", null) == true || (is_string(at) && !at.is_empty())
+    }
+
+    pulls_of(json: any): GitHubPull[] {
+        if (!is_array(json)) {
+            fail("GitHub: the response is not a list of pull requests")
+        }
+
+        return json.map((item) -> self.pull_of(item))
+    }
+
+    // A text field of the head or the base of a pull request ("" when absent).
+    side_field(side: any, name: string): string {
+        var value = if (is_object(side)) side.get(name, null) else null
+
+        return if (is_string(value)) value else ""
+    }
+
     // A call that must succeed: a non-2xx status or a transport failure fails.
     call(repo: GitHubRepository, method: string, path: string, query: any, body: any): GitHubResponse {
         var response = self.request(repo, method, path, query, body)
@@ -202,16 +364,16 @@ export tool GitHub {
 
     // Fails on a transport failure or a non-2xx status.
     check(method: string, path: string, response: GitHubResponse): bool {
-        if (!response.error.is_empty()) {
-            fail("GitHub ${method} ${path}: ${response.error}")
-        }
-
-        if (response.status < 200 || response.status > 299) {
-            fail("GitHub ${method} ${path}: HTTP ${response.status}: ${self.error_message(response)}")
+        if (!self.succeeded(response)) {
+            fail("GitHub ${method} ${path}: ${self.outcome_text(response)}")
         }
 
         return true
     }
+
+    // What a response that did not succeed gave, for a message: the transport
+    // error, or HTTP <status>: <message of GitHub's error body>.
+    outcome_text(response: GitHubResponse): string -> if (!response.error.is_empty()) response.error else "HTTP ${response.status}: ${self.error_message(response)}"
 
     // The message of GitHub's error body ({message, errors: [{code, field}]}),
     // or the end of the body when it is not that.
@@ -265,6 +427,35 @@ export tool GitHub {
     }
 
     is_repository(text: string): bool -> text.matches("[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
+
+    // The owner of owner/repo.
+    owner(repository: string): string {
+        if (!self.is_repository(repository)) {
+            fail("GitHub: the repository must be owner/repo")
+        }
+
+        return repository.split("/")[0]
+    }
+
+    // Pure rule: a branch name that may go in a path or a query: parts of
+    // letters, digits and . _ - split by single /, none starting with . or -,
+    // without .., not ending with . or .lock, up to 255 characters.
+    is_branch(name: string): bool {
+        if (name.size() > 255 || name.contains("..") || name.ends_with(".") || name.ends_with(".lock")) {
+            return false
+        }
+
+        return name.matches("[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
+    }
+
+    // A branch in a path or a query, checked.
+    branch_segment(branch: string): string {
+        if (!self.is_branch(branch)) {
+            fail("GitHub: branch ${json.stringify(branch)} cannot go in a path")
+        }
+
+        return branch
+    }
 
     list_query(state: string, labels: string[], page: number): any {
         var query = {state: state, per_page: "${self.per_page()}", page: "${page}"}

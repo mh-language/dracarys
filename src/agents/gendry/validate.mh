@@ -2,12 +2,19 @@
 // it exits with 0 when the configuration is valid and with 1, and a single message on stderr
 // with every variable with a problem, without the values, when it is invalid.
 //
-// The AI provider credentials (ANTHROPIC_API_KEY, CODEX_API_KEY,
-// COPILOT_GITHUB_TOKEN, OPENAI_API_KEY) depend on GENDRY_AI_PROVIDER and
-// GENDRY_AI_MODE and are validated in Phase 08, as is the combination of the
-// mode and the provider. The reference of the variables is src/agents/VARIABLES.md.
+// The AI variables come from common/ai.mh (AiConfig.variables, F08-T03). Besides
+// the format of each variable, the startup checks their combination
+// (AiConfig.problems): the provider belongs to GENDRY_AI_MODE, the provider's
+// credential (ANTHROPIC_API_KEY, CODEX_API_KEY, COPILOT_GITHUB_TOKEN or
+// OPENAI_API_KEY) is set, the API mode has a model and GENDRY_AI_TEST_COMMAND
+// goes only with the provider test. The credential is not declared here: its
+// name depends on the provider, and AiConfig.require_valid reads only the
+// chosen one, with sensitive: true. The loop's on session_start calls
+// GendryConfig.require_valid too. The reference of the variables is
+// src/agents/VARIABLES.md.
 import {Config, Variable} from "../common/config.mh"
 import {CommonVariables} from "../common/variables.mh"
+import {AiConfig} from "../common/ai.mh"
 
 export tool GendryConfig {
     declaration(): Variable[] -> [
@@ -21,10 +28,14 @@ export tool GendryConfig {
         Config.integer("GENDRY_MAX_CONCURRENT", 1),
         Config.duration("GENDRY_ATTEMPT_TIMEOUT"),
 
-        // AI: the default is the Claude Code CLI (user's decision).
-        Config.optional(Config.choice("GENDRY_AI_MODE", ["CLI", "API"]), "CLI"),
-        Config.optional(Config.choice("GENDRY_AI_PROVIDER", ["claude", "codex", "copilot", "anthropic", "openai"]), "claude"),
-        Config.optional(Config.text("GENDRY_AI_MODEL"), ""),
+        // Reservation of the issue (F08-T02): its expiry without renewal,
+        // counted from renewed_at; common/reservations.mh.
+        Config.optional(Config.duration("GENDRY_RESERVATION_TTL"), "30m"),
+
+        // AI (F08-T03): mode, provider, model, the HTTP statuses that repeat
+        // (F08-T05), the API's base URL and the command of the provider test.
+        // The default is the Claude Code CLI (user's decision).
+        ...AiConfig.variables("GENDRY"),
 
         // Integrations: GitHub, the Dracarys API (validation of the candidate) and the Raven.
         CommonVariables.credential("GENDRY_GITHUB_TOKEN"),
@@ -33,14 +44,18 @@ export tool GendryConfig {
         CommonVariables.credential("GENDRY_RAVEN_TOKEN")
     ]
 
-    // Pure rule: the problems of the values read, without reading the environment.
-    problems(raw: any): string[] -> Config.problems(self.declaration(), raw)
+    // Pure rule: the problems of the values read, without reading the
+    // environment: each variable's, then the AI combination's.
+    problems(raw: any): string[] -> [...Config.problems(self.declaration(), raw), ...AiConfig.problems("GENDRY", raw)]
+
+    // Reads the environment and fails once with every problem.
+    require_valid(): bool -> AiConfig.require_valid("GENDRY", self.declaration())
 }
 
 /// Validates Gendry's configuration at startup and exits. It does not open the database,
 /// does not touch the monorepo or the AI and never writes the values read.
 workflow ValidateGendry {
     step Validate {
-        Config.require_valid(GendryConfig.declaration())
+        GendryConfig.require_valid()
     }
 }

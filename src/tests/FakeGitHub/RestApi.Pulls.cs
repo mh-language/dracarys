@@ -6,10 +6,10 @@ public static partial class RestApi
 {
     static void MapPulls(RouteGroupBuilder repository)
     {
-        repository.MapPost("/pulls", CreatePullAsync).Requires(Permission.Pulls);
-        repository.MapGet("/pulls", ListPulls).Requires(Permission.Pulls);
-        repository.MapGet("/pulls/{number:int}", GetPull).Requires(Permission.Pulls);
-        repository.MapPatch("/pulls/{number:int}", UpdatePullAsync).Requires(Permission.Pulls);
+        repository.MapPost("/pulls", CreatePullAsync).Requires(Permission.PullsWrite);
+        repository.MapGet("/pulls", ListPulls).Requires(Permission.PullsRead);
+        repository.MapGet("/pulls/{number:int}", GetPull).Requires(Permission.PullsRead);
+        repository.MapPatch("/pulls/{number:int}", UpdatePullAsync).Requires(Permission.PullsWrite);
     }
 
     // The 422 "A pull request already exists" comes from the open pull request with the same head
@@ -96,8 +96,9 @@ public static partial class RestApi
         }
     }
 
-    // head: "owner:branch" (the form GitHub filters by). Without the owner, the list answers 422,
-    // so that a caller that would get every pull request from GitHub notices it here.
+    // state: open (default), closed (merged or not) or all. head: "owner:branch" (the form GitHub
+    // filters by); without the owner, the list answers 422, so that a caller that would get every
+    // pull request from GitHub notices it here. base: the base branch.
     static IResult ListPulls(HttpContext context, string owner, string repo, GitHubState state)
     {
         var query = context.Request.Query;
@@ -175,6 +176,11 @@ public static partial class RestApi
                 return NotFound();
             }
 
+            if (newState == "open" && pull.Merged)
+            {
+                return ValidationFailed("PullRequest", "custom", "state", "A merged pull request cannot be reopened.");
+            }
+
             if (newState == "open" && pull.State != "open"
                 && repository.Pulls.Any(other => other != pull && other.State == "open" && other.HeadRef == pull.HeadRef && other.BaseRef == pull.BaseRef))
             {
@@ -191,8 +197,15 @@ public static partial class RestApi
                 pull.Body = Text(body, "body");
             }
 
-            pull.State = newState ?? pull.State;
-            pull.UpdatedAt = clock.GetUtcNow();
+            var now = clock.GetUtcNow();
+
+            if (newState is not null && newState != pull.State)
+            {
+                pull.State = newState;
+                pull.ClosedAt = newState == "closed" ? now : null;
+            }
+
+            pull.UpdatedAt = now;
             return Json(PullView(context, repository, pull));
         }
     }
@@ -210,7 +223,8 @@ public static partial class RestApi
         return head[..colon].Equals(owner, StringComparison.OrdinalIgnoreCase) && colon < head.Length - 1 ? head[(colon + 1)..] : null;
     }
 
-    static JsonObject PullView(HttpContext context, RepositoryState repository, PullRecord pull)
+    /// <summary>A pull request as GitHub shows it. Call under the lock of the state.</summary>
+    internal static JsonObject PullView(HttpContext context, RepositoryState repository, PullRecord pull)
     {
         var api = $"{ApiBase(context.Request)}/repos/{repository.FullName}";
         var html = context.RequestServices.GetRequiredService<GitHubOptions>().HtmlUrl;
@@ -224,7 +238,9 @@ public static partial class RestApi
             ["title"] = pull.Title,
             ["body"] = pull.Body,
             ["draft"] = pull.Draft,
-            ["merged"] = false,
+            ["merged"] = pull.Merged,
+            ["merged_at"] = pull.MergedAt is { } mergedAt ? Timestamp(mergedAt) : null,
+            ["merge_commit_sha"] = pull.MergeCommitSha,
             ["user"] = User(pull.User),
             ["head"] = new JsonObject
             {
@@ -243,6 +259,7 @@ public static partial class RestApi
             ["html_url"] = $"{html}/{repository.FullName}/pull/{pull.Number}",
             ["created_at"] = Timestamp(pull.CreatedAt),
             ["updated_at"] = Timestamp(pull.UpdatedAt),
+            ["closed_at"] = pull.ClosedAt is { } closedAt ? Timestamp(closedAt) : null,
         };
     }
 }

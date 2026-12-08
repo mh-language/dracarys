@@ -39,9 +39,11 @@ CREATE TABLE IF NOT EXISTS sync_run (
 CREATE INDEX IF NOT EXISTS sync_run_status ON sync_run (status, started_at);
 
 -- Notifications received by the three A2A servers. The server the call
--- arrives at identifies the sender, and each one publishes only its own skill.
--- status is the last response returned (received while the skill has not
--- answered), and a repeated delivery gets the same response.
+-- arrives at identifies the sender, and each one publishes only its own skill:
+-- RegisterIssue from Drogon, OpenPullRequest from Gendry (fix pull requests)
+-- and from Samwell (migration pull requests). status is the last response
+-- returned (received while the skill has not answered), and a repeated
+-- delivery gets the same response.
 CREATE TABLE IF NOT EXISTS notification (
     notification_id TEXT PRIMARY KEY,
     sender          TEXT NOT NULL,
@@ -54,9 +56,9 @@ CREATE TABLE IF NOT EXISTS notification (
     CONSTRAINT notification_sender CHECK (
         (sender = 'drogon' AND operation = 'RegisterIssue')
         OR (sender = 'gendry' AND operation = 'OpenPullRequest')
-        OR (sender = 'samwell' AND operation = 'RegisterRelease')
+        OR (sender = 'samwell' AND operation = 'OpenPullRequest')
     ),
-    CONSTRAINT notification_status CHECK (status IN ('received', 'registered', 'opened', 'revalidate', 'pending', 'consumed'))
+    CONSTRAINT notification_status CHECK (status IN ('received', 'registered', 'opened', 'revalidate'))
 );
 
 CREATE INDEX IF NOT EXISTS notification_operation ON notification (operation, status);
@@ -73,44 +75,31 @@ CREATE TABLE IF NOT EXISTS issue_execution_link (
 
 CREATE INDEX IF NOT EXISTS issue_execution_link_execution ON issue_execution_link (execution_id);
 
--- Pull requests opened or recovered by the Raven for Gendry's candidates
--- (OpenPullRequest). A single PR per candidate: the same source branch
--- and the same validated commit.
+-- Pull requests opened or recovered by the Raven (OpenPullRequest): the fix
+-- pull requests of Gendry's candidates, with the issue (issue_number) and
+-- without automation_id, and the migration pull requests of Samwell, from the
+-- branch migration/<automation>/<commit>, with the automation (automation_id)
+-- and without an issue; pull_request_subject requires exactly one of the two.
+-- A single PR per candidate: the same source branch and the same validated
+-- commit. Written by raven/lib/pull-requests.mh with INSERT OR REPLACE, one
+-- row per pull request with the last candidate the Raven confirmed for it: a
+-- pull request recovered for a new commit of its branch (after revalidate)
+-- moves its row to that commit.
 CREATE TABLE IF NOT EXISTS pull_request (
     monorepo         TEXT NOT NULL,
     number           INTEGER NOT NULL CHECK (number >= 1),
     url              TEXT NOT NULL,
-    issue_number     INTEGER NOT NULL CHECK (issue_number >= 1),
+    issue_number     INTEGER CHECK (issue_number IS NULL OR issue_number >= 1),    -- fix (Gendry)
+    automation_id    TEXT CHECK (automation_id IS NULL OR automation_id <> ''),    -- migration (Samwell)
     source_branch    TEXT NOT NULL,
     target_branch    TEXT NOT NULL,
     validated_commit TEXT NOT NULL,
     notification_id  TEXT NOT NULL,
     registered_at    TEXT NOT NULL,
-    PRIMARY KEY (monorepo, number)
+    PRIMARY KEY (monorepo, number),
+    CONSTRAINT pull_request_subject CHECK ((issue_number IS NULL) <> (automation_id IS NULL))
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS pull_request_candidate ON pull_request (monorepo, source_branch, validated_commit);
 CREATE INDEX IF NOT EXISTS pull_request_issue ON pull_request (issue_number);
-
--- Migration releases published by Samwell (RegisterRelease and the periodic
--- query). Pending until the tag is fetched, the commit and the manifest
--- checked and refs/dracarys/catalog/<automation>/<version> created; a failure
--- leaves the release pending for the next run.
-CREATE TABLE IF NOT EXISTS release (
-    release_id      INTEGER PRIMARY KEY,             -- id of the release on GitHub
-    automation_id   TEXT NOT NULL,
-    tag             TEXT NOT NULL,
-    commit_sha      TEXT NOT NULL,
-    version         TEXT,
-    manifest        JSON CHECK (manifest IS NULL OR json_type(manifest) IS 'object'),
-    status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'consumed')),
-    attempts        INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
-    error           TEXT,
-    notification_id TEXT,                            -- when it came through RegisterRelease
-    registered_at   TEXT NOT NULL,
-    consumed_at     TEXT,
-    CHECK ((status = 'consumed') = (consumed_at IS NOT NULL))
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS release_tag ON release (tag);
-CREATE INDEX IF NOT EXISTS release_status ON release (status, registered_at);
+CREATE INDEX IF NOT EXISTS pull_request_automation ON pull_request (automation_id);

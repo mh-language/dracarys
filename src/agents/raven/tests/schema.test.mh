@@ -21,6 +21,19 @@ tool RavenTest {
     }
 
     pull_request(number: number, branch: string, commit: string): any -> {monorepo: "owner/monorepo", number: number, url: "https://github.com/owner/monorepo/pull/${number}", issue_number: 42, source_branch: branch, target_branch: "main", validated_commit: commit, notification_id: "n-${number}", registered_at: "2026-12-03T15:10:00Z"}
+
+    // A migration pull request of Samwell: the automation, no issue.
+    migration_pull_request(number: number, commit: string): any -> self.without_issue(self.pull_request(number, "migration/extract-orders-legacy/0123456789ab", commit)) with {automation_id: "extract-orders-legacy"}
+
+    without_issue(row: any): any {
+        var copy = {}
+
+        for (var key in row.keys().filter((name) -> name != "issue_number")) {
+            copy[key] = row.get(key, null)
+        }
+
+        return copy
+    }
 }
 
 test raven_schema {
@@ -38,14 +51,18 @@ test raven_schema {
         var base = RavenTest.notification("x")
 
         are_equal(Schemas.insert("notification", base with {notification_id: "g", sender: "gendry", operation: "OpenPullRequest"}), 1)
-        are_equal(Schemas.insert("notification", base with {notification_id: "s", sender: "samwell", operation: "RegisterRelease", status: "pending"}), 1)
+        are_equal(Schemas.insert("notification", base with {notification_id: "s", sender: "samwell", operation: "OpenPullRequest", status: "opened"}), 1)
 
         var cases = [
             {name: "drogon_opening_pr", table: "notification", row: base with {notification_id: "r-1", operation: "OpenPullRequest"}, constraint: "notification_sender"},
             {name: "gendry_registering_issue", table: "notification", row: base with {notification_id: "r-2", sender: "gendry"}, constraint: "notification_sender"},
             {name: "unknown_sender", table: "notification", row: base with {notification_id: "r-3", sender: "raven"}, constraint: "notification_sender"},
             {name: "unknown_status", table: "notification", row: base with {notification_id: "r-4", status: "ok"}, constraint: "notification_status"},
-            {name: "text_payload", table: "notification", row: base with {notification_id: "r-5", payload: "42"}, constraint: "CHECK"}
+            {name: "text_payload", table: "notification", row: base with {notification_id: "r-5", payload: "42"}, constraint: "CHECK"},
+            {name: "samwell_registering_issue", table: "notification", row: base with {notification_id: "r-6", sender: "samwell"}, constraint: "notification_sender"},
+            {name: "samwell_other_skill", table: "notification", row: base with {notification_id: "r-7", sender: "samwell", operation: "RegisterMigration"}, constraint: "notification_sender"},
+            {name: "pending_status", table: "notification", row: base with {notification_id: "r-8", sender: "samwell", operation: "OpenPullRequest", status: "pending"}, constraint: "notification_status"},
+            {name: "consumed_status", table: "notification", row: base with {notification_id: "r-9", sender: "samwell", operation: "OpenPullRequest", status: "consumed"}, constraint: "notification_status"}
         ]
 
         are_equal(Schemas.divergent_rejections(cases), [])
@@ -79,6 +96,29 @@ test raven_schema {
         are_equal(Schemas.insert("pull_request", RavenTest.pull_request(102, "fix/42-extract-orders", "bbb")), 1)
     }
 
+    // F09-T01: a fix pull request has the issue and no automation; a migration
+    // pull request, the automation and no issue. Exactly one of the two.
+    describe a_pull_request_is_of_an_issue_or_of_an_automation {
+        Schemas.recreate(Agent.Raven)
+
+        var fix = RavenTest.pull_request(100, "fix/42-extract-orders", "aaa")
+        var migration = RavenTest.migration_pull_request(200, "ccc")
+
+        are_equal(Schemas.insert("pull_request", fix), 1)
+        are_equal(Schemas.insert("pull_request", migration), 1)
+        are_equal(Sqlite.query("SELECT number, issue_number, automation_id FROM pull_request ORDER BY number"), [{number: 100, issue_number: 42, automation_id: null}, {number: 200, issue_number: null, automation_id: "extract-orders-legacy"}])
+
+        var cases = [
+            {name: "neither_issue_nor_automation", table: "pull_request", row: RavenTest.without_issue(RavenTest.pull_request(201, "fix/43-a", "c1")), constraint: "pull_request_subject"},
+            {name: "issue_and_automation", table: "pull_request", row: RavenTest.pull_request(202, "fix/44-a", "c2") with {automation_id: "extract-orders"}, constraint: "pull_request_subject"},
+            {name: "empty_automation", table: "pull_request", row: RavenTest.migration_pull_request(203, "c3") with {automation_id: ""}, constraint: "CHECK"},
+            {name: "issue_zero", table: "pull_request", row: RavenTest.pull_request(204, "fix/0-a", "c4") with {issue_number: 0}, constraint: "CHECK"},
+            {name: "same_migration_candidate", table: "pull_request", row: RavenTest.migration_pull_request(205, "ccc"), constraint: "UNIQUE constraint failed: pull_request.monorepo, pull_request.source_branch, pull_request.validated_commit"}
+        ]
+
+        are_equal(Schemas.divergent_rejections(cases), [])
+    }
+
     describe issue_execution_link_does_not_duplicate {
         Schemas.recreate(Agent.Raven)
 
@@ -86,18 +126,5 @@ test raven_schema {
 
         are_equal(Schemas.insert("issue_execution_link", link), 1)
         is_true(Schemas.error("issue_execution_link", link).contains("UNIQUE"))
-    }
-
-    describe release_pending_until_consumed {
-        Schemas.recreate(Agent.Raven)
-
-        var release = {release_id: 9001, automation_id: "extract-orders", tag: "migration/extract-orders/2.0.0", commit_sha: "ccc", registered_at: "2026-12-04T10:05:00Z"}
-
-        are_equal(Schemas.insert("release", release), 1)
-        are_equal(Sqlite.query("SELECT status, attempts FROM release")[0], {status: "pending", attempts: 0})
-        is_true(Schemas.error("release", release with {release_id: 9002}).contains("UNIQUE constraint failed: release.tag"))
-        is_true(Schemas.error("release", release with {release_id: 9003, tag: "t-3", status: "consumed"}).contains("CHECK"))
-        is_true(Schemas.error("release", release with {release_id: 9004, tag: "t-4", manifest: [1]}).contains("CHECK"))
-        are_equal(Sqlite.exec("UPDATE release SET status = 'consumed', consumed_at = ?1 WHERE release_id = 9001", "2026-12-04T10:06:00Z"), 1)
     }
 }

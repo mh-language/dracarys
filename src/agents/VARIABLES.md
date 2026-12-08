@@ -50,7 +50,7 @@ The credentials whose name Dracarys defines still end in `_TOKEN`. The suffix st
 
 ## Credentials in child processes
 
-A command started by `cmd.exec` would receive the whole environment of `mhl`, `--env-file` included. `Shell.try_run`, the only path to `cmd.exec` in the agents, removes from the child's environment every name of `CommonVariables.credential_names()`: the agents' credentials, `MHL_SERVE_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `COPILOT_GITHUB_TOKEN` and the generic `GITHUB_TOKEN` and `GH_TOKEN` that a host may carry. A call that needs one names it in `ShellOptions.env_keep`, which only accepts names of that list. A `git` command with a remote keeps the variable named in `Repository.credential`, because the credential helper reads it from the environment of the `git` child. The other variables, such as `PATH` and `HOME`, still reach the child.
+A command started by `cmd.exec` would receive the whole environment of `mhl`, `--env-file` included. `Shell.try_run`, the only path to `cmd.exec` in the agents, removes from the child's environment every name of `CommonVariables.credential_names()`: the agents' credentials, `MHL_SERVE_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `COPILOT_GITHUB_TOKEN` and the generic `GITHUB_TOKEN` and `GH_TOKEN` that a host may carry. A call that needs one names it in `ShellOptions.env_keep`, which only accepts names of that list. A `git` command with a remote keeps the variable named in `Repository.credential`, because the credential helper reads it from the environment of the `git` child. The AI CLI agents of `common/ai.mh` (`ClaudeCli`, `CodexCli`, `CopilotCli` and `TestCli`) declare the same list in `env_remove:`, minus their provider's key, so the GitHub and Raven tokens never reach them. The other variables, such as `PATH` and `HOME`, still reach the child.
 
 ## Comparison with the declarations (F01-CA09)
 
@@ -102,7 +102,7 @@ Drogon does not schedule runs: it runs only the commands that the API writes, fr
 | `RAVEN_MAX_ATTEMPTS` | yes | Integer ≥ 1, counting the initial attempt. | attempts per run | — | `2` | no |
 | `RAVEN_ATTEMPT_TIMEOUT` | yes | Duration of each sync attempt, applied to each `git` command of the attempt (`clone`, `fetch` or `pull`, and the local ones). | `ms`, `s`, `m` or `h` | — | `2m` | no |
 | `RAVEN_RETRY_FAILURES` | no | List with items among `GIT_TRANSIENT` and `GIT_PERMANENT`: the git failure classifications that are retried. A new attempt repeats only the operation that failed (`clone`, `fetch` or `pull`). | — | `GIT_TRANSIENT` | `GIT_TRANSIENT` | no |
-| `RAVEN_GITHUB_TOKEN` | yes | The Raven's GitHub credential: reads the repository and the releases and is the only one that creates pull requests. | — | — | `ghp_…` | yes |
+| `RAVEN_GITHUB_TOKEN` | yes | The Raven's GitHub credential: reads the repository and is the only one that creates pull requests: Gendry's fix pull requests and Samwell's migration pull requests. | — | — | `ghp_…` | yes |
 
 The Raven's three A2A servers each get their own token in `MHL_SERVE_TOKEN` (see "MHL runtime").
 
@@ -113,12 +113,16 @@ The Raven's three A2A servers each get their own token in `MHL_SERVE_TOKEN` (see
 | `GENDRY_DB` | yes | Absolute path of Gendry's SQLite. | — | — | `/var/lib/dracarys/gendry.db` | no |
 | `GENDRY_ENABLED_AUTOMATIONS` | yes | List of automation ids that the instance fixes. | — | — | `extract-orders` | no |
 | `GENDRY_BASE_BRANCH` | yes | Text: the base branch of the fixes and the target of the pull requests. | — | — | `main` | no |
-| `GENDRY_MAX_ATTEMPTS` | yes | Integer ≥ 1, counting the initial attempt. | attempts per issue | — | `2` | no |
+| `GENDRY_MAX_ATTEMPTS` | yes | Integer ≥ 1, counting the initial attempt. An attempt that lost its reservation to another instance before the closing stage (`RESERVATION_LOST`) does not count. | attempts per issue | — | `2` | no |
 | `GENDRY_MAX_CONCURRENT` | yes | Integer ≥ 1: how many worker processes the instance starts. | fixes in progress | — | `1` | no |
 | `GENDRY_ATTEMPT_TIMEOUT` | yes | Duration of each fix attempt. | `ms`, `s`, `m` or `h` | — | `30m` | no |
+| `GENDRY_RESERVATION_TTL` | no | Duration: how long an issue reservation lives without renewal, counted from its last renewal (`renewed_at`). The instance renews its live reservations every third of it; once it has passed, another instance may take the reservation over. A reservation in review (`in_review`) never expires. | `ms`, `s`, `m` or `h` | `30m` | `30m` | no |
 | `GENDRY_AI_MODE` | no | One of `CLI` or `API`. | — | `CLI` | `CLI` | no |
-| `GENDRY_AI_PROVIDER` | no | One of `claude`, `codex` or `copilot` (CLI mode) and `anthropic` or `openai` (API mode). The combination with the mode is validated in Phase 08. | — | `claude` | `claude` | no |
-| `GENDRY_AI_MODEL` | no | Text: the provider's model. Without it, the CLI uses its default model. | — | — | `sonnet` | no |
+| `GENDRY_AI_PROVIDER` | no | One of `claude`, `codex`, `copilot` or `test` (CLI mode) and `anthropic` or `openai` (API mode). The startup checks that the provider belongs to `GENDRY_AI_MODE` and that its credential is set (see "AI provider credentials"). `test` runs `GENDRY_AI_TEST_COMMAND` and is only for tests. | — | `claude` | `claude` | no |
+| `GENDRY_AI_MODEL` | no | Text: the provider's model. Without it, the CLI uses its default model; with it, the CLI receives `--model`. Required in API mode. | — | — | `sonnet` | no |
+| `GENDRY_AI_RETRY_HTTP` | no | List of HTTP status codes from 100 to 599: the answers of the provider's API that repeat until `GENDRY_MAX_ATTEMPTS` (F08-T05). `401` and `403` are credential failures and never repeat, even when listed; any other status outside the list ends the fix. | — | `503` | `429,503` | no |
+| `GENDRY_AI_API_URL` | no | `https://` or `http://` base URL of the API in API mode, without user or password; the module adds `/v1/messages` (`anthropic`) or `/v1/responses` (`openai`). Without it, `https://api.anthropic.com` or `https://api.openai.com`. Not used in CLI mode. | — | — | `http://fake-ai-provider:8080` | no |
+| `GENDRY_AI_TEST_COMMAND` | no | List: the argv of the provider `test`, which runs in place of a real CLI, in the working copy, with the prompt on stdin and without any credential. Required with `GENDRY_AI_PROVIDER=test` and refused with any other provider. Only for tests and the E2E (the fake CLI `src/tests/fake-ai/fake-cli.mh`, with its `--state-dir` outside the working copy; the E2E runs it through its wrapper `fake-cli.sh`, which also records its cwd and the issue's labels, see `src/tests/e2e/compose.test.yml`); never in production. | — | — | `mhl,run,/opt/dracarys/tests/fake-ai/fake-cli.mh,--env-file,/dev/null,--state-dir,/tmp/fake-cli` | no |
 | `GENDRY_GITHUB_TOKEN` | yes | Gendry's GitHub credential: updates issues and publishes branches. | — | — | `ghp_…` | yes |
 | `GENDRY_API_URL` | yes | `https://` or `http://` URL of the Dracarys API, for the validation of the candidate. | — | — | `http://api:8080` | no |
 | `GENDRY_RAVEN_URL` | yes | `https://` or `http://` URL of the Raven's A2A server for Gendry. | — | — | `http://raven-a2a-gendry:8711` | no |
@@ -129,16 +133,21 @@ The Raven's three A2A servers each get their own token in `MHL_SERVE_TOKEN` (see
 | Name | Required | Type and format | Unit | Default | Example | Sensitive |
 |---|---|---|---|---|---|---|
 | `SAMWELL_DB` | yes | Absolute path of Samwell's SQLite. | — | — | `/var/lib/dracarys/samwell.db` | no |
-| `SAMWELL_ENABLED` | no | Boolean. With `false`, the daily cycle does not run. | — | `false` | `true` | no |
+| `SAMWELL_ENABLED` | no | Boolean. With `false`, the daily cycle does not run, and the startup passes on any system. With `true`, the instance must run on Linux (`os.platform()`): the checks of a migration run on the Linux target profile, so elsewhere the startup fails with `SAMWELL_ENABLED: Samwell runs only on Linux, …`. On the Windows installation, Samwell stays disabled. | — | `false` | `true` | no |
 | `SAMWELL_DAILY_TIME` | yes | `HH:MM` time of day of the daily cycle. | local time of `SAMWELL_TIME_ZONE` | — | `10:00` | no |
 | `SAMWELL_TIME_ZONE` | yes | IANA time zone of the monorepo, which defines the local date of the cycle. | — | — | `America/Sao_Paulo` | no |
-| `SAMWELL_ELIGIBLE_AUTOMATIONS` | yes | List of automation ids that Samwell may migrate and publish. | — | — | `extract-orders-legacy` | no |
-| `SAMWELL_TARGET_DOTNET` | yes | TargetFramework `netX.Y`. The operator chooses a supported LTS version of modern .NET; the validation checks only the format. | — | — | `net10.0` | no |
-| `SAMWELL_VALIDATION_PROFILES` | yes | List of profile ids on which the migration is validated. | — | — | `linux-dotnet10-x64` | no |
+| `SAMWELL_ELIGIBLE_AUTOMATIONS` | yes | List of automation ids that Samwell may migrate, as the monorepo index (`dracarys.json`) lists them. The daily selection takes only the legacy ones: the oldest target framework of the project of the manifest is the .NET Framework, a `netcoreappX.Y` or a `netX.Y` older than `SAMWELL_TARGET_DOTNET`; an id that the index of `SAMWELL_BASE_BRANCH` does not list gets a warning line and is left out. | — | — | `extract-orders-legacy` | no |
+| `SAMWELL_BASE_BRANCH` | yes | Text: the base branch of the migrations. The migration branch `migration/<automation>/<commit>` starts from its tip, and the pull request targets it. | — | — | `main` | no |
+| `SAMWELL_TARGET_DOTNET` | yes | TargetFramework `netX.Y`. The operator chooses a supported LTS version of modern .NET; the validation checks only the format, and the daily selection fails when it is not a modern .NET (`net5.0` or later). | — | — | `net10.0` | no |
+| `SAMWELL_TARGET_PROFILE` | yes | Profile id of the monorepo index (`dracarys.json`): letters, digits, `.`, `-` or `_`, starting with a letter or digit. The Linux profile that the migrated automation gets in its manifest, where the candidate is built, tested and analyzed (CA1416). The startup checks only the format; the daily cycle checks that the index of `SAMWELL_BASE_BRANCH` lists it with `os: linux` and the runtime of `SAMWELL_TARGET_DOTNET`. | — | — | `linux-dotnet10-x64` | no |
 | `SAMWELL_AI_MODE` | no | One of `CLI` or `API`. | — | `CLI` | `CLI` | no |
-| `SAMWELL_AI_PROVIDER` | no | One of `claude`, `codex` or `copilot` (CLI mode) and `anthropic` or `openai` (API mode), with Gendry's AI module. | — | `claude` | `claude` | no |
-| `SAMWELL_AI_MODEL` | no | Text: the provider's model. Without it, the CLI uses its default model. | — | — | `sonnet` | no |
-| `SAMWELL_GITHUB_TOKEN` | yes | Samwell's GitHub credential: publishes migration commits, tags and releases. | — | — | `ghp_…` | yes |
+| `SAMWELL_AI_PROVIDER` | no | One of `claude`, `codex`, `copilot` or `test` (CLI mode) and `anthropic` or `openai` (API mode), with Gendry's AI module (`common/ai.mh`). With `SAMWELL_ENABLED=true`, the startup checks that the provider belongs to `SAMWELL_AI_MODE` and that its credential, Samwell's own, is set (see "AI provider credentials"); a disabled Samwell needs no AI credential. The assessment (F09-T04) asks it only about the dependencies outside its catalog. `test` runs `SAMWELL_AI_TEST_COMMAND` and is only for tests. | — | `claude` | `claude` | no |
+| `SAMWELL_AI_MODEL` | no | Text: the provider's model. Without it, the CLI uses its default model; with it, the CLI receives `--model`. Required in API mode. | — | — | `sonnet` | no |
+| `SAMWELL_AI_RETRY_HTTP` | no | List of HTTP status codes from 100 to 599: the answers of the provider's API that repeat. The assessment tries the stage 3 times, 60 s apart, before the cycle ends `failed`. `401` and `403` are credential failures and never repeat, even when listed; any other status outside the list ends the cycle `failed`. | — | `503` | `429,503` | no |
+| `SAMWELL_AI_API_URL` | no | `https://` or `http://` base URL of the API in API mode, without user or password; the module adds `/v1/messages` (`anthropic`) or `/v1/responses` (`openai`). Without it, `https://api.anthropic.com` or `https://api.openai.com`. Not used in CLI mode. | — | — | `http://fake-ai-provider:8080` | no |
+| `SAMWELL_AI_TEST_COMMAND` | no | List: the argv of the provider `test`, which runs in place of a real CLI, in the empty working directory of the call, with the prompt on stdin and without any credential. Required with `SAMWELL_AI_PROVIDER=test` and refused with any other provider. Only for tests and the E2E; never in production. | — | — | `sh,/opt/dracarys/tests/fake-ai/samwell-ai.sh` | no |
+| `SAMWELL_AI_TIMEOUT` | no | Duration: the longest time of one call to the AI (a CLI run or an API request). A call that passes it is a repeatable failure (`AI_TIMEOUT`). | `ms`, `s`, `m` or `h` | `30m` | `30m` | no |
+| `SAMWELL_GITHUB_TOKEN` | yes | Samwell's GitHub credential: pushes the migration branches and the reservation refs and reads the pull requests. It never creates pull requests: the Raven opens them. | — | — | `ghp_…` | yes |
 | `SAMWELL_RAVEN_URL` | yes | `https://` or `http://` URL of the Raven's A2A server for Samwell. | — | — | `http://raven-a2a-samwell:8712` | no |
 | `SAMWELL_RAVEN_TOKEN` | yes | Samwell's credential on the `raven-a2a-samwell` server. | — | — | `…` | yes |
 
@@ -165,7 +174,7 @@ The variables of this section are not declared in any `validate.mh` and stay out
 
 ### AI provider credentials
 
-Not declared in `validate.mh` (Phase 08). They depend on `*_AI_PROVIDER` and `*_AI_MODE` and are validated in Phase 08, with the AI module. The names are fixed by the provider. Gendry and Samwell each get their own credential, in their own service's environment. They are in `CommonVariables.credential_names()`: a call that starts the provider's CLI keeps its key with `env_keep`.
+Not declared in `validate.mh`: the name depends on `*_AI_PROVIDER`, and the names are fixed by the provider. The startup requires only the chosen provider's credential (`AiConfig.problems` in `common/ai.mh`, F08-T03), reads only that one, with `sensitive: true`, and reports it as `<NAME>: missing (required by the AI provider <provider>)`. The provider `test` needs none. Gendry and Samwell each get their own credential, in their own service's environment. Samwell requires and reads it only with `SAMWELL_ENABLED=true`: a disabled Samwell never calls the AI and gets no AI credential, and its startup checks only the format of each `SAMWELL_AI_*` variable (minimal credentials, decision of 2026-12-08). They are in `CommonVariables.credential_names()`: the CLI agents of `common/ai.mh` keep only their own key in `env_remove:`, and the API mode reads its key at the point of use and sends it only in the request header (`x-api-key` or `Authorization`).
 
 | Name | Used with | Sensitive | Masked in the log |
 |---|---|---|---|
@@ -191,5 +200,5 @@ Only for tests. Never define them in production.
 | `DRACARYS_TEST_TIMEOUT` | `tests/fixtures/shell-timeout.mh` | duration | Timeout of the `Shell` process test (F01-CA06). |
 | `DRACARYS_TEST_SCENARIO` | `tests/fixtures/db-open.mh` | `no_open` or `switch` | Chooses the scenario of the `Db` process test: without `Db.open`, or switching from Drogon's database to the Raven's and back. |
 | `DRACARYS_TEST_AGENT` | `tests/fixtures/schema-apply.mh` | `Drogon`, `Raven`, `Gendry` or `Samwell` | Chooses the schema of the F01-CA05 process test. |
-| `DRACARYS_MAX_CYCLES` | `raven/sync.mh` (`SyncLoop`) and `drogon/drogon.mh` (`DrogonLoop`) | integer ≥ 1 | Ends the loop with `break`, and exit code 0, after that many iterations. Missing: the loop does not end. Invalid: the startup fails, like the other variables. |
+| `DRACARYS_MAX_CYCLES` | `raven/sync.mh` (`SyncLoop`), `drogon/drogon.mh` (`DrogonLoop`) and `samwell/samwell.mh` (`SamwellLoop`) | integer ≥ 1 | Ends the loop with `break`, and exit code 0, after that many iterations. Missing: the loop does not end. Invalid: the startup fails, like the other variables. |
 | `DRACARYS_TEST_PLATFORM` | `drogon/lib/execution.mh` (`WorkerSettings`), validated also by `drogon/drogon.mh` | `linux`, `windows` or `darwin` | Replaces `os.platform()` in the profile check and in the choice of the attempt timeout, so that the Linux path (GNU `timeout`) runs on a development host with fake `dotnet` and `timeout` first in `PATH`. Missing or empty: the host's platform. Invalid: the startup fails, like the other variables. |

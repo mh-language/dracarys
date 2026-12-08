@@ -1,0 +1,22 @@
+// context.session_id in a loop workflow: in the session_start hook, in each
+// iteration's step and inside a tool method called from the step. Also
+// os.pid(), which the spec assumed did not exist.
+tool Identity {
+    session(): string -> context.session_id
+}
+
+loop workflow SessionLoop max 3 {
+    mem iteration = 0
+
+    on session_start(session) {
+        log("hook session_start: session=${session.session_id} pid=${os.pid()}")
+    }
+
+    step Iterate {
+        self.iteration = iteration + 1
+
+        log("iteration ${iteration}: context=${context.session_id} tool=${Identity.session()} started_at=${context.started_at} pid=${os.pid()}")
+
+        complete()
+    }
+}

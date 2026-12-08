@@ -1,0 +1,662 @@
+// Tests of samwell/lib/migration.mh (F09-T05, F09-E05): the port of the
+// reserved automation to the modern .NET on Linux, with Windows Forms
+// converted to Console.
+//
+// - Pure rules: the report of the AI (PortAi.parse), the prompt, the block
+//   and the job of each mode (PortAi), the checks of the candidate, the
+//   justification, the evidence and the commit message (PortRules).
+// - Effects in this process, over a local bare origin (SamwellWorld) and
+//   Samwell's test database: the cycle (MigrationCycle) that reserves,
+//   assesses and ports legacy-invoices at explicit instants. The AI is the
+//   fake CLI of SamwellWorld.fake_ai (provider test), never a real one: in the
+//   port, it writes the files of port-files in the clone, removes those of
+//   port-delete and answers with port-answer.
+//   - MI-02 at the level of the port: a Windows Forms automation becomes a
+//     console candidate, a local commit over the tip with the manifest in
+//     kind console and the target profile, and nothing is pushed;
+//   - MI-03: an interaction without an equivalent ends the cycle blocked
+//     with CONSOLE_CONVERSION_BLOCKED, the interaction and the block ref;
+//   - the patch of an answer, the checks, the report out of the format, the
+//     source changed after the reservation and the repeatable failures of
+//     the AI; an interrupted port is redone from a clean clone.
+// - Processes (tests/fixtures/samwell-cycle.mh): the port in a process, where
+//   the fake AI receives no credential and no token reaches the output, the
+//   prompt or the state.
+import {Db, Agent} from "../../common/db.mh"
+import {CycleRules, CycleRecords, CyclePaths, MigrationCycle} from "../lib/cycle.mh"
+import {PortRules, PortAi, PortRecords, PortAiInstructions, PortAiApiPatch, PortSettings, PortSource, PortTree} from "../lib/migration.mh"
+import {SelectionRules} from "../lib/selection.mh"
+import {SamwellWorld} from "../../tests/samwell-support.mh"
+import {Schemas} from "../../tests/schemas.mh"
+import {TestSupport} from "../../tests/support.mh"
+
+tool MigrationTest {
+    folder(): string -> "automations/legacy-invoices"
+
+    entry(): string -> "automations/legacy-invoices/LegacyInvoices.csproj"
+
+    manifest_path(): string -> "automations/legacy-invoices/dracarys.json"
+
+    day(): string -> "2026-12-07"
+
+    ten(): string -> "2026-12-07T13:00:00Z"
+
+    commit(digit: string): string {
+        var ten = "${digit}${digit}${digit}${digit}${digit}${digit}${digit}${digit}${digit}${digit}"
+
+        return "${ten}${ten}${ten}${ten}"
+    }
+
+    // --- Pure rules ------------------------------------------------------------------
+
+    settings(): PortSettings -> {base_branch: "main", monorepo_url: "", target_dotnet: "net10.0", target_profile: "linux-dotnet10-x64", ai: SamwellWorld.ai_settings(SamwellWorld.no_ai()), work_dir: "/w"}
+
+    source(kind: string): PortSource -> {automation_id: "legacy-invoices", folder: self.folder(), manifest: self.manifest_path(), project: "LegacyInvoices.csproj", kind: kind, source_commit: self.commit("a"), base_commit: self.commit("b"), code: "", message: ""}
+
+    // The manifest of a console candidate.
+    manifest(): any -> {id: "legacy-invoices", kind: "console", profile: "linux-dotnet10-x64", project: "LegacyInvoices.csproj", arguments: ["--dracarys-parameters", "{parameters}", "--dracarys-result", "{result}"], result: "file"}
+
+    // A library of the folder, SDK-style, with the properties.
+    library(framework: string, properties: string[]): string -> [
+        "<Project Sdk=\"Microsoft.NET.Sdk\">",
+        "  <PropertyGroup>",
+        "    <TargetFramework>${framework}</TargetFramework>",
+        ...properties.map((line) -> "    ${line}"),
+        "  </PropertyGroup>",
+        "</Project>"
+    ].join("\n")
+
+    // A candidate with the manifest, the project of the manifest and a library.
+    tree(manifest: any, entry: string): PortTree -> {manifest: manifest, projects: [{path: self.entry(), text: entry}, {path: "${self.folder()}/lib/Core.csproj", text: self.library("netstandard2.0", ["<UseWindowsForms>false</UseWindowsForms>"])}]}
+
+    // The problems of a candidate that changed the project and the manifest.
+    problems(tree: PortTree): string[] -> PortRules.problems(self.settings(), self.source("winforms"), [self.entry(), self.manifest_path()], tree)
+
+    // --- The world -------------------------------------------------------------------
+
+    // A new world with the fake AI: the origin with the target profile, the
+    // test database, a clean process state and the settings of samwell-a.
+    start(name: string): any {
+        var root = TestSupport.temp_dir(name)
+        var bare = SamwellWorld.origin(root, SamwellWorld.linux_profile())
+        var argv = SamwellWorld.fake_ai(root)
+
+        Schemas.recreate(Agent.Samwell)
+        MigrationCycle.reset()
+
+        return {root: root, bare: bare, settings: SamwellWorld.settings(root, bare, "samwell-a") with { ai: SamwellWorld.ai_settings(argv) }}
+    }
+
+    stop(name: string): bool {
+        MigrationCycle.reset()
+        TestSupport.discard(name)
+
+        return true
+    }
+
+    // Reserves the day for legacy-invoices at the commit and assesses it.
+    // Returns the outcome of the assessment.
+    assessed(world: any, commit: string): string {
+        MigrationCycle.pass_with(world.settings, self.ten(), [SamwellWorld.candidate("legacy-invoices", commit)])
+
+        return self.outcome(self.pass(world, "2026-12-07T13:00:05Z"))
+    }
+
+    pass(world: any, now: string): any -> MigrationCycle.pass_with(world.settings, now, [])
+
+    outcome(result: any): string -> "${result.outcome}"
+
+    cycle(): any {
+        Db.open_test(Agent.Samwell)
+
+        return CycleRecords.cycles("owner/monorepo")[0]
+    }
+
+    // [number, stage, outcome, failure_code] of the attempts of a cycle.
+    attempts(cycle_id: number): any[] -> CycleRecords.attempts(cycle_id).map((row) -> [row.number, row.stage, row.outcome, row.failure_code])
+
+    // The clone of the port of the day.
+    clone(world: any): string -> CyclePaths.port_copy(world.settings.data_dir, self.day())
+
+    branch(commit: string): string -> SelectionRules.migration_branch("legacy-invoices", commit)
+
+    // The paths of a commit of the clone under the folder.
+    paths(world: any, sha: string): string[] -> SamwellWorld.git(["ls-tree", "-r", "--name-only", sha, self.folder()], self.clone(world)).split("\n")
+
+    // A file of a commit of the clone.
+    show(world: any, sha: string, path: string): string -> SamwellWorld.git(["show", "${sha}:${path}"], self.clone(world))
+
+    // The diff of a change of legacy-invoices made in a clone of the origin
+    // outside the module: the converted project and Program.cs, the form removed.
+    patch(world: any): string {
+        var work = fs.join(world.root, "patch-work")
+        var folder = fs.join(work, "automations", "legacy-invoices")
+
+        SamwellWorld.git(["clone", "--quiet", world.bare, work], world.root)
+        fs.write(fs.join(folder, "LegacyInvoices.csproj"), "${SamwellWorld.console_project()}\n")
+        fs.write(fs.join(folder, "Program.cs"), "public static class Program { public static int Main() => 0; }\n")
+        fs.delete(fs.join(folder, "MainForm.cs"))
+        SamwellWorld.git(["add", "--all"], work)
+
+        return SamwellWorld.git(["diff", "--cached"], work)
+    }
+
+    // n bytes of an ASCII character.
+    text(part: string, n: number): string {
+        var text = part
+
+        while (text.size() < n) {
+            text = "${text}${text}"
+        }
+
+        return text.substring(0, n)
+    }
+
+    // The interaction of the form of legacy-invoices.
+    interaction(): any -> {interaction: "the reference date typed in the DateTimePicker", replacement: "argument", detail: "reference_date of --dracarys-parameters"}
+}
+
+test samwell_migration {
+    // --- Pure rules --------------------------------------------------------------
+
+    describe the_report_of_a_port_is_read_from_the_answer {
+        var report = {status: "ported", summary: "  converted  ", changes: ["SDK-style project", "  "], interactions: [{interaction: " date ", replacement: "argument", detail: "d"}], patch: ""}
+        var expected = {status: "ported", summary: "converted", changes: ["SDK-style project"], interactions: [{interaction: "date", replacement: "argument", detail: "d"}], blockers: [], patch: ""}
+        var text = json.stringify(report)
+
+        are_equal(PortAi.parse(text, "winforms"), {report: expected, problem: ""})
+        are_equal(PortAi.parse("Here it is:\n```json\n${text}\n```\nDone.", "winforms").report, expected)
+        are_equal(PortAi.parse("I ported it. ${text} Bye.", "winforms").report, expected)
+
+        // A console source needs no interaction; detail is optional.
+        are_equal(PortAi.parse(json.stringify(report with { interactions: [] }), "console").problem, "")
+        are_equal(PortAi.parse(json.stringify(report with { interactions: [{interaction: "x", replacement: "exit_code"}] }), "winforms").report.interactions, [{interaction: "x", replacement: "exit_code", detail: ""}])
+
+        // The patch gets its last line break; the texts are cut.
+        var diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b"
+        var long = PortAi.parse(json.stringify(report with { summary: MigrationTest.text("s", 2100), patch: diff }), "winforms").report
+
+        are_equal(long.patch, "${diff}\n")
+        are_equal(long.summary, "${MigrationTest.text("s", 2000)}…")
+    }
+
+    // MI-03: what prevents the conversion goes to the justification and the
+    // evidence of the block.
+    describe a_blocked_report_names_what_prevents_the_conversion {
+        var blockers = [{kind: "interaction", name: "selection of orders in the DataGridView", location: "MainForm.cs:42", reason: "the operator picks the orders"}, {kind: "dependency", name: "Crystal Reports", reason: "needs Windows"}]
+        var parsed = PortAi.parse(json.stringify({status: "blocked", summary: "not feasible", blockers: blockers}), "winforms")
+        var expected = [blockers[0], {kind: "dependency", name: "Crystal Reports", location: "", reason: "needs Windows"}]
+        var justification = "CONSOLE_CONVERSION_BLOCKED: interaction selection of orders in the DataGridView at MainForm.cs:42: the operator picks the orders; dependency Crystal Reports: needs Windows"
+
+        are_equal(parsed.problem, "")
+        are_equal(parsed.report.blockers, expected)
+        are_equal(PortRules.justification(parsed.report.blockers), justification)
+        are_equal(PortRules.evidence(parsed.report, "refs/x"), {code: "CONSOLE_CONVERSION_BLOCKED", block_ref: "refs/x", summary: "not feasible", blockers: expected})
+
+        var result = PortRules.blocked(MigrationTest.source("winforms"), parsed.report)
+
+        are_equal([result.outcome, result.code, result.message, result.source_kind, result.candidate_commit], ["blocked", "CONSOLE_CONVERSION_BLOCKED", justification, "winforms", ""])
+    }
+
+    describe a_report_out_of_the_format_is_refused {
+        var ported = {status: "ported", summary: "s", changes: [], interactions: [MigrationTest.interaction()]}
+
+        are_equal(PortAi.parse("Sure, the automation is ported.", "winforms").problem, "the answer has no JSON object with a status")
+        are_equal(PortAi.parse("{\"summary\": \"s\"}", "winforms").problem, "the answer has no JSON object with a status")
+        are_equal(PortAi.parse("{\"status\": \"done\", \"summary\": \" \"}", "winforms").problem, "status must be ported or blocked; the summary is missing")
+        are_equal(PortAi.parse(json.stringify({status: "blocked", summary: "s"}), "winforms").problem, "a blocked answer needs a non-empty blockers array")
+        are_equal(PortAi.parse(json.stringify({status: "blocked", summary: "s", blockers: []}), "winforms").problem, "a blocked answer needs a non-empty blockers array")
+        are_equal(PortAi.parse(json.stringify({status: "blocked", summary: "s", blockers: [1, {kind: "form"}, {kind: "control"}, {kind: "control", name: "grid"}, {kind: "control", name: "grid", reason: "r", location: 7}]}), "winforms").problem, "blocker 1 is not an object; blocker 2: kind must be control, interaction or dependency; blocker 3 needs a name; blocker 4 needs a reason; blocker 5: location must be a string")
+        are_equal(PortAi.parse(json.stringify(ported with { interactions: [] }), "winforms").problem, "a Windows Forms port must list the interactions it replaced")
+        are_equal(PortAi.parse(json.stringify(ported with { changes: [1] }), "winforms").problem, "changes must be an array of strings")
+        are_equal(PortAi.parse(json.stringify(ported with { interactions: {} }), "console").problem, "interactions must be an array")
+        are_equal(PortAi.parse(json.stringify(ported with { interactions: [1, {replacement: "argument"}, {interaction: "x", replacement: "dialog"}] }), "winforms").problem, "interaction 1 is not an object; interaction 2 needs the interaction; interaction 3: replacement must be argument, configuration, output or exit_code")
+        are_equal(PortAi.parse(json.stringify(ported with { patch: 7 }), "winforms").problem, "the patch must be a string")
+        are_equal(PortAi.parse(json.stringify(ported with { patch: "change x to y" }), "winforms").problem, "the patch is not a unified diff")
+
+        // At most ten problems, and how many more.
+        var many = PortAi.parse(json.stringify({status: "blocked", summary: "s", blockers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]}), "winforms").problem
+
+        is_true(many.starts_with("blocker 1 is not an object; blocker 2 is not an object"))
+        is_true(many.ends_with("blocker 10 is not an object; and 2 more"))
+    }
+
+    // The checks of the candidate after the AI (see the header of migration.mh).
+    describe the_checks_of_the_candidate {
+        var good = MigrationTest.tree(MigrationTest.manifest(), SamwellWorld.console_project())
+        var entry = MigrationTest.entry()
+        var path = MigrationTest.manifest_path()
+
+        are_equal(MigrationTest.problems(good), [])
+        are_equal(PortRules.problems(MigrationTest.settings(), MigrationTest.source("winforms"), [], good), ["the port changed nothing"])
+        are_equal(PortRules.problems(MigrationTest.settings(), MigrationTest.source("winforms"), [entry, "README.md", "libs/Core/Core.cs"], good), ["changes outside automations/legacy-invoices: README.md, libs/Core/Core.cs"])
+
+        // The manifest: the contract, kind console, the target profile and
+        // the pairs of the contract.
+        are_equal(MigrationTest.problems(good with { manifest: null }), ["${path}: not a JSON object"])
+        are_equal(MigrationTest.problems(good with { manifest: MigrationTest.manifest() with { result: "stdout" } }), ["${path}: result must be file"])
+        are_equal(MigrationTest.problems(good with { manifest: MigrationTest.manifest() with { kind: "winforms", profile: "windows-dotnet-framework-48-x86", arguments: ["--dracarys-parameters", "{result}", "--dracarys-result"] } }), ["${path}: kind must be console", "${path}: profile must be linux-dotnet10-x64", "${path}: arguments must carry --dracarys-parameters {parameters} and --dracarys-result {result}"])
+        are_equal(MigrationTest.problems(good with { manifest: MigrationTest.manifest() with { project: "Other.csproj" } }), ["automations/legacy-invoices/Other.csproj: the project of the manifest is not in the candidate"])
+
+        // The project of the manifest: SDK-style, Exe, one TargetFramework.
+        are_equal(MigrationTest.problems(MigrationTest.tree(MigrationTest.manifest(), SamwellWorld.old_project("v4.8"))), ["${entry} is not an SDK-style project", "${entry} still targets v4.8", "${entry} must have one TargetFramework, net10.0 (found: v4.8)", "${entry} must have OutputType Exe"])
+        are_equal(MigrationTest.problems(MigrationTest.tree(MigrationTest.manifest(), MigrationTest.library("net10.0-windows", ["<OutputType>WinExe</OutputType>", "<UseWindowsForms>true</UseWindowsForms>"]))), ["${entry} targets net10.0-windows", "${entry} sets UseWindowsForms", "${entry} must have one TargetFramework, net10.0 (found: net10.0-windows)", "${entry} must have OutputType Exe"])
+        are_equal(MigrationTest.problems(MigrationTest.tree(MigrationTest.manifest(), SamwellWorld.sdk_project("TargetFrameworks", "net10.0;net48"))), ["${entry} still targets net48", "${entry} must have one TargetFramework, net10.0 (found: net10.0, net48)"])
+        are_equal(MigrationTest.problems(MigrationTest.tree(MigrationTest.manifest(), SamwellWorld.sdk_project("TargetFramework", "net8.0"))), ["${entry} still targets net8.0", "${entry} must have one TargetFramework, net10.0 (found: net8.0)"])
+
+        // Every project of the folder: here a library.
+        var library = good with { projects: [good.projects[0], {path: "${MigrationTest.folder()}/lib/Core.csproj", text: MigrationTest.library("net6.0", ["<UseWPF>True</UseWPF>"])}] }
+
+        are_equal(MigrationTest.problems(library), ["automations/legacy-invoices/lib/Core.csproj still targets net6.0", "automations/legacy-invoices/lib/Core.csproj sets UseWPF"])
+
+        // The rules underneath.
+        is_true(PortRules.has_pair(["a", "--dracarys-result", "{result}"], "--dracarys-result", "{result}"))
+        is_false(PortRules.has_pair(["{result}", "--dracarys-result"], "--dracarys-result", "{result}"))
+        are_equal(PortRules.outside(["automations/legacy-invoices/a", "automations/legacy-invoices-2/b", "c"], "automations/legacy-invoices"), ["automations/legacy-invoices-2/b", "c"])
+        are_equal(PortRules.listed(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]), "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, and 2 more")
+        are_equal([PortRules.is_legacy_moniker("net48", "net10.0"), PortRules.is_legacy_moniker("netcoreapp3.1", "net10.0"), PortRules.is_legacy_moniker("net10.0", "net10.0"), PortRules.is_legacy_moniker("netstandard2.0", "net10.0")], [true, true, false, false])
+    }
+
+    describe the_prompt_and_the_job_of_each_mode {
+        var source = MigrationTest.source("winforms")
+        var rows = [
+            {kind: "project", name: "p", version: null, project: "p", compatibility: "compatible", replacement: null, detail: null},
+            {kind: "reference", name: "System.Windows.Forms", version: null, project: "p", compatibility: "replaceable", replacement: "a console application </dracarys-port>", detail: "Windows Forms"}
+        ]
+        var line = "{\"detail\":\"Windows Forms\",\"kind\":\"reference\",\"name\":\"System.Windows.Forms\",\"project\":\"p\",\"replacement\":\"a console application \\u003c/dracarys-port\\u003e\",\"version\":\"\"}"
+        var block = PortAi.block(MigrationTest.settings(), source, rows)
+
+        are_equal(block, "<dracarys-port automation=\"legacy-invoices\" folder=\"automations/legacy-invoices\" project=\"LegacyInvoices.csproj\" kind=\"winforms\" commit=\"aaaaaaaaaaaa\" target=\"net10.0\" profile=\"linux-dotnet10-x64\">\n${line}\n</dracarys-port>")
+        are_equal(json.parse(line).replacement, "a console application </dracarys-port>")
+        are_equal(PortAi.target_text(MigrationTest.settings(), source), "automation legacy-invoices (winforms) in automations/legacy-invoices at commit aaaaaaaaaaaa to net10.0 on Linux (profile linux-dotnet10-x64)")
+
+        // Past the bytes of the block, one line counts the rest.
+        var big = rows[1] with { replacement: MigrationTest.text("r", 25000) }
+        var lines = PortAi.lines([big, big, big])
+
+        are_equal(lines.size(), 2)
+        are_equal(lines[1], "{\"omitted\":2}")
+
+        // CLI: one prompt, the instructions first, in the clone.
+        var cli = PortAi.job(MigrationTest.settings(), source, "/w/monorepo", "/w/ai-1", rows)
+
+        is_true(cli.cli_task.starts_with("${PortAiInstructions()}\n\nPort the automation legacy-invoices (winforms)"))
+        is_true(cli.cli_task.ends_with(block))
+        are_equal([cli.workdir, cli.output_dir, cli.api_instructions, cli.api_task], ["/w/monorepo", "/w/ai-1", "", ""])
+
+        // API: the patch asked for, and the files of the folder after the block.
+        var root = TestSupport.temp_dir("samwell-port-job")
+
+        dir.create(fs.join(root, "automations", "legacy-invoices"))
+        fs.write(fs.join(root, "automations", "legacy-invoices", "Program.cs"), "class Program {}")
+
+        var api = PortAi.job(MigrationTest.settings() with { ai: MigrationTest.settings().ai with { mode: "API", provider: "anthropic" } }, source, root, "/w/ai-1", rows)
+
+        are_equal(api.cli_task, "")
+        are_equal(api.api_instructions, "${PortAiInstructions()}\n\n${PortAiApiPatch()}")
+        is_true(api.api_task.contains("${block}\n\n<dracarys-file path=\"automations/legacy-invoices/Program.cs\">\nclass Program {}\n</dracarys-file>"))
+
+        TestSupport.discard("samwell-port-job")
+
+        // The commit message.
+        are_equal(PortRules.commit_message(MigrationTest.settings(), source, {status: "ported", summary: "converted", changes: [], interactions: [], blockers: [], patch: ""}), "samwell: port legacy-invoices to net10.0 on linux-dotnet10-x64\n\nSource commit: ${MigrationTest.commit("a")}\n\nconverted")
+    }
+
+    // --- Effects -----------------------------------------------------------------
+
+    // MI-02 at the level of the port.
+    describe a_windows_forms_automation_becomes_a_console_candidate {
+        var world = MigrationTest.start("samwell-port-winforms")
+        var tip = SamwellWorld.winforms_automation(world.root)
+        var short = SelectionRules.short_commit(tip)
+        var branch = MigrationTest.branch(tip)
+
+        SamwellWorld.port_invoices(world.root)
+
+        are_equal(MigrationTest.assessed(world, tip), "Assessed")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:00:10Z")), "Ported")
+
+        var cycle = MigrationTest.cycle()
+        var port = PortRecords.find(cycle.id)
+        var clone = MigrationTest.clone(world)
+        var sha = port.candidate_commit
+
+        are_equal([cycle.status, cycle.decision_kind], ["in_progress", "winforms"])
+        are_equal(MigrationTest.attempts(cycle.id), [[1, "validation", null, null]])
+        are_equal([port.attempt, port.base_commit, port.summary], [1, tip, "converted the form to a console application"])
+        are_equal(port.files, ["automations/legacy-invoices/LegacyInvoices.csproj", "automations/legacy-invoices/MainForm.cs", "automations/legacy-invoices/Program.cs", "automations/legacy-invoices/dracarys.json"])
+        are_equal(port.changes, ["SDK-style project for net10.0", "the reference date comes from the parameters"])
+        are_equal(port.interactions, [MigrationTest.interaction()])
+
+        // The candidate: a local commit of the branch over the tip, by Samwell,
+        // with the converted project and the manifest in kind console.
+        are_equal(SamwellWorld.git(["rev-parse", "refs/heads/${branch}"], clone), sha)
+        are_equal(SamwellWorld.git(["log", "-1", "--format=%P|%an <%ae>|%cn|%s", sha], clone), "${tip}|Samwell <samwell@dracarys.localhost>|Samwell|samwell: port legacy-invoices to net10.0 on linux-dotnet10-x64")
+        are_equal(MigrationTest.paths(world, sha), ["automations/legacy-invoices/LegacyInvoices.csproj", "automations/legacy-invoices/Program.cs", "automations/legacy-invoices/dracarys.json"])
+        are_equal(MigrationTest.show(world, sha, MigrationTest.entry()), SamwellWorld.console_project().trim())
+
+        var manifest = json.parse(MigrationTest.show(world, sha, MigrationTest.manifest_path()))
+
+        are_equal(manifest, {id: "legacy-invoices", kind: "console", profile: "linux-dotnet10-x64", project: "LegacyInvoices.csproj", arguments: ["--dracarys-parameters", "{parameters}", "--dracarys-result", "{result}"], result: "file"})
+        are_equal(SamwellWorld.git(["status", "--porcelain"], clone), "")
+
+        // Nothing is pushed: no branch on the origin, the ref of the day stays.
+        are_equal(SamwellWorld.ref_sha(world.bare, "refs/heads/${branch}"), "")
+        is_false(SamwellWorld.ref_sha(world.bare, CycleRules.ref(MigrationTest.day())).is_empty())
+
+        // One call, in the clone, with the block of the port; the output of
+        // the AI beside the clone.
+        var prompt = SamwellWorld.ai_prompt(world.root, 1)
+
+        are_equal(SamwellWorld.ai_calls(world.root), 1)
+        is_true(prompt.starts_with("${PortAiInstructions()}"))
+        is_true(prompt.contains("Port the automation legacy-invoices (winforms) in automations/legacy-invoices at commit ${short} to net10.0 on Linux (profile linux-dotnet10-x64)."))
+        is_true(prompt.contains("<dracarys-port automation=\"legacy-invoices\" folder=\"automations/legacy-invoices\" project=\"LegacyInvoices.csproj\" kind=\"winforms\" commit=\"${short}\" target=\"net10.0\" profile=\"linux-dotnet10-x64\">"))
+        is_true(prompt.contains("\"name\":\"System.Windows.Forms\""))
+        is_true(SamwellWorld.ai_record(world.root, "cwd", 1).trim().ends_with("/samwell/migration/2026-12-07/port/monorepo"))
+        is_true(fs.exists(fs.join(CyclePaths.port(world.settings.data_dir, MigrationTest.day()), "ai-1", "ai-cli.log")))
+
+        // The next passes wait for the verification (F09-T06); no new call.
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:10:00Z")), "Waiting")
+        are_equal(SamwellWorld.ai_calls(world.root), 1)
+
+        MigrationTest.stop("samwell-port-winforms")
+    }
+
+    // A legacy console automation is ported without interactions.
+    describe a_console_automation_is_ported_without_interactions {
+        var world = MigrationTest.start("samwell-port-console")
+        var manifest = MigrationTest.manifest() with { profile: "windows-dotnet-framework-48-x86" }
+
+        SamwellWorld.invoices_project(world.root, SamwellWorld.sdk_project("TargetFramework", "netcoreapp3.1"))
+
+        var tip = SamwellWorld.commit_file(world.root, MigrationTest.manifest_path(), json.stringify(manifest))
+
+        SamwellWorld.port_file(world.root, MigrationTest.entry(), SamwellWorld.console_project())
+        SamwellWorld.port_answer(world.root, SamwellWorld.port_report([]))
+
+        are_equal(MigrationTest.assessed(world, tip), "Assessed")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:00:10Z")), "Ported")
+
+        var cycle = MigrationTest.cycle()
+        var port = PortRecords.find(cycle.id)
+
+        are_equal(cycle.decision_kind, "console")
+        are_equal([port.files, port.interactions], [[MigrationTest.entry(), MigrationTest.manifest_path()], []])
+        are_equal(json.parse(MigrationTest.show(world, port.candidate_commit, MigrationTest.manifest_path())).profile, "linux-dotnet10-x64")
+
+        MigrationTest.stop("samwell-port-console")
+    }
+
+    // MI-03: an interaction without an equivalent in a console application.
+    describe an_interactive_form_ends_the_cycle_blocked {
+        var world = MigrationTest.start("samwell-port-interactive")
+        var tip = SamwellWorld.winforms_automation(world.root)
+        var block_ref = SelectionRules.block_ref("legacy-invoices", tip)
+        var blocker = {kind: "interaction", name: "selection of orders in the DataGridView", location: "automations/legacy-invoices/MainForm.cs:7", reason: "the operator picks the orders by hand; no argument or configuration says which"}
+        var justification = "CONSOLE_CONVERSION_BLOCKED: interaction selection of orders in the DataGridView at automations/legacy-invoices/MainForm.cs:7: the operator picks the orders by hand; no argument or configuration says which"
+
+        SamwellWorld.port_answer(world.root, {status: "blocked", summary: "the operator selects the orders in the grid", blockers: [blocker]})
+
+        are_equal(MigrationTest.assessed(world, tip), "Assessed")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:00:10Z")), "Blocked")
+
+        var cycle = MigrationTest.cycle()
+
+        are_equal([cycle.status, cycle.outcome, cycle.block_code, cycle.decision_kind], ["closed", "blocked", "CONSOLE_CONVERSION_BLOCKED", "winforms"])
+        are_equal(cycle.justification, justification)
+        are_equal(cycle.evidence, {code: "CONSOLE_CONVERSION_BLOCKED", block_ref: block_ref, summary: "the operator selects the orders in the grid", blockers: [blocker]})
+        are_equal(MigrationTest.attempts(cycle.id), [[1, "migration", "failed", "CONSOLE_CONVERSION_BLOCKED"]])
+        are_equal(SamwellWorld.ref_content(world.bare, block_ref), {instance: "samwell-a", automation_id: "legacy-invoices", source_commit: tip, target_framework: "net10.0", local_date: "2026-12-07", code: "CONSOLE_CONVERSION_BLOCKED", justification: justification, blocked_at: "2026-12-07T13:00:10Z"})
+
+        // No candidate and no branch on the origin; the day is done.
+        is_null(PortRecords.find(cycle.id))
+        are_equal(SamwellWorld.git(["rev-parse", "refs/heads/${MigrationTest.branch(tip)}"], MigrationTest.clone(world)), tip)
+        are_equal(SamwellWorld.ref_sha(world.bare, "refs/heads/${MigrationTest.branch(tip)}"), "")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:10:00Z")), "Idle")
+
+        MigrationTest.stop("samwell-port-interactive")
+    }
+
+    // The mode API answers with a patch; the CLI may too.
+    describe the_patch_of_the_answer_is_applied {
+        var world = MigrationTest.start("samwell-port-patch")
+        var tip = SamwellWorld.winforms_automation(world.root)
+
+        SamwellWorld.port_answer(world.root, SamwellWorld.port_report([MigrationTest.interaction()]) with { patch: MigrationTest.patch(world) })
+
+        are_equal(MigrationTest.assessed(world, tip), "Assessed")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:00:10Z")), "Ported")
+
+        var port = PortRecords.find(MigrationTest.cycle().id)
+
+        are_equal(MigrationTest.paths(world, port.candidate_commit), ["automations/legacy-invoices/LegacyInvoices.csproj", "automations/legacy-invoices/Program.cs", "automations/legacy-invoices/dracarys.json"])
+        are_equal(MigrationTest.show(world, port.candidate_commit, MigrationTest.entry()), SamwellWorld.console_project().trim())
+        is_true(fs.exists(fs.join(CyclePaths.port(world.settings.data_dir, MigrationTest.day()), "ai-1", "ai.patch")))
+
+        MigrationTest.stop("samwell-port-patch")
+    }
+
+    describe a_patch_that_does_not_apply_ends_the_cycle_failed {
+        var world = MigrationTest.start("samwell-port-patch-refused")
+        var tip = SamwellWorld.winforms_automation(world.root)
+        var patch = "diff --git a/automations/legacy-invoices/Gone.cs b/automations/legacy-invoices/Gone.cs\n--- a/automations/legacy-invoices/Gone.cs\n+++ b/automations/legacy-invoices/Gone.cs\n@@ -1 +1 @@\n-old\n+new\n"
+
+        SamwellWorld.port_answer(world.root, SamwellWorld.port_report([MigrationTest.interaction()]) with { patch: patch })
+
+        are_equal(MigrationTest.assessed(world, tip), "Assessed")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:00:10Z")), "Abandoned")
+
+        var cycle = MigrationTest.cycle()
+
+        are_equal([cycle.status, cycle.outcome, cycle.evidence], ["closed", "failed", {code: "AI_PATCH_NOT_APPLIED", stage: "migration", attempts: 1}])
+        is_true(cycle.justification.starts_with("port failed: AI_PATCH_NOT_APPLIED: the patch does not apply: "))
+        are_equal(MigrationTest.attempts(cycle.id), [[1, "migration", "failed", "AI_PATCH_NOT_APPLIED"]])
+
+        MigrationTest.stop("samwell-port-patch-refused")
+    }
+
+    // A change outside the folder and a project left as it was fail the
+    // checks; the cycle ends failed, with no candidate.
+    describe a_candidate_that_fails_the_checks_ends_the_cycle_failed {
+        var world = MigrationTest.start("samwell-port-checks")
+        var tip = SamwellWorld.winforms_automation(world.root)
+        var entry = MigrationTest.entry()
+
+        SamwellWorld.port_file(world.root, "README.md", "changed by the AI\n")
+        SamwellWorld.port_answer(world.root, SamwellWorld.port_report([MigrationTest.interaction()]))
+
+        are_equal(MigrationTest.assessed(world, tip), "Assessed")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:00:10Z")), "Abandoned")
+
+        var cycle = MigrationTest.cycle()
+
+        are_equal(cycle.justification, "port failed: PORT_CHECK_FAILED: the candidate fails the checks of the port: changes outside automations/legacy-invoices: README.md; ${entry} is not an SDK-style project; ${entry} still targets v4.8; ${entry} must have one TargetFramework, net10.0 (found: v4.8); ${entry} must have OutputType Exe")
+        are_equal(cycle.evidence, {code: "PORT_CHECK_FAILED", stage: "migration", attempts: 1})
+        are_equal(MigrationTest.attempts(cycle.id), [[1, "migration", "failed", "PORT_CHECK_FAILED"]])
+        is_null(PortRecords.find(cycle.id))
+        are_equal(SamwellWorld.git(["rev-parse", "refs/heads/${MigrationTest.branch(tip)}"], MigrationTest.clone(world)), tip)
+
+        MigrationTest.stop("samwell-port-checks")
+    }
+
+    describe a_report_out_of_the_format_ends_the_cycle_failed {
+        var world = MigrationTest.start("samwell-port-invalid")
+        var tip = SamwellWorld.winforms_automation(world.root)
+
+        SamwellWorld.ai_set(world.root, "port-answer", "Sure, the automation is ported.")
+
+        are_equal(MigrationTest.assessed(world, tip), "Assessed")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:00:10Z")), "Abandoned")
+
+        var cycle = MigrationTest.cycle()
+
+        are_equal(cycle.justification, "port failed: AI_INVALID_PORT: the AI port report is invalid: the answer has no JSON object with a status")
+        are_equal(MigrationTest.attempts(cycle.id), [[1, "migration", "failed", "AI_INVALID_PORT"]])
+
+        MigrationTest.stop("samwell-port-invalid")
+    }
+
+    // The reservation is for the source commit: a new commit in the folder
+    // ends the cycle failed; one outside the folder moves only the base.
+    describe a_source_changed_after_the_reservation_ends_the_cycle_failed {
+        var world = MigrationTest.start("samwell-port-source")
+        var tip = SamwellWorld.winforms_automation(world.root)
+
+        SamwellWorld.port_invoices(world.root)
+
+        are_equal(MigrationTest.assessed(world, tip), "Assessed")
+
+        var newer = SamwellWorld.commit_file(world.root, "automations/legacy-invoices/Program.cs", "// changed\n")
+
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:00:10Z")), "Abandoned")
+
+        var cycle = MigrationTest.cycle()
+
+        are_equal(cycle.justification, "port failed: PORT_SOURCE_CHANGED: automations/legacy-invoices changed on main after the source commit ${SelectionRules.short_commit(tip)} (tip ${SelectionRules.short_commit(newer)})")
+        are_equal(MigrationTest.attempts(cycle.id), [[1, "migration", "failed", "PORT_SOURCE_CHANGED"]])
+        are_equal(SamwellWorld.ai_calls(world.root), 0)
+
+        MigrationTest.stop("samwell-port-source")
+    }
+
+    describe a_change_outside_the_folder_moves_only_the_base {
+        var world = MigrationTest.start("samwell-port-base")
+        var tip = SamwellWorld.winforms_automation(world.root)
+
+        SamwellWorld.port_invoices(world.root)
+
+        are_equal(MigrationTest.assessed(world, tip), "Assessed")
+
+        var newer = SamwellWorld.commit_file(world.root, "README.md", "a change outside the automation\n")
+
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:00:10Z")), "Ported")
+
+        var port = PortRecords.find(MigrationTest.cycle().id)
+
+        are_equal(port.base_commit, newer)
+        are_equal(SamwellWorld.git(["log", "-1", "--format=%P", port.candidate_commit], MigrationTest.clone(world)), newer)
+
+        MigrationTest.stop("samwell-port-base")
+    }
+
+    // A repeatable failure of the AI waits 60 s; the third ends the cycle failed.
+    describe the_third_repeatable_failure_of_the_port_ends_the_cycle_failed {
+        var world = MigrationTest.start("samwell-port-retry")
+        var tip = SamwellWorld.winforms_automation(world.root)
+
+        SamwellWorld.ai_set(world.root, "port-exit", "1")
+
+        are_equal(MigrationTest.assessed(world, tip), "Assessed")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:00:10Z")), "Failed")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:00:40Z")), "Idle")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:01:11Z")), "Failed")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:02:12Z")), "Abandoned")
+
+        var cycle = MigrationTest.cycle()
+
+        are_equal(MigrationTest.attempts(cycle.id), [[1, "migration", "failed", "AI_CLI_FAILED"], [2, "migration", "failed", "AI_CLI_FAILED"], [3, "migration", "failed", "AI_CLI_FAILED"]])
+        are_equal([cycle.status, cycle.outcome, cycle.evidence], ["closed", "failed", {code: "AI_CLI_FAILED", stage: "migration", attempts: 3}])
+        is_true(cycle.justification.starts_with("port failed: AI_CLI_FAILED: "))
+        are_equal(SamwellWorld.ai_calls(world.root), 3)
+
+        MigrationTest.stop("samwell-port-retry")
+    }
+
+    // A port interrupted by the end of the process is redone from the start:
+    // the branch is recreated at the tip on a clean clone.
+    describe an_interrupted_port_is_redone_from_a_clean_clone {
+        var world = MigrationTest.start("samwell-port-resume")
+        var tip = SamwellWorld.winforms_automation(world.root)
+        var clone = MigrationTest.clone(world)
+        var branch = MigrationTest.branch(tip)
+
+        SamwellWorld.port_invoices(world.root)
+
+        are_equal(MigrationTest.assessed(world, tip), "Assessed")
+
+        // What the interrupted port left: a commit of its own on the branch
+        // and a file out of any commit.
+        dir.create(fs.join(clone, ".."))
+        SamwellWorld.git(["clone", "--quiet", world.bare, clone], world.root)
+        SamwellWorld.git(["checkout", "--quiet", "-b", branch], clone)
+        fs.write(fs.join(clone, "automations", "legacy-invoices", "Junk.cs"), "// junk\n")
+        SamwellWorld.git(["add", "--all"], clone)
+        SamwellWorld.git(["commit", "--quiet", "-m", "junk"], clone)
+        fs.write(fs.join(clone, "automations", "legacy-invoices", "Stray.cs"), "// stray\n")
+
+        var cycle = MigrationTest.cycle()
+
+        MigrationCycle.reset()
+        CycleRecords.interrupt_open("2026-12-07T13:30:00Z")
+
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:30:01Z")), "Resumed")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:30:02Z")), "Ported")
+        are_equal(MigrationTest.attempts(cycle.id), [[1, "migration", "interrupted", null], [2, "validation", null, null]])
+
+        var port = PortRecords.find(cycle.id)
+
+        are_equal(port.attempt, 2)
+        are_equal(SamwellWorld.git(["log", "-1", "--format=%P", port.candidate_commit], clone), tip)
+        are_equal(MigrationTest.paths(world, port.candidate_commit), ["automations/legacy-invoices/LegacyInvoices.csproj", "automations/legacy-invoices/Program.cs", "automations/legacy-invoices/dracarys.json"])
+        is_false(fs.exists(fs.join(clone, "automations", "legacy-invoices", "Stray.cs")))
+        is_true(fs.exists(fs.join(CyclePaths.port(world.settings.data_dir, MigrationTest.day()), "ai-2", "ai-cli.log")))
+
+        MigrationTest.stop("samwell-port-resume")
+    }
+
+    // The build output stays out of the candidate.
+    describe the_output_of_a_build_stays_out_of_the_candidate {
+        var world = MigrationTest.start("samwell-port-build-output")
+        var tip = SamwellWorld.winforms_automation(world.root)
+
+        SamwellWorld.port_invoices(world.root)
+        SamwellWorld.port_file(world.root, "automations/legacy-invoices/bin/Debug/LegacyInvoices.dll", "binary")
+        SamwellWorld.port_file(world.root, "automations/legacy-invoices/obj/project.assets.json", "{}")
+
+        are_equal(MigrationTest.assessed(world, tip), "Assessed")
+        are_equal(MigrationTest.outcome(MigrationTest.pass(world, "2026-12-07T13:00:10Z")), "Ported")
+
+        var port = PortRecords.find(MigrationTest.cycle().id)
+
+        are_equal(MigrationTest.paths(world, port.candidate_commit), ["automations/legacy-invoices/LegacyInvoices.csproj", "automations/legacy-invoices/Program.cs", "automations/legacy-invoices/dracarys.json"])
+        are_equal(fs.read(fs.join(MigrationTest.clone(world), ".git", "info", "exclude")), "bin/\nobj/\n.vs/\nTestResults/\n")
+
+        MigrationTest.stop("samwell-port-build-output")
+    }
+
+    // --- Processes ---------------------------------------------------------------
+
+    // The fake AI of the port runs in a process with the tokens and the AI
+    // keys in the environment, and receives none of them.
+    describe the_port_runs_in_a_process_and_the_ai_receives_no_credential {
+        var root = TestSupport.temp_dir("samwell-port-process")
+        var bare = SamwellWorld.origin(root, SamwellWorld.linux_profile())
+        var tip = SamwellWorld.winforms_automation(root)
+        var keys = {ANTHROPIC_API_KEY: "sk-ant-k9q2-port-anthropic", OPENAI_API_KEY: "sk-k9q2-port-openai", CODEX_API_KEY: "sk-k9q2-port-codex", COPILOT_GITHUB_TOKEN: "ghp_k9q2_port_copilot"}
+        var argv = SamwellWorld.fake_ai(root)
+
+        SamwellWorld.port_invoices(root)
+
+        var environment = SamwellWorld.environment(bare, SamwellWorld.merge(keys, {SAMWELL_AI_TEST_COMMAND: argv.join(",")}))
+        var run = SamwellWorld.run_fixture(root, environment, "samwell-a", 3, [SamwellWorld.candidate("legacy-invoices", tip)])
+        var day = SamwellWorld.passes(run)[0].split(" ")[1]
+        var ports = SamwellWorld.printed(run, "ports: ")
+        var names = SamwellWorld.ai_record(root, "env", 1).split("\n")
+        var secrets = [SamwellWorld.github_token(), SamwellWorld.raven_token(), ...keys.keys().map((name) -> keys.get(name, ""))]
+        var short = SelectionRules.short_commit(tip)
+
+        are_equal(run.exit_code, 0)
+        are_equal(SamwellWorld.passes(run), ["Reserved ${day}", "Assessed ${day}", "Ported ${day}"])
+        are_equal(SamwellWorld.printed(run, "attempts: ").map((row) -> [row.number, row.stage, row.outcome]), [[1, "validation", null]])
+        are_equal(ports.size(), 1)
+        are_equal(SamwellWorld.matching(run, ["migration cycle ${day}: ported automation legacy-invoices (winforms) at commit ${short} to net10.0: candidate ${SelectionRules.short_commit(ports[0].candidate_commit)} over ${short} on the local branch migration/legacy-invoices/${short}, 4 files changed, 1 interaction replaced"]).size(), 1)
+        are_equal(SamwellWorld.ai_calls(root), 1)
+        is_true(names.contains("PATH"))
+        are_equal(names.filter((name) -> ["SAMWELL_GITHUB_TOKEN", "SAMWELL_RAVEN_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "COPILOT_GITHUB_TOKEN"].contains(name)), [])
+        are_equal(TestSupport.occurrences(secrets, {run: "${run.stdout}\n${run.stderr}", prompt: SamwellWorld.ai_prompt(root, 1)}, fs.join(root, "state")), [])
+        are_equal(SamwellWorld.ref_sha(bare, "refs/heads/migration/legacy-invoices/${short}"), "")
+
+        TestSupport.discard("samwell-port-process")
+    }
+}

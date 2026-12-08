@@ -26,7 +26,7 @@ The loop is a `loop workflow` without `max` and without `--resume`; `DRACARYS_MA
 | `lib/execution.mh` | The command table and the execution of one command: reservation, recovery of orphans, profile compatibility, build, attempts with timeout and the writes that check the reservation (`Commands`, `Compatibility`, `Builds`, `Attempts`, `Execution`, `WorkerSettings`) |
 | `lib/versions.mh` | The version a command runs: pinned once and materialized in `work/<command>/` with `git archive` and `bsdtar` (`Versions`) |
 | `lib/triage.mh` | The classification of a failed command: `transient`, `fixable` or `no_action` (`Triage`) |
-| `lib/issues.mh` | The fix issue of a fixable command: the model of issue #42 (`IssueTemplate`), the opening without duplicates and the `RegisterIssue` delivery (`DrogonIssues`) |
+| `lib/issues.mh` | The fix issue of a fixable command: the model of issue #42 (`IssueTemplate`, whose Failure data block is `FailureData` of `common/issues.mh`), the opening without duplicates and the `RegisterIssue` delivery (`DrogonIssues`) |
 
 ## tests/
 

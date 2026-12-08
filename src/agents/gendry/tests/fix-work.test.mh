@@ -1,0 +1,221 @@
+// Tests of gendry/lib/fix-work.mh (F08-T04): the control repository, the
+// working copy and its branch, the index, the version of a body, the exclusive
+// candidate file, the build with a fake dotnet and the failures of the API
+// client. Git runs against a local bare origin, without credentials; the API
+// calls against the real API are in gendry/tests/fix.test.mh.
+import {Git} from "../../common/git.mh"
+import {Shell} from "../../common/shell.mh"
+import {Reservations, ReservationOutcome} from "../../common/reservations.mh"
+import {FixPaths, FixCopy, FixBuild, FixApi} from "../lib/fix-work.mh"
+import {FixScripts} from "../../tests/gendry-support.mh"
+import {TestSupport} from "../../tests/support.mh"
+
+test gendry_fix_work {
+    describe paths_live_under_the_data_directory {
+        are_equal(FixPaths.base("/d"), "/d/gendry/base")
+        are_equal(FixPaths.control("/d"), "/d/gendry/control")
+        are_equal(FixPaths.work("/d", 42), "/d/gendry/issues/42/monorepo")
+        are_equal(FixPaths.issue_control("/d", 42), "/d/gendry/issues/42/control")
+        are_equal(FixPaths.attempt("/d", 42, 2), "/d/gendry/issues/42/attempt-2")
+        are_equal(FixPaths.candidates("/d"), "/d/candidates")
+    }
+
+    describe the_control_repository_is_bare_and_holds_the_reservations {
+        var root = TestSupport.temp_dir("gendry-work")
+        var bare = FixScripts.origin(root)
+        var path = fs.join(root, "control")
+        var repo = FixCopy.control(path, bare, "")
+
+        is_true(fs.exists(fs.join(path, "HEAD")))
+        are_equal(FixScripts.git(["config", "--get", "remote.origin.url"], path), bare)
+        are_equal(FixCopy.control(path, bare, "").dir, path)
+        are_equal(Reservations.claim(repo, "refs/dracarys/reservations/issue-42", "gendry-a", "2026-12-07T10:00:00Z", "30m").outcome, ReservationOutcome.Reserved)
+        are_not_equal(FixScripts.ref(bare, "refs/dracarys/reservations/issue-42"), "")
+
+        TestSupport.discard("gendry-work")
+    }
+
+    describe prepare_clones_then_fetches_and_recreates_the_branch_on_a_clean_copy {
+        var root = TestSupport.temp_dir("gendry-work")
+        var bare = FixScripts.origin(root)
+        var repo = {dir: fs.join(root, "data", "gendry", "issues", "42", "monorepo"), credential: "", timeout: "60s"}
+        var base = FixCopy.prepare(repo, bare, "main", "fix/42-extract-orders")
+        var selectors = fs.join(repo.dir, "automations", "extract-orders", "Selectors.cs")
+        var original = fs.read(selectors)
+
+        are_equal(base, FixScripts.ref(bare, "refs/heads/main"))
+        are_equal(FixScripts.git(["rev-parse", "--abbrev-ref", "HEAD"], repo.dir), "fix/42-extract-orders")
+
+        fs.write(selectors, "changed\n")
+        fs.write(fs.join(repo.dir, "stray.txt"), "x\n")
+        FixScripts.git(["commit", "--quiet", "--allow-empty", "-m", "seed change"], fs.join(root, "seed"))
+        FixScripts.git(["push", "--quiet", bare, "main"], fs.join(root, "seed"))
+
+        var next = FixCopy.prepare(repo, bare, "main", "fix/42-extract-orders")
+
+        are_not_equal(next, base)
+        are_equal(Git.sha(repo, "HEAD"), next)
+        are_equal(fs.read(selectors), original)
+        is_false(fs.exists(fs.join(repo.dir, "stray.txt")))
+
+        TestSupport.discard("gendry-work")
+    }
+
+    describe a_broken_copy_is_cloned_again_and_never_touches_the_repository_around_it {
+        var root = TestSupport.temp_dir("gendry-work")
+        var bare = FixScripts.origin(root)
+        var outer = fs.join(root, "outer")
+
+        dir.create(outer)
+        FixScripts.git(["init", "--quiet", "-b", "main"], outer)
+
+        var repo = {dir: fs.join(outer, "data", "gendry", "issues", "42", "monorepo"), credential: "", timeout: "60s"}
+        var base = FixCopy.prepare(repo, bare, "main", "fix/42-extract-orders")
+        var control = fs.join(outer, "data", "gendry", "issues", "42", "control")
+
+        FixCopy.control(control, bare, "")
+        fs.delete(fs.join(repo.dir, ".git", "HEAD"))
+        dir.clear(fs.join(control, "refs"))
+        dir.delete(fs.join(control, "refs"))
+
+        is_false(FixCopy.is_repository(repo.dir, false))
+        is_false(FixCopy.is_repository(control, true))
+        are_equal(FixCopy.prepare(repo, bare, "main", "fix/42-extract-orders"), base)
+        are_equal(FixCopy.control(control, bare, "").dir, control)
+        is_true(FixCopy.is_repository(repo.dir, false))
+        is_true(FixCopy.is_repository(control, true))
+        are_equal(Shell.try_run(["git", "config", "--local", "--get", "remote.origin.url"], {cwd: outer, timeout: "10s"}).stdout.trim(), "")
+        is_false(FixCopy.is_repository(outer, true))
+        is_false(FixCopy.is_repository(fs.join(root, "missing"), false))
+
+        TestSupport.discard("gendry-work")
+    }
+
+    describe the_index_and_the_json_files_of_a_commit {
+        var root = TestSupport.temp_dir("gendry-work")
+        var bare = FixScripts.origin(root)
+        var repo = {dir: fs.join(root, "copy"), credential: "", timeout: "60s"}
+        var base = FixCopy.prepare(repo, bare, "main", "fix/42-extract-orders")
+
+        is_true(json.parse(FixCopy.index(repo, base)).automations.keys().contains("extract-orders"))
+        are_equal(FixCopy.read_json(repo, base, "automations/extract-orders/dracarys.json").profile, "linux-dotnet8-x64")
+        is_null(FixCopy.read_json(repo, base, "automations/extract-orders/Program.cs"))
+        is_null(FixCopy.read_json(repo, base, "missing.json"))
+
+        FixScripts.git(["rm", "--quiet", "dracarys.json"], fs.join(root, "seed"))
+        FixScripts.git(["commit", "--quiet", "-m", "no index"], fs.join(root, "seed"))
+        FixScripts.git(["push", "--quiet", bare, "main"], fs.join(root, "seed"))
+
+        is_null(FixCopy.index(repo, FixCopy.prepare(repo, bare, "main", "fix/42-extract-orders")))
+
+        TestSupport.discard("gendry-work")
+    }
+
+    describe the_body_version_changes_only_with_the_body {
+        var root = TestSupport.temp_dir("gendry-work")
+        var issue = fs.join(root, "issues", "44")
+        var first = FixCopy.body_version(issue, "## Failure data\n")
+
+        are_equal(first, FixCopy.body_version(issue, "## Failure data\n"))
+        are_equal(first, Git.hash_object(fs.join(issue, "body.txt")))
+        are_not_equal(FixCopy.body_version(issue, "## Failure data\n\nedited"), first)
+        are_equal(FixCopy.body_version(issue, ""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+
+        TestSupport.discard("gendry-work")
+    }
+
+    describe a_candidate_file_is_never_replaced {
+        var root = TestSupport.temp_dir("gendry-work")
+        var bare = FixScripts.origin(root)
+        var repo = {dir: fs.join(root, "copy"), credential: "", timeout: "60s"}
+        var base = FixCopy.prepare(repo, bare, "main", "fix/42-extract-orders")
+        var candidates = fs.join(root, "data", "candidates")
+        var first = FixCopy.publish_candidate(candidates, "candidate-42-01", "gendry-a", repo, base)
+
+        are_equal(first, {id: "candidate-42-01", file: fs.join(candidates, "candidate-42-01.tar")})
+        are_equal(FixCopy.publish_candidate(candidates, "candidate-42-01", "gendry-a", repo, base).id, "candidate-42-01")
+        is_false(fs.exists(fs.join(candidates, ".tmp-candidate-42-01-gendry-a.tar")))
+
+        fs.write(fs.join(repo.dir, "automations", "extract-orders", "Selectors.cs"), "// other\n")
+        Git.stage_all(repo)
+
+        var other = Git.commit_staged(repo, "Gendry", "gendry@dracarys.localhost", "other")
+        var second = FixCopy.publish_candidate(candidates, "candidate-42-01", "gendry-b", repo, other)
+
+        are_equal(second.id, "candidate-42-01-gendry-b")
+        are_equal(FixCopy.publish_candidate(candidates, "candidate-42-01", "gendry-b", repo, other).id, "candidate-42-01-gendry-b")
+
+        var message = ""
+
+        fs.write(fs.join(repo.dir, "automations", "extract-orders", "Selectors.cs"), "// third\n")
+        Git.stage_all(repo)
+
+        try {
+            FixCopy.publish_candidate(candidates, "candidate-42-01", "gendry-b", repo, Git.commit_staged(repo, "Gendry", "gendry@dracarys.localhost", "third"))
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.starts_with("CANDIDATE_CONFLICT: candidates/candidate-42-01.tar and candidates/candidate-42-01-gendry-b.tar"))
+
+        var listing = Shell.must_run(["tar", "-t", "-f", first.file], {timeout: "60s"}).stdout
+
+        is_true(listing.contains("dracarys.json"))
+        is_true(listing.contains("automations/extract-orders/Selectors.cs"))
+
+        TestSupport.discard("gendry-work")
+    }
+
+    describe the_build_follows_the_profile_tool {
+        var root = TestSupport.temp_dir("gendry-work")
+        var dotnet = FixScripts.dotnet(root)
+        var folder = fs.join(root, "automation")
+        var out = fs.join(root, "out")
+
+        fs.write(fs.join(folder, "extract-orders.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\" />\n")
+
+        are_equal(FixBuild.argv("dotnet", "dotnet", "p.csproj", "/o"), ["dotnet", "build", "p.csproj", "--configuration", "Release", "--output", "/o", "--nologo"])
+        are_equal(FixBuild.argv("dotnet", "msbuild", "p.csproj", "/o"), ["msbuild", "p.csproj", "-restore", "-p:Configuration=Release", "-p:OutDir=/o/", "-nologo"])
+        are_equal(FixBuild.build(dotnet, "linux", "msbuild", folder, "extract-orders.csproj", out, "60s").status, "skipped")
+        are_equal(FixBuild.build(dotnet, "darwin", "dotnet", folder, "missing.csproj", out, "60s"), {status: "failed", summary: "project missing.csproj not found in the automation folder"})
+        are_equal(FixBuild.build(dotnet, "darwin", "dotnet", folder, "extract-orders.csproj", out, "60s"), {status: "passed", summary: "dotnet build of extract-orders.csproj succeeded"})
+        are_equal(FixScripts.lines(fs.join(root, "bin", "calls.log")), ["build ${fs.join(folder, "extract-orders.csproj")} --configuration Release --output ${out} --nologo"])
+
+        FixScripts.build_exit(dotnet, 1)
+
+        var failed = FixBuild.build(dotnet, "darwin", "dotnet", folder, "extract-orders.csproj", out, "60s")
+
+        are_equal(failed.status, "failed")
+        is_true(failed.summary.starts_with("build failed (exit 1): Selectors.cs(3,1): error CS1002"))
+
+        var message = ""
+
+        try {
+            FixBuild.build(fs.join(root, "missing", "dotnet"), "darwin", "dotnet", folder, "extract-orders.csproj", out, "60s")
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.starts_with("BUILD_UNAVAILABLE: executable not found"))
+
+        TestSupport.discard("gendry-work")
+    }
+
+    describe the_failures_of_the_api_carry_their_class {
+        are_equal(FixApi.url("http://api:8080/", "/v1/executions/x"), "http://api:8080/v1/executions/x")
+        are_equal(FixApi.failure("POST", "/v1/internal/validations", {status: 0, body: "", json: null, error: "connection refused"}), "API_UNAVAILABLE: POST /v1/internal/validations: connection refused")
+        are_equal(FixApi.failure("POST", "/v1/internal/validations", {status: 503, body: "", json: {code: "CATALOG_UNAVAILABLE", detail: "not loaded"}, error: ""}), "API_UNAVAILABLE: POST /v1/internal/validations: HTTP 503: CATALOG_UNAVAILABLE not loaded")
+        are_equal(FixApi.failure("POST", "/v1/internal/validations", {status: 422, body: "", json: {code: "PROFILE_INCOMPATIBLE", detail: "x"}, error: ""}), "VALIDATION_REFUSED: POST /v1/internal/validations: HTTP 422: PROFILE_INCOMPATIBLE x")
+        are_equal(FixApi.failure("GET", "/v1/executions/e", {status: 404, body: "gone", json: null, error: ""}), "VALIDATION_REFUSED: GET /v1/executions/e: HTTP 404: gone")
+
+        var message = ""
+
+        try {
+            FixApi.request_validation("http://127.0.0.1:9", "k", {})
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(message.starts_with("API_UNAVAILABLE: POST /v1/internal/validations: "))
+    }
+}

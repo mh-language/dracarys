@@ -8,8 +8,8 @@ using Dracarys.Fakes.Tests.Support;
 namespace Dracarys.Fakes.Tests;
 
 /// <summary>
-/// F03-T06, F03-T08 (tokens, faults of REST routes, state and reset), F03-CA07 and F03-CA08:
-/// the REST API of the FakeGitHub.
+/// F03-T06, F03-T08 (tokens, faults of REST routes, state and reset), F03-CA07, F03-CA08 and
+/// F09-T01 (no releases; pulls:read for Samwell): the REST API of the FakeGitHub.
 /// </summary>
 public sealed class FakeGitHubRestTests
 {
@@ -228,13 +228,14 @@ public sealed class FakeGitHubRestTests
         { Gendry, "read-ref", 200 },
         { Samwell, "read-ref", 200 },
         { Drogon, "read-ref", 403 },
-        { Samwell, "create-release", 201 },
-        { Gendry, "create-release", 403 },
-        { Raven, "create-release", 403 },
-        { Raven, "list-releases", 200 },
-        { Samwell, "list-releases", 200 },
-        { Drogon, "list-releases", 403 },
+        { Raven, "list-pulls", 200 },
+        { Samwell, "list-pulls", 200 },
         { Drogon, "list-pulls", 403 },
+        { Gendry, "list-pulls", 403 },
+        { Samwell, "get-pull", 200 },
+        { Drogon, "get-pull", 403 },
+        { Raven, "edit-pull", 200 },
+        { Samwell, "edit-pull", 403 },
         { Gendry, "edit-labels", 200 },
         { Samwell, "edit-labels", 403 },
     };
@@ -244,17 +245,19 @@ public sealed class FakeGitHubRestTests
     public async Task Each_route_checks_the_scope_of_the_token(string token, string operation, int status)
     {
         await using var github = await GitHubFake.StartAsync();
-        await github.CreateRepositoryAsync();
+        var sha = await github.CreateRepositoryAsync();
+        await GitCli.MustAsync(github.BarePath(), null, "update-ref", "refs/heads/topic", sha);
         (await github.PostAsync($"{Base}/issues", Drogon, new { title = "Issue" })).Dispose();
+        (await github.PostAsync($"{Base}/pulls", Raven, new { title = "Topic", head = "topic", @base = "main" })).Dispose();
 
         using var response = operation switch
         {
             "create-issue" => await github.PostAsync($"{Base}/issues", token, new { title = "New" }),
             "create-pull" => await github.PostAsync($"{Base}/pulls", token, new { title = "Self", head = "main", @base = "main" }),
             "read-ref" => await github.GetAsync($"{Base}/git/ref/heads/main", token),
-            "create-release" => await github.PostAsync($"{Base}/releases", token, new { tag_name = "v1" }),
-            "list-releases" => await github.GetAsync($"{Base}/releases", token),
             "list-pulls" => await github.GetAsync($"{Base}/pulls", token),
+            "get-pull" => await github.GetAsync($"{Base}/pulls/100", token),
+            "edit-pull" => await github.SendAsync(HttpMethod.Patch, $"{Base}/pulls/100", token, new { title = "Renamed" }),
             "edit-labels" => await github.PostAsync($"{Base}/issues/42/labels", token, new[] { "dracarys:in-progress" }),
             _ => throw new ArgumentOutOfRangeException(nameof(operation)),
         };
@@ -320,35 +323,24 @@ public sealed class FakeGitHubRestTests
     }
 
     [Fact]
-    public async Task Releases_are_created_with_their_tag_read_by_tag_and_listed_and_a_repeated_tag_answers_422()
+    public async Task Releases_are_gone_the_releases_scope_is_unknown_and_token_samwell_has_contents_write_and_pulls_read()
     {
         await using var github = await GitHubFake.StartAsync();
-        var sha = await github.CreateRepositoryAsync();
+        await github.CreateRepositoryAsync();
 
-        using var created = await github.PostAsync($"{Base}/releases", Samwell, new
-        {
-            tag_name = "extract-orders-legacy/net8.0/2026-12-03",
-            target_commitish = "main",
-            name = "Migration of extract-orders-legacy",
-            body = "profile: linux-dotnet8-x64",
-        });
-        using var repeated = await github.PostAsync($"{Base}/releases", Samwell, new { tag_name = "extract-orders-legacy/net8.0/2026-12-03" });
-        using var byTag = await github.GetAsync($"{Base}/releases/tags/extract-orders-legacy/net8.0/2026-12-03", Raven);
-        using var missing = await github.GetAsync($"{Base}/releases/tags/v9", Raven);
+        using var create = await github.PostAsync($"{Base}/releases", Samwell, new { tag_name = "v1" });
         using var list = await github.GetAsync($"{Base}/releases", Raven);
-        using var tag = await github.GetAsync($"{Base}/git/ref/tags/extract-orders-legacy/net8.0/2026-12-03", Raven);
-        using var badTarget = await github.PostAsync($"{Base}/releases", Samwell, new { tag_name = "v2", target_commitish = "no-such-branch" });
+        using var byTag = await github.GetAsync($"{Base}/releases/tags/v1", Raven);
+        using var scope = await github.Fake.PostJsonAsync("/_control/tokens", new { token = "token-release", login = "release", scopes = new[] { "releases" } });
+        var samwell = (await github.Fake.GetJsonAsync("/_control/state"))["tokens"]!.AsArray().Single(grant => grant.Text("token") == Samwell)!;
 
-        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
-        Assert.Equal("samwell", (await created.JsonAsync())["author"].Text("login"));
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, repeated.StatusCode);
-        Assert.Equal("already_exists", (await repeated.JsonAsync())["errors"]![0].Text("code"));
-        Assert.Equal("profile: linux-dotnet8-x64", (await byTag.JsonAsync()).Text("body"));
-        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
-        Assert.Single((await list.JsonAsync()).AsArray());
-        Assert.Equal(sha, (await tag.JsonAsync())["object"].Text("sha"));
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, badTarget.StatusCode);
-        Assert.Equal("target_commitish", (await badTarget.JsonAsync())["errors"]![0].Text("field"));
+        Assert.Equal(HttpStatusCode.NotFound, create.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, list.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, byTag.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, scope.StatusCode);
+        Assert.DoesNotContain("releases", (await scope.JsonAsync()).Text("message"));
+        Assert.Equal(["contents:write", "pulls:read"], samwell["scopes"]!.AsArray().Select(item => item!.GetValue<string>()));
+        Assert.Equal(["issues", "pulls", "pulls:read", "contents:read", "contents:write"], TokenRegistry.KnownScopes);
     }
 
     [Fact]
@@ -378,14 +370,13 @@ public sealed class FakeGitHubRestTests
     }
 
     [Fact]
-    public async Task State_shows_issues_labels_pulls_releases_and_refs_and_reset_forgets_them()
+    public async Task State_shows_issues_labels_pulls_and_refs_and_reset_forgets_them()
     {
         await using var github = await GitHubFake.StartAsync();
         var sha = await github.CreateRepositoryAsync();
         (await github.PostAsync($"{Base}/issues", Drogon, new { title = "Issue", labels = new[] { "dracarys:fix" } })).Dispose();
         (await github.PostAsync($"{Base}/issues/42/comments", Gendry, new { body = "noted" })).Dispose();
         (await github.PostAsync($"{Base}/pulls", Raven, new { title = "Self", head = "main", @base = "main" })).Dispose();
-        (await github.PostAsync($"{Base}/releases", Samwell, new { tag_name = "v1" })).Dispose();
 
         var repository = Assert.Single((await github.Fake.GetJsonAsync("/_control/state"))["repositories"]!.AsArray())!;
 
@@ -394,9 +385,8 @@ public sealed class FakeGitHubRestTests
         Assert.Equal(["noted"], repository["issues"]![0]!["comment_bodies"]!.AsArray().Select(body => body!.GetValue<string>()));
         Assert.Equal(["dracarys:fix"], Names(repository["labels"]!));
         Assert.Equal(100, Assert.Single(repository["pulls"]!.AsArray())!["number"]!.GetValue<int>());
-        Assert.Equal("v1", Assert.Single(repository["releases"]!.AsArray()).Text("tag_name"));
+        Assert.False(repository.AsObject().ContainsKey("releases"));
         Assert.Equal(sha, repository["refs"].Text("refs/heads/main"));
-        Assert.Equal(sha, repository["refs"].Text("refs/tags/v1"));
 
         using var token = await github.Fake.PostJsonAsync("/_control/tokens", new { token = "token-extra", login = "extra", scopes = new[] { "issues" } });
         using var fault = await github.Fake.PostJsonAsync("/_control/faults", new { target = "GET /repos/fixtures/automations/issues", count = 5 });
@@ -406,7 +396,6 @@ public sealed class FakeGitHubRestTests
 
         Assert.Empty(emptied["issues"]!.AsArray());
         Assert.Empty(emptied["pulls"]!.AsArray());
-        Assert.Empty(emptied["releases"]!.AsArray());
         Assert.Equal(sha, emptied["refs"].Text("refs/heads/main"));
         Assert.Empty(after["faults"]!.AsArray());
         Assert.DoesNotContain(after["tokens"]!.AsArray(), grant => grant.Text("token") == "token-extra");

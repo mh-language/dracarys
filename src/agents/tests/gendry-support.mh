@@ -1,0 +1,586 @@
+// Support for the tests of Gendry's fix flow (F08-T04, F08-T05).
+//
+// - FixScripts: the test monorepo (version A) as a bare origin laid out as the
+//   FakeGitHub serves it (<root>/repos/owner/monorepo.git), the AI test
+//   command (<root>/ai.sh, whose behavior comes from <root>/ai.mode) and a
+//   fake dotnet (<root>/bin/dotnet, whose exit code comes from
+//   <root>/bin/build.exit). The AI script records its cwd, the names of the
+//   credentials it received (never the values) and, when <root>/ai.snapshot
+//   holds a URL, the FakeGitHub's state at the moment of the first edit.
+// - FixScripts.settings: FixSettings for the tests in the process, with no
+//   credential at all: GitHub and the Raven point where nothing answers, so
+//   the stages that need them are left to the process tests.
+// - FixWorld: the process tests' world: the FakeGitHub (18796), the Dracarys
+//   API over Drogon's test database (18797) and raven/a2a-gendry (18798),
+//   each started from the local build, and the runs of
+//   tests/fixtures/gendry-fix.mh with Gendry's environment.
+// - GendryLogs: the lines of the logs of Gendry's processes (the loop's output
+//   and each worker's gendry/logs/<n>.log), as mhl writes them: "[INFO] …",
+//   "[WARN] …" or "[ERROR] …".
+// - GendryLoopWorld: the runs of the loop (gendry/gendry.mh) in the
+//   background over FixWorld (F08-T06), with the fake dotnet first in PATH,
+//   and the waits and kills of its processes.
+import {Db, Agent, Sqlite} from "../common/db.mh"
+import {Shell} from "../common/shell.mh"
+import {Git} from "../common/git.mh"
+import {TestSupport} from "support.mh"
+import {Schemas} from "schemas.mh"
+import {RavenServer} from "raven-support.mh"
+import {Config} from "../common/config.mh"
+import {Reservations} from "../common/reservations.mh"
+import {FixSettings} from "../gendry/lib/fix.mh"
+
+export tool FixScripts {
+    tests_root(): string -> fs.join(TestSupport.agents_root(), "..", "tests")
+
+    // git with an identity and without signing or hooks, to build the test repositories.
+    git(args: string[], cwd: string): string -> Shell.must_run(["git", "-c", "user.name=dracarys-test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], {cwd: cwd, timeout: "60s", env: {GIT_CEILING_DIRECTORIES: Git.ceiling(cwd)}}).stdout.trim()
+
+    // The bare origin with the test monorepo's index, automations and profiles
+    // on main. Returns its path.
+    origin(root: string): string {
+        var seed = fs.join(root, "seed")
+        var bare = fs.join(root, "repos", "owner", "monorepo.git")
+        var source = fs.join(self.tests_root(), "test-monorepo")
+
+        dir.create(seed)
+        dir.create(fs.join(root, "repos", "owner"))
+
+        for (var name in ["dracarys.json", "automations", "profiles"]) {
+            Shell.must_run(["cp", "-R", fs.join(source, name), fs.join(seed, name)], {timeout: "60s"})
+        }
+
+        self.git(["init", "--quiet", "-b", "main"], seed)
+        self.git(["add", "."], seed)
+        self.git(["commit", "--quiet", "-m", "version A"], seed)
+        self.git(["init", "--quiet", "--bare", "-b", "main", bare], root)
+        self.git(["push", "--quiet", bare, "main"], seed)
+
+        return bare
+    }
+
+    // The SHA of a ref of the bare origin, or "" without it.
+    ref(bare: string, ref: string): string {
+        var result = Shell.try_run(["git", "rev-parse", "--verify", "--quiet", ref], {cwd: bare, timeout: "60s", env: {GIT_CEILING_DIRECTORIES: Git.ceiling(bare)}})
+
+        return if (result.exit_code == 0) result.stdout.trim() else ""
+    }
+
+    // The AI test command: sh <root>/ai.sh (see the header).
+    ai_script(root: string): string {
+        var file = fs.join(root, "ai.sh")
+        var lines = [
+            "#!/bin/sh",
+            "cat > /dev/null",
+            "here='${root}'",
+            "mode=$(cat \"$here/ai.mode\" 2>/dev/null || echo fix)",
+            "echo \"$mode\" >> \"$here/ai.calls\"",
+            "pwd -P > \"$here/ai.cwd\"",
+            ": > \"$here/ai.env\"",
+            "for n in GENDRY_GITHUB_TOKEN GENDRY_RAVEN_TOKEN MHL_SERVE_TOKEN RAVEN_GITHUB_TOKEN; do",
+            "  if printenv \"$n\" >/dev/null 2>&1; then echo \"$n\" >> \"$here/ai.env\"; fi",
+            "done",
+            "if [ -f \"$here/ai.snapshot\" ] && [ ! -f \"$here/state-at-ai.json\" ]; then curl -s \"$(cat \"$here/ai.snapshot\")\" > \"$here/state-at-ai.json\"; fi",
+            "case \"$mode\" in",
+            "  fix) printf '\\n// orders-v2 accepted by the test AI\\n' >> automations/extract-orders/Selectors.cs; echo 'Accept orders-v2 in the selector'; exit 0 ;;",
+            "  none) echo 'Nothing to change'; exit 0 ;;",
+            "  outside) echo x > outside.txt; printf '\\n// x\\n' >> automations/extract-orders/Selectors.cs; echo 'changed outside'; exit 0 ;;",
+            "  fail) echo 'the provider is overloaded' >&2; exit 1 ;;",
+            "  auth) echo 'Invalid API key - Please run /login'; exit 1 ;;",
+            "esac",
+            "exit 3"
+        ]
+
+        dir.create(root)
+        fs.write(file, "${lines.join("\n")}\n")
+
+        return file
+    }
+
+    ai_mode(root: string, mode: string): bool -> fs.write(fs.join(root, "ai.mode"), mode)
+
+    // The lines of a file written by the scripts ([] without it).
+    lines(file: string): string[] -> if (fs.exists(file)) fs.read(file).split("\n").map((line) -> line.trim()).filter((line) -> !line.is_empty()) else []
+
+    // A fake dotnet that records its arguments and exits with <bin>/build.exit.
+    dotnet(root: string): string {
+        var bin = fs.join(root, "bin")
+        var file = fs.join(bin, "dotnet")
+        var lines = [
+            "#!/bin/sh",
+            "here=$(cd \"$(dirname \"$0\")\" && pwd)",
+            "echo \"$*\" >> \"$here/calls.log\"",
+            "code=$(cat \"$here/build.exit\" 2>/dev/null || echo 0)",
+            "if [ \"$code\" != \"0\" ]; then echo 'Selectors.cs(3,1): error CS1002: ; expected'; exit \"$code\"; fi",
+            "echo 'Build succeeded.'"
+        ]
+
+        dir.create(bin)
+        fs.write(file, "${lines.join("\n")}\n")
+        Shell.must_run(["chmod", "+x", file], {timeout: "10s"})
+
+        return file
+    }
+
+    build_exit(dotnet: string, code: number): bool -> fs.write(fs.join(fs.join(dotnet, ".."), "build.exit"), "${code}")
+
+    // Settings without credentials (see the header).
+    settings(data: string, url: string, ai_script: string, dotnet: string): FixSettings -> {
+        instance: "gendry-a",
+        data_dir: data,
+        monorepo: "owner/monorepo",
+        monorepo_url: url,
+        base_branch: "main",
+        enabled: ["extract-orders"],
+        max_attempts: 2,
+        attempt_timeout: "60s",
+        reservation_ttl: "30m",
+        api_url: "http://127.0.0.1:9",
+        github: {api_url: "http://127.0.0.1:9", repository: "owner/monorepo", credential: "", timeout: "2s"},
+        raven: {url: "http://127.0.0.1:9/", credential: "DRACARYS_TEST_ABSENT_K9Q2_TOKEN", timeout: "2s"},
+        ai: {mode: "CLI", provider: "test", model: "", timeout: "60s", retry_http: [503], api_url: "", test_command: ["sh", ai_script]},
+        dotnet: dotnet,
+        platform: os.platform(),
+        validation_wait: 0,
+        answer_wait: 0
+    }
+
+    // The body of a fix issue of the automation, as Drogon writes it.
+    body(automation: string, execution: string): string -> [
+        "Drogon could not run the automation.",
+        "",
+        "## Failure data",
+        "",
+        "```yaml",
+        "automation_id: ${automation}",
+        "execution_id: ${execution}",
+        "executed_version: A",
+        "failure_code: ELEMENT_NOT_FOUND",
+        "```",
+        "",
+        "## How to reproduce",
+        "",
+        "Run `${automation}` at version `A` with these parameters:",
+        "",
+        "```json",
+        "{\"layout\":\"changed\",\"reference_date\":\"2026-12-03\"}",
+        "```"
+    ].join("\n")
+}
+
+export tool FixWorld {
+    github_port(): number -> 18796
+
+    api_port(): number -> 18797
+
+    raven_port(): number -> 18798
+
+    github_url(): string -> "http://127.0.0.1:${self.github_port()}"
+
+    api_url(): string -> "http://127.0.0.1:${self.api_port()}"
+
+    raven_url(): string -> RavenServer.url(self.raven_port())
+
+    monorepo_url(): string -> "${self.github_url()}/owner/monorepo.git"
+
+    // The token of raven/a2a-gendry's MHL_SERVE_TOKEN and Gendry's GENDRY_RAVEN_TOKEN.
+    serve_token(): string -> "tok_k9q2_gendry_to_raven_test"
+
+    // Default tokens of the FakeGitHub.
+    gendry_token(): string -> "token-gendry"
+
+    github_dll(): string -> fs.join(FixScripts.tests_root(), "FakeGitHub", "bin", "Debug", "net10.0", "FakeGitHub.dll")
+
+    api_dll(): string -> fs.join(TestSupport.agents_root(), "..", "api", "Dracarys.Api", "bin", "Debug", "net11.0", "Dracarys.Api.dll")
+
+    // Why the world cannot run here, or "".
+    unavailable(): string {
+        if (!fs.exists(self.github_dll())) {
+            return "FakeGitHub is not built: dotnet build src/tests/FakeGitHub"
+        }
+
+        if (!fs.exists(self.api_dll())) {
+            return "the API is not built: dotnet build src/api/Dracarys.Api"
+        }
+
+        if (Shell.try_run(["dotnet", "--list-runtimes"], {timeout: "60s"}).exit_code != 0) {
+            return "dotnet is not installed"
+        }
+
+        if (Shell.try_run(["curl", "--version"], {timeout: "10s"}).exit_code != 0) {
+            return "curl is not installed"
+        }
+
+        return ""
+    }
+
+    // GET url, the JSON body, or null when nothing answers with 2xx or 404.
+    probe(url: string): any {
+        try {
+            var response = http.get(url: url, timeout: 2s)
+
+            return if (response.status == 200 || response.status == 404) {status: response.status} else null
+        } catch (e) {
+            return null
+        }
+    }
+
+    // Starts a dotnet build in the background (PID in <base>.pid, output in
+    // <base>.log) and waits up to 30 s for url to answer.
+    start_dotnet(dll: string, environment: any, base: string, url: string): bool {
+        if (self.probe(url) != null) {
+            fail("${url} is already in use: stop the server left there before running the tests")
+        }
+
+        var script = "( \"$@\" </dev/null >\"$0.log\" 2>&1 & echo $! >\"$0.pid\" )"
+        var result = cmd.exec(["sh", "-c", script, base, "dotnet", dll], timeout: 30s, env: environment with { DOTNET_NOLOGO: "1", DOTNET_CLI_TELEMETRY_OPTOUT: "1" })
+
+        if (result.exit_code != 0) {
+            fail("could not start ${dll}: ${result.stderr}")
+        }
+
+        var waited = 0
+
+        while (self.probe(url) == null && waited < 150) {
+            time.sleep(200ms)
+            waited = waited + 1
+        }
+
+        if (self.probe(url) == null) {
+            fail("${dll} did not answer on ${url}: ${if (fs.exists("${base}.log")) fs.read("${base}.log") else ""}")
+        }
+
+        return true
+    }
+
+    stop_process(base: string, url: string): bool {
+        if (fs.exists("${base}.pid")) {
+            Shell.try_run(["kill", fs.read("${base}.pid").trim()], {timeout: "10s"})
+            fs.delete("${base}.pid")
+        }
+
+        var waited = 0
+
+        while (self.probe(url) != null && waited < 50) {
+            time.sleep(200ms)
+            waited = waited + 1
+        }
+
+        return true
+    }
+
+    // Starts the three servers over root: the origin in <root>/repos, the data
+    // directory <root>/data, Drogon's catalog with extract-orders enabled.
+    start(root: string): bool {
+        var data = fs.join(root, "data")
+
+        dir.create(data)
+        self.seed_catalog()
+        Schemas.recreate(Agent.Raven)
+        self.start_dotnet(self.github_dll(), {ASPNETCORE_URLS: self.github_url(), FAKE_GITHUB_REPOS_DIR: fs.join(root, "repos")}, fs.join(root, "github"), "${self.github_url()}/_control/state")
+        self.start_dotnet(self.api_dll(), {ASPNETCORE_URLS: self.api_url(), DRACARYS_API_DB: Db.test_file(Agent.Drogon), DRACARYS_DATA_DIR: data}, fs.join(root, "api"), "${self.api_url()}/v1/executions/00000000-0000-7000-8000-000000000000")
+        self.start_raven(root)
+
+        return true
+    }
+
+    start_raven(root: string): bool {
+        var base = fs.join(root, "raven")
+        var environment = RavenServer.environment(self.serve_token(), "owner/monorepo") with { GITHUB_API_URL: self.github_url(), RAVEN_GITHUB_TOKEN: "token-raven" }
+        var script = "( \"$@\" </dev/null >\"$0.log\" 2>&1 & echo $! >\"$0.pid\" )"
+        var directory = fs.join(TestSupport.agents_root(), "raven", "a2a-gendry")
+        var result = cmd.exec(["sh", "-c", script, base, os.executable(), "serve", "a2a", "--addr", "127.0.0.1:${self.raven_port()}", directory], timeout: 30s, env: environment)
+
+        if (result.exit_code != 0) {
+            fail("could not start mhl serve a2a: ${result.stderr}")
+        }
+
+        var waited = 0
+
+        while (RavenServer.card(self.raven_port()) == null && waited < 150) {
+            time.sleep(200ms)
+            waited = waited + 1
+        }
+
+        if (RavenServer.card(self.raven_port()) == null) {
+            fail("raven/a2a-gendry did not answer: ${if (fs.exists("${base}.log")) fs.read("${base}.log") else ""}")
+        }
+
+        return true
+    }
+
+    stop(root: string): bool {
+        RavenServer.stop(self.raven_port(), fs.join(root, "raven"))
+        self.stop_process(fs.join(root, "api"), "${self.api_url()}/v1/executions/00000000-0000-7000-8000-000000000000")
+        self.stop_process(fs.join(root, "github"), "${self.github_url()}/_control/state")
+
+        return true
+    }
+
+    // Drogon's catalog for the API: extract-orders on linux-dotnet8-x64, enabled.
+    seed_catalog(): bool {
+        Schemas.recreate(Agent.Drogon)
+
+        var manifest = json.parse(fs.read(fs.join(FixScripts.tests_root(), "test-monorepo", "automations", "extract-orders", "dracarys.json")))
+        var profile = json.parse(fs.read(fs.join(FixScripts.tests_root(), "test-monorepo", "profiles", "linux-dotnet8-x64.json")))
+
+        Schemas.insert("profile", {id: "linux-dotnet8-x64", os: "linux", architecture: "x64", runtime: profile.runtime, build_tool: "dotnet", definition: profile, enabled: 1})
+        Schemas.insert("automation", {id: "extract-orders", profile_id: "linux-dotnet8-x64", kind: "console", path: "automations/extract-orders", manifest: manifest, enabled: 1, source_version: "A"})
+        Schemas.insert("catalog", {id: 1, commit_sha: "A", loaded_at: "2026-12-07T10:00:00Z"})
+
+        return true
+    }
+
+    // Ends the validation command of the candidate, as Drogon would.
+    complete_validation(candidate: string, status: string, summary: string): number {
+        Db.open_test(Agent.Drogon)
+
+        var result = if (status == "succeeded") {summary: summary, exit_code: 0} else {summary: summary, exit_code: 2, failure: {code: "ELEMENT_NOT_FOUND", message: summary}}
+        var sql = "UPDATE command SET status = ?2, attempts = 1, started_at = '2026-12-07T10:00:00Z', finished_at = '2026-12-07T10:00:05Z', executed_version = candidate_version_id, result = ?3 WHERE candidate_version_id = ?1 AND status = 'pending'"
+
+        return Sqlite.exec(sql, candidate, status, result)
+    }
+
+    // The validation commands of the API (Drogon's test database).
+    commands(): any[] {
+        Db.open_test(Agent.Drogon)
+
+        return Sqlite.query("SELECT id, origin, status, candidate_version_id, profile_id, issue_number, parameters, idempotency_key FROM command WHERE operation = 'validations' ORDER BY created_at")
+    }
+
+    // A fix issue on the FakeGitHub with dracarys:fix (Drogon's token). Returns its number.
+    create_issue(title: string, body: string): number {
+        var response = http.post(url: "${self.github_url()}/repos/owner/monorepo/issues", auth: {bearer: "token-drogon"}, body: {title: title, body: body, labels: ["dracarys:fix"]}, timeout: 10s)
+
+        if (response.status != 201) {
+            fail("could not create the issue: HTTP ${response.status}: ${response.body}")
+        }
+
+        return json.parse(response.body).number
+    }
+
+    edit_issue(number: number, body: string): bool {
+        var response = http.patch(url: "${self.github_url()}/repos/owner/monorepo/issues/${number}", auth: {bearer: "token-drogon"}, body: {body: body}, timeout: 10s)
+
+        return response.status == 200
+    }
+
+    remove_label(number: number, label: string): bool {
+        var response = http.delete(url: "${self.github_url()}/repos/owner/monorepo/issues/${number}/labels/${label.replace(":", "%3A")}", auth: {bearer: "token-drogon"}, timeout: 10s)
+
+        return response.status == 200
+    }
+
+    // The FakeGitHub's view of owner/monorepo.
+    repository(): any {
+        var state = json.parse(http.get(url: "${self.github_url()}/_control/state", timeout: 10s).body)
+
+        return state.repositories.find((item) -> item.full_name == "owner/monorepo")
+    }
+
+    issue(number: number): any -> self.repository().issues.find((item) -> item.number == number)
+
+    labels(number: number): string[] -> self.issue(number).labels.map((label) -> if (is_string(label)) label else label.name)
+
+    comments(number: number): string[] -> self.issue(number).comment_bodies
+
+    // Gendry's environment for the fixture (FixWorld's servers, the AI script).
+    environment(root: string, ai_script: string, instance: string): any -> {
+        DRACARYS_INSTANCE_ID: instance,
+        DRACARYS_DATA_DIR: fs.join(root, "data"),
+        DRACARYS_MONOREPO_URL: self.monorepo_url(),
+        DRACARYS_MONOREPO: "owner/monorepo",
+        GITHUB_API_URL: self.github_url(),
+        GENDRY_DB: Db.test_file(Agent.Gendry),
+        GENDRY_ENABLED_AUTOMATIONS: "extract-orders",
+        GENDRY_BASE_BRANCH: "main",
+        GENDRY_MAX_ATTEMPTS: "2",
+        GENDRY_MAX_CONCURRENT: "1",
+        GENDRY_ATTEMPT_TIMEOUT: "60s",
+        GENDRY_RESERVATION_TTL: "30m",
+        GENDRY_AI_MODE: "CLI",
+        GENDRY_AI_PROVIDER: "test",
+        GENDRY_AI_TEST_COMMAND: "sh,${ai_script}",
+        GENDRY_GITHUB_TOKEN: self.gendry_token(),
+        GENDRY_API_URL: self.api_url(),
+        GENDRY_RAVEN_URL: self.raven_url(),
+        GENDRY_RAVEN_TOKEN: self.serve_token()
+    }
+
+    // Runs tests/fixtures/gendry-fix.mh and returns {exit_code, stdout, stderr,
+    // result}; result is the FixResult that it printed (outcome as text), or null.
+    run_fixture(environment: any, inputs: any, state: string): any {
+        var file = fs.join(TestSupport.agents_root(), "tests", "fixtures", "gendry-fix.mh")
+        var flags = inputs.keys().flat_map((name) -> ["--input", "${name}=${inputs.get(name, "")}"])
+        var r = cmd.exec([os.executable(), "run", file, "--env-file", "/dev/null", "--state-dir", state, ...flags], timeout: 180s, env: environment)
+        var line = r.stdout.split("\n").find((item) -> item.contains("fix-result: "))
+        var result = if (line == null) null else json.parse(line.split("fix-result: ")[1])
+
+        return {exit_code: r.exit_code, stdout: r.stdout, stderr: r.stderr, result: result}
+    }
+}
+
+export tool GendryLogs {
+    // The lines of a log file, [] when it is missing.
+    lines(file: string): string[] -> if (fs.exists(file)) fs.read(file).split("\n").filter((line) -> !line.trim().is_empty()) else []
+
+    // The lines that contain every text, in order.
+    matching(file: string, texts: string[]): string[] -> self.lines(file).filter((line) -> texts.all((text) -> line.contains(text)))
+
+    // Waits until the file has at least count lines with every text, for at
+    // most seconds.
+    wait_for(file: string, texts: string[], count: number, seconds: number): bool {
+        var waited = 0
+
+        while (waited < seconds * 2 && self.matching(file, texts).size() < count) {
+            time.sleep(500ms)
+            waited = waited + 1
+        }
+
+        return self.matching(file, texts).size() >= count
+    }
+}
+
+export tool GendryLoopWorld {
+    loop_file(): string -> fs.join(TestSupport.agents_root(), "gendry", "gendry.mh")
+
+    worker_file(): string -> fs.join(TestSupport.agents_root(), "gendry", "worker.mh")
+
+    // FixWorld's environment for the loop: the fake dotnet of <root>/bin first
+    // in PATH, and the extra variables (DRACARYS_MAX_CYCLES, the TTL...).
+    environment(root: string, script: string, extra: any): any {
+        var base = FixWorld.environment(root, script, "gendry-a") with { PATH: "${fs.join(root, "bin")}:${env("PATH")}" }
+        var merged = base
+
+        for (var name in extra.keys()) {
+            merged[name] = extra.get(name, "")
+        }
+
+        return merged
+    }
+
+    // Starts gendry/gendry.mh in the background and returns at once. The
+    // output goes to <base>.log and the exit code to <base>.exit when it ends.
+    start_loop(environment: any, state: string, base: string): bool {
+        var script = "( \"$@\" >\"$0.log\" 2>&1; echo $? >\"$0.exit\" ) </dev/null >/dev/null 2>&1 &"
+        var argv = ["sh", "-c", script, base, os.executable(), "run", self.loop_file(), "--env-file", "/dev/null", "--state-dir", state]
+        var result = cmd.exec(argv, timeout: 30s, env: environment)
+
+        if (result.exit_code != 0) {
+            fail("could not start gendry.mh: ${result.stderr}")
+        }
+
+        return true
+    }
+
+    // Runs gendry/worker.mh in the foreground.
+    run_worker(environment: any, state: string, issue: number, mode: string): any {
+        var argv = [os.executable(), "run", self.worker_file(), "--env-file", "/dev/null", "--state-dir", state, "--input", "issue=${issue}", "--input", "mode=${mode}"]
+
+        return cmd.exec(argv, timeout: 180s, env: environment)
+    }
+
+    // Waits until the loop started with base ended, for at most seconds.
+    // Returns its exit code, or -1.
+    wait_exit(base: string, seconds: number): number {
+        var file = "${base}.exit"
+        var waited = 0
+
+        while (waited < seconds * 5 && !fs.exists(file)) {
+            time.sleep(200ms)
+            waited = waited + 1
+        }
+
+        return if (fs.exists(file)) Config.to_integer(fs.read(file).trim()) else -1
+    }
+
+    // Waits until the attempt of the issue is in the stage, for at most seconds.
+    wait_stage(number: number, attempt: number, stage: string, seconds: number): bool {
+        var waited = 0
+
+        while (waited < seconds * 2 && !self.in_stage(number, attempt, stage)) {
+            time.sleep(500ms)
+            waited = waited + 1
+        }
+
+        return self.in_stage(number, attempt, stage)
+    }
+
+    in_stage(number: number, attempt: number, stage: string): bool {
+        Db.open_test(Agent.Gendry)
+
+        var row = Sqlite.queryRow("SELECT stage, ended_at FROM fix_attempt WHERE issue_number = ?1 AND number = ?2", number, attempt)
+
+        return row != null && row.stage == stage && row.ended_at == null
+    }
+
+    // Waits until the file exists, for at most seconds.
+    wait_file(file: string, seconds: number): bool {
+        var waited = 0
+
+        while (waited < seconds * 5 && !fs.exists(file)) {
+            time.sleep(200ms)
+            waited = waited + 1
+        }
+
+        return fs.exists(file)
+    }
+
+    // Waits until the reservation of the issue on the origin has another
+    // renewed_at, for at most seconds. Returns the new one, or "".
+    wait_renewal(bare: string, number: number, previous: string, seconds: number): string {
+        var waited = 0
+        var current = self.renewed_at(bare, number)
+
+        while (waited < seconds * 2 && (current.is_empty() || current == previous)) {
+            time.sleep(500ms)
+            waited = waited + 1
+            current = self.renewed_at(bare, number)
+        }
+
+        return if (current == previous) "" else current
+    }
+
+    renewed_at(bare: string, number: number): string {
+        var ref = "refs/dracarys/reservations/issue-${number}"
+
+        if (FixScripts.ref(bare, ref).is_empty()) {
+            return ""
+        }
+
+        return "${Reservations.parse_message(FixScripts.git(["log", "-1", "--format=%B", ref], bare))?.renewed_at ?? ""}"
+    }
+
+    // Kills with SIGKILL the processes whose command line contains the text.
+    kill(text: string): bool {
+        Shell.try_run(["pkill", "-9", "-f", "--", text], {timeout: "10s"})
+
+        return true
+    }
+
+    has_process(text: string): bool -> Shell.try_run(["pgrep", "-f", "--", text], {timeout: "10s"}).exit_code == 0
+
+    // Waits until no process has the text in its command line.
+    wait_gone(text: string, seconds: number): bool {
+        var waited = 0
+
+        while (waited < seconds * 5 && self.has_process(text)) {
+            time.sleep(200ms)
+            waited = waited + 1
+        }
+
+        return !self.has_process(text)
+    }
+
+    // The --state-dir of the loop's runs of a test root (one per run, with a suffix).
+    loop_state(root: string, run: number): string -> fs.join(root, "loop-state-${run}")
+
+    // Kills the loops and the workers of a test root.
+    kill_all(root: string): bool {
+        self.kill(fs.join(root, "loop-state"))
+        self.kill(fs.join(root, "data", "gendry", "workers"))
+        self.wait_gone(fs.join(root, "data", "gendry", "workers"), 10)
+
+        return true
+    }
+}

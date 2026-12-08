@@ -6,11 +6,12 @@
 // main) fed by a seed working copy. The remote of the copy under test is
 // file://<root>/origin.git, so no credential and no network are involved.
 import {Shell} from "../common/shell.mh"
+import {Git} from "../common/git.mh"
 import {TestSupport} from "support.mh"
 
 export tool SyncSupport {
     // git with an identity and without signing or hooks, for the test repositories.
-    git(args: string[], cwd: string): string -> Shell.must_run(["git", "-c", "user.name=dracarys-test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], {cwd: cwd, timeout: "60s"}).stdout.trim()
+    git(args: string[], cwd: string): string -> Shell.must_run(["git", "-c", "user.name=dracarys-test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], {cwd: cwd, timeout: "60s", env: {GIT_CEILING_DIRECTORIES: Git.ceiling(cwd)}}).stdout.trim()
 
     // Creates <root>/origin.git (bare, main) with commit A, pushed from <root>/seed.
     // Returns the SHA of A.
@@ -63,7 +64,7 @@ export tool SyncSupport {
             return ""
         }
 
-        var result = Shell.try_run(["git", "rev-parse", "--verify", "--quiet", "${ref}^{commit}"], {cwd: copy, timeout: "30s"})
+        var result = Shell.try_run(["git", "rev-parse", "--verify", "--quiet", "${ref}^{commit}"], {cwd: copy, timeout: "30s", env: {GIT_CEILING_DIRECTORIES: Git.ceiling(copy)}})
 
         return if (result.exit_code == 0) result.stdout.trim() else ""
     }

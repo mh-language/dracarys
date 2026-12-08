@@ -1,0 +1,398 @@
+// FixRules: the pure rules of Gendry's fix flow (F08-T04) and of its failure
+// policy (F08-T05). No GitHub, no SQLite, no environment: gendry/lib/fix.mh
+// applies them.
+//
+// - entry decides what a pass does with an issue, in the order of the user's
+//   decision of 2026-12-07 on #45:
+//   1. dracarys:in-review or dracarys:fix-failed: Skip (the second one until a
+//      human removes the label);
+//   2. AUTOMATION_ID_MISSING or AUTOMATION_UNKNOWN: Insufficient, on any
+//      instance, before the enablement;
+//   3. an automation outside GENDRY_ENABLED_AUTOMATIONS: Ignore, without a
+//      reservation, a label or a comment (CO-04);
+//   4. FIELD_MISSING:<name>: Insufficient, only on the instances that enable
+//      the automation;
+//   5. otherwise Proceed.
+// - Names: the branch fix/<n>-<automation>, the reservation ref, the candidate
+//   id candidate-<n>-<NN> (NN, the attempt in two digits, as candidate-42-01
+//   of the fixtures) and the idempotency key <candidate>-v<round>.
+// - Markers: the comment of insufficient data carries the version of the body
+//   (the git blob SHA-1 of the text), so every instance finds it before
+//   commenting and comments once per version (CO-05); the comment of a failed
+//   fix carries the instance and the attempt, so the closing stage can run again
+//   without a second comment.
+// - classify turns the message of a caught failure into a FixFailure. The
+//   modules write the class at the start of their messages (GIT_TRANSIENT,
+//   GIT_PERMANENT, API_UNAVAILABLE, VALIDATION_REFUSED, BUILD_UNAVAILABLE,
+//   CANDIDATE_CONFLICT, RESERVATION_LOST, INVALID_MANIFEST,
+//   AUTOMATION_UNKNOWN), and GitHub's carry the HTTP status. The kinds:
+//   - Credential: the AI cannot be used by the instance (AiResultKind.Credential);
+//   - Repeatable: another attempt may succeed (AiResultKind.Repeatable,
+//     VALIDATION_TIMEOUT, FIX_INTERRUPTED);
+//   - Final: another attempt would fail the same way (patch, build, validation,
+//     no change, a refusal of the API, of GitHub or of the Raven);
+//   - Transient: the infrastructure failed (network, 408, 429, 5xx, a rate
+//     limit, GIT_TRANSIENT, the API unavailable) or the failure is unknown: the
+//     attempt stays open in its stage and a later pass resumes it;
+//   - Halt: the instance itself cannot work (the GitHub token refused or
+//     missing, git authentication, no build tool): like Transient, and the
+//     instance stops taking issues until a restart;
+//   - Lost: the reservation belongs to another instance now.
+// - action is the failure policy (F08-T05): Credential releases the issue
+//   (Release); Repeatable takes the next attempt while used < max
+//   (GENDRY_MAX_ATTEMPTS, the initial attempt counted) and fails the fix after;
+//   Final fails the fix; Transient defers; Halt defers and stops; Lost abandons
+//   the issue without touching it.
+import {AiResult, AiResultKind} from "../../common/ai.mh"
+import {Shell} from "../../common/shell.mh"
+
+/// What a pass does with an issue that has no open attempt of the instance.
+export enum FixEntry { Proceed, Insufficient, Ignore, Skip }
+
+/// The class of a failure, for the failure policy.
+export enum FixFailureKind { Credential, Repeatable, Final, Transient, Halt, Lost }
+
+/// What the flow does after a failure.
+export enum FixAction { NextAttempt, FixFailed, Release, Defer, Halt, Abandon }
+
+/// What the Raven answered to OpenPullRequest, as the delivery holds it.
+export enum FixAnswer { Opened, Revalidate, Refused, Waiting }
+
+/// A failure: its class, its code and its message, without credentials.
+export type FixFailure = { kind: FixFailureKind, code: string, message: string }
+
+export tool FixRules {
+    // The label of the issues that Drogon opens for Gendry.
+    fix_label(): string -> "dracarys:fix"
+
+    in_progress_label(): string -> "dracarys:in-progress"
+
+    in_review_label(): string -> "dracarys:in-review"
+
+    fix_failed_label(): string -> "dracarys:fix-failed"
+
+    // The order of #45 (see the header).
+    entry(labels: string[], problem: string, automation: string, enabled: string[]): FixEntry {
+        if (labels.contains(self.in_review_label()) || labels.contains(self.fix_failed_label())) {
+            return FixEntry.Skip
+        }
+
+        if (problem == "AUTOMATION_ID_MISSING" || problem == "AUTOMATION_UNKNOWN") {
+            return FixEntry.Insufficient
+        }
+
+        if (!enabled.contains(automation)) {
+            return FixEntry.Ignore
+        }
+
+        return if (problem.is_empty()) FixEntry.Proceed else FixEntry.Insufficient
+    }
+
+    branch(number: number, automation: string): string -> "fix/${number}-${automation}"
+
+    reservation_ref(number: number): string -> "refs/dracarys/reservations/issue-${number}"
+
+    candidate_id(number: number, attempt: number): string -> "candidate-${number}-${self.two_digits(attempt)}"
+
+    two_digits(n: number): string -> if (n < 10) "0${n}" else "${n}"
+
+    validation_key(candidate: string, round: number): string -> "${candidate}-v${round}"
+
+    // The rounds of validation of one attempt: the first one and two after a
+    // revalidate answer.
+    max_rounds(): number -> 3
+
+    insufficient_marker(version: string): string -> "<!-- dracarys:insufficient-data body-version=${version} -->"
+
+    failed_marker(instance: string, attempt: number): string -> "<!-- dracarys:fix-failed instance=${instance} attempt=${attempt} -->"
+
+    has_marker(bodies: string[], marker: string): bool -> bodies.any((body) -> body.contains(marker))
+
+    // Why the data of the issue is not enough, for the comment.
+    insufficient_reason(problem: string, automation: string): string {
+        if (problem == "AUTOMATION_ID_MISSING") {
+            return "the Failure data block has no `automation_id`"
+        }
+
+        if (problem == "AUTOMATION_UNKNOWN") {
+            return "automation `${self.inline(automation)}` is not in the catalog of the monorepo (the dracarys.json index of the base branch)"
+        }
+
+        if (problem.starts_with("FIELD_MISSING:")) {
+            return "the Failure data block has no `${self.inline(problem.substring(14, problem.size()))}`"
+        }
+
+        return "the data of the issue is not valid"
+    }
+
+    // The comment of insufficient data, with the marker of the body version.
+    insufficient_comment(problem: string, automation: string, version: string): string -> [
+        "Gendry cannot fix this issue: ${self.insufficient_reason(problem, automation)} (`${self.inline(problem)}`).",
+        "",
+        "Fill in the `## Failure data` section with the yaml block that Drogon writes: `automation_id`, `execution_id`, `executed_version` and `failure_code`. Gendry reads the issue again when its body changes.",
+        "",
+        self.insufficient_marker(version)
+    ].join("\n")
+
+    // The comment of a failed fix: the code, the message in a block, the
+    // attempts made and how to try again.
+    failed_comment(code: string, message: string, instance: string, attempt: number, used: number): string -> [
+        "Gendry could not fix this issue: `${self.inline(code)}`.",
+        "",
+        self.block(Shell.summary(if (message.trim().is_empty()) code else message)),
+        "",
+        "Instance `${self.inline(instance)}` made ${used} attempt(s) and opened no pull request. Remove the `${self.fix_failed_label()}` label to try again.",
+        "",
+        self.failed_marker(instance, attempt)
+    ].join("\n")
+
+    // The message of the candidate's commit.
+    commit_message(number: number, automation: string, summary: string): string {
+        var line = self.first_line(summary)
+
+        return "Fix #${number} (${automation}): ${if (line.is_empty()) "change proposed by the AI" else line}"
+    }
+
+    // The first non-empty line, trimmed and cut at 200 characters.
+    first_line(text: string): string {
+        var line = text.replace("\r\n", "\n").split("\n").map((item) -> item.trim()).find((item) -> !item.is_empty()) ?? ""
+
+        return if (line.size() > 200) "${line.substring(0, 197)}..." else line
+    }
+
+    // The staged paths outside the automation folder.
+    outside(paths: string[], folder: string): string[] -> paths.filter((path) -> !path.starts_with("${folder}/"))
+
+    // The parameters of the failed execution: the first json block of the "How
+    // to reproduce" section that Drogon writes ({} without one, or when it is
+    // not an object).
+    parameters(body: string): any {
+        var stage = 0
+        var fence = ""
+        var lines = []
+
+        for (var line in body.replace("\r\n", "\n").split("\n")) {
+            var text = line.trim()
+
+            if (stage == 0 && text == "## How to reproduce") {
+                stage = 1
+            } else if (stage == 1 && text.starts_with("## ")) {
+                stage = 3
+            } else if (stage == 1 && text.matches("`{3,}json")) {
+                stage = 2
+                fence = text.substring(0, text.size() - 4)
+            } else if (stage == 2 && text == fence) {
+                stage = 3
+            } else if (stage == 2) {
+                lines += [line]
+            }
+        }
+
+        return self.json_object(lines.join("\n"))
+    }
+
+    json_object(text: string): any {
+        try {
+            var value = json.parse(text)
+
+            return if (is_object(value)) value else {}
+        } catch (e) {
+            return {}
+        }
+    }
+
+    failure(kind: FixFailureKind, code: string, message: string): FixFailure -> {kind: kind, code: code, message: Shell.summary(message)}
+
+    // The failure of an AI result that is not ok.
+    of_ai(result: AiResult): FixFailure {
+        var kind = match result.kind {
+            AiResultKind.Credential -> FixFailureKind.Credential
+            AiResultKind.Repeatable -> FixFailureKind.Repeatable
+            _ -> FixFailureKind.Final
+        }
+
+        return self.failure(kind, result.code, result.message)
+    }
+
+    // The class of a caught failure, by the code at the start of its message
+    // (see the header).
+    classify(message: string): FixFailure {
+        var text = Shell.summary(message.trim())
+
+        if (self.has_code(text, "GIT_TRANSIENT")) {
+            return self.failure(FixFailureKind.Transient, "GIT_TRANSIENT", text)
+        }
+
+        if (self.has_code(text, "GIT_PERMANENT")) {
+            return self.failure(if (self.is_git_auth(text)) FixFailureKind.Halt else FixFailureKind.Final, "GIT_PERMANENT", text)
+        }
+
+        if (text.starts_with("GitHub ")) {
+            return self.github(text)
+        }
+
+        var coded = self.coded().find((item) -> self.has_code(text, item.code))
+
+        if (coded != null) {
+            return self.failure(coded.kind, coded.code, text)
+        }
+
+        if (text.ends_with(": missing")) {
+            return self.failure(FixFailureKind.Halt, "CREDENTIAL_MISSING", text)
+        }
+
+        return self.failure(FixFailureKind.Transient, "FIX_ERROR", text)
+    }
+
+    // The codes that the fix's own modules write at the start of a failure.
+    coded(): any[] -> [
+        {code: "API_UNAVAILABLE", kind: FixFailureKind.Transient},
+        {code: "VALIDATION_REFUSED", kind: FixFailureKind.Final},
+        {code: "BUILD_UNAVAILABLE", kind: FixFailureKind.Halt},
+        {code: "CANDIDATE_CONFLICT", kind: FixFailureKind.Final},
+        {code: "RESERVATION_LOST", kind: FixFailureKind.Lost},
+        {code: "INVALID_MANIFEST", kind: FixFailureKind.Final},
+        {code: "AUTOMATION_UNKNOWN", kind: FixFailureKind.Final}
+    ]
+
+    has_code(text: string, code: string): bool -> text.starts_with("${code}:") || text.contains(": ${code}:")
+
+    // A failure of common/github.mh: GitHub <METHOD> <path>: HTTP <status>: ...,
+    // or the transport error without a status.
+    github(text: string): FixFailure {
+        var status = self.http_status(text)
+
+        if (status == 401 || (status == 403 && !text.to_lower().contains("rate limit"))) {
+            return self.failure(FixFailureKind.Halt, "GITHUB_UNAUTHORIZED", text)
+        }
+
+        if (status == 0 || status == 403 || status == 408 || status == 429 || status >= 500) {
+            return self.failure(FixFailureKind.Transient, "GITHUB_UNAVAILABLE", text)
+        }
+
+        return self.failure(FixFailureKind.Final, "GITHUB_FAILED", text)
+    }
+
+    // The status after ": HTTP " in a message, 0 without one.
+    http_status(text: string): number {
+        var parts = text.split(": HTTP ")
+
+        if (parts.size() < 2) {
+            return 0
+        }
+
+        var digits = parts[1].split(":")[0].trim()
+
+        return if (digits.matches("[0-9]{3}")) json.parse(digits) else 0
+    }
+
+    // git refused the token or has none: the instance's problem, not the issue's.
+    is_git_auth(text: string): bool {
+        var lower = text.to_lower()
+        var patterns = ["authentication failed", "returned error: 401", "returned error: 403", "could not read username", "could not read password", "terminal prompts disabled", "invalid username or password", "invalid username or token", "permission to"]
+
+        return patterns.any((pattern) -> lower.contains(pattern))
+    }
+
+    // The failure policy (F08-T05). used counts the attempts of the round,
+    // the current one included, without those that lost the reservation
+    // before the closing stage (FixRecords.used).
+    action(kind: FixFailureKind, used: number, max: number): FixAction -> match kind {
+        FixFailureKind.Credential -> FixAction.Release
+        FixFailureKind.Repeatable -> if (used < max) FixAction.NextAttempt else FixAction.FixFailed
+        FixFailureKind.Final -> FixAction.FixFailed
+        FixFailureKind.Transient -> FixAction.Defer
+        FixFailureKind.Halt -> FixAction.Halt
+        FixFailureKind.Lost -> FixAction.Abandon
+    }
+
+    // Where an open attempt resumes: its own stage, which every stage makes safe
+    // to run again, except ai: the AI call cannot be repeated on a copy that it
+    // may have changed halfway, so the attempt ends as interrupted ("").
+    resume_stage(stage: string): string {
+        var stages = ["reservation", "branch", "verification", "candidate", "validation", "publication", "handoff", "closing"]
+
+        return if (stages.contains(stage)) stage else ""
+    }
+
+    // The Raven's answer, from the delivery (null while there is none).
+    answer(delivery: any): FixAnswer {
+        if (delivery == null || delivery?.status != "terminal") {
+            return FixAnswer.Waiting
+        }
+
+        if (!"${delivery?.error ?? ""}".is_empty()) {
+            return FixAnswer.Refused
+        }
+
+        var response = delivery?.response
+
+        if (response?.status == "opened" && is_number(response?.number) && response.number >= 1 && is_string(response?.url) && !response.url.is_empty()) {
+            return FixAnswer.Opened
+        }
+
+        return if (response?.status == "revalidate") FixAnswer.Revalidate else FixAnswer.Refused
+    }
+
+    // Why the Raven's answer refuses the request, for the attempt.
+    refusal(delivery: any): string {
+        var error = "${delivery?.error ?? ""}"
+
+        return if (error.is_empty()) "unexpected answer of OpenPullRequest: ${json.stringify(delivery?.response)}" else error
+    }
+
+    // The description of the pull request: its first line becomes the title
+    // (Fix #<n>: <line>), then the failure, the AI's summary and the validation.
+    description(number: number, data: any, summary: string, candidate: string, profile: string, execution: string, validation: string): string {
+        var automation = "${data.get("automation_id", "") ?? ""}"
+        var code = "${data.get("failure_code", "") ?? ""}"
+        var line = self.first_line(summary)
+        var said = if (summary.trim().is_empty()) "The AI gave no summary of its change." else Shell.summary(summary.trim())
+
+        return [
+            "${automation}: ${if (line.is_empty()) "fix of ${code}" else line}",
+            "",
+            "Automation `${self.inline(automation)}` failed with `${self.inline(code)}` in execution `${self.inline("${data.get("execution_id", "") ?? ""}")}` at version `${self.inline("${data.get("executed_version", "") ?? ""}")}` (issue #${number}).",
+            "",
+            "Change proposed by the AI:",
+            "",
+            said,
+            "",
+            "Candidate `${self.inline(candidate)}` passed the validation by Drogon with profile `${self.inline(profile)}` (execution `${self.inline(execution)}`): ${self.first_line(validation)}"
+        ].join("\n")
+    }
+
+    // The checks of the pull request: the local build and the validation.
+    checks(build: any, profile: string, execution: string, validation: string): any[] -> [
+        {name: "build", status: "${build?.status ?? "skipped"}", summary: Shell.summary("${build?.summary ?? ""}")},
+        {name: "validation ${profile}", status: "passed", summary: Shell.summary("execution ${execution}: ${self.first_line(validation)}")}
+    ]
+
+    // The input of OpenPullRequest, without the notification_id, which the
+    // delivery adds.
+    payload(monorepo: string, number: number, branch: string, base: string, commit: string, description: string, checks: any[]): any -> {
+        monorepo: monorepo,
+        issue_number: number,
+        source_branch: branch,
+        target_branch: base,
+        validated_commit: commit,
+        description: description,
+        checks: checks
+    }
+
+    // Text for inline code: no backtick and no line break.
+    inline(text: string): string -> text.replace("`", "'").replace("\r", " ").replace("\n", " ")
+
+    // A fenced text block whose fence is longer than any run of backticks in it.
+    block(text: string): string {
+        var fence = "```"
+        var n = 0
+
+        while (text.contains(fence) && n < 64) {
+            fence = "${fence}`"
+            n = n + 1
+        }
+
+        return "${fence}text\n${text}\n${fence}"
+    }
+}

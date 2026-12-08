@@ -6,38 +6,41 @@ namespace Dracarys.Fakes.GitHub;
 public enum Permission
 {
     Issues,
-    Pulls,
+    PullsRead,
+    PullsWrite,
     ContentsRead,
     ContentsWrite,
-    ReleasesRead,
-    ReleasesWrite,
 }
 
 /// <summary>A token of the fake: the login it acts as and its scopes.</summary>
 public sealed record TokenGrant(string Token, string Login, IReadOnlyList<string> Scopes);
 
 /// <summary>
-/// The scoped tokens (F03-T08). Scopes: issues (issues, comments and labels), pulls,
-/// contents:read (clone, fetch, git refs and reading releases), contents:write (contents:read and
-/// push) and releases (creating and reading releases). An operation outside the scopes answers 403.
+/// The scoped tokens (F03-T08, F09-T01). Scopes: issues (issues, comments and labels), pulls
+/// (creating, editing and reading pull requests), pulls:read (reading pull requests only),
+/// contents:read (clone, fetch and git refs) and contents:write (contents:read and push). An
+/// operation outside the scopes answers 403.
 /// </summary>
 public sealed class TokenRegistry
 {
     public const string Issues = "issues";
     public const string Pulls = "pulls";
+    public const string PullsRead = "pulls:read";
     public const string ContentsRead = "contents:read";
     public const string ContentsWrite = "contents:write";
-    public const string Releases = "releases";
 
-    public static IReadOnlyList<string> KnownScopes { get; } = [Issues, Pulls, ContentsRead, ContentsWrite, Releases];
+    public static IReadOnlyList<string> KnownScopes { get; } = [Issues, Pulls, PullsRead, ContentsRead, ContentsWrite];
 
-    /// <summary>One token per agent, with the minimal permissions of doc/solucao.md.</summary>
+    /// <summary>
+    /// One token per agent, with the minimal permissions of doc/solucao.md: only the Raven creates
+    /// pull requests; Samwell pushes its migration branches and reads the pull requests.
+    /// </summary>
     public static IReadOnlyList<TokenGrant> Defaults { get; } =
     [
         new("token-drogon", "drogon", [Issues]),
         new("token-raven", "raven", [ContentsRead, Pulls]),
         new("token-gendry", "gendry", [Issues, ContentsWrite]),
-        new("token-samwell", "samwell", [ContentsWrite, Releases]),
+        new("token-samwell", "samwell", [ContentsWrite, PullsRead]),
     ];
 
     readonly Lock gate = new();
@@ -94,11 +97,10 @@ public sealed class TokenRegistry
         return permission switch
         {
             Permission.Issues => Has(Issues),
-            Permission.Pulls => Has(Pulls),
+            Permission.PullsRead => Has(Pulls) || Has(PullsRead),
+            Permission.PullsWrite => Has(Pulls),
             Permission.ContentsRead => Has(ContentsRead) || Has(ContentsWrite),
             Permission.ContentsWrite => Has(ContentsWrite),
-            Permission.ReleasesRead => Has(Releases) || Has(ContentsRead) || Has(ContentsWrite),
-            Permission.ReleasesWrite => Has(Releases),
             _ => false,
         };
     }

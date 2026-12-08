@@ -6,6 +6,12 @@
 //   execution is refs/dracarys/available in it. Only the Raven writes to the
 //   copy; Drogon and the other agents read objects and refs (git ls-tree,
 //   cat-file and archive), which a concurrent fetch or pull does not disturb.
+//   copy_state counts a copy as valid only when git, under Git's guard, finds
+//   it to be a repository of its own: a copy with a missing HEAD or a .git that
+//   resolves elsewhere is corrupt, so no caller acts on another repository.
+// - MonorepoCopy: an agent's own copies, inside its data directory (Gendry's
+//   and Samwell's): a clone of a branch, fetched again on each refresh, and a
+//   bare control repository for the reservation refs.
 // - AutomationContract: the pure rules of the index (dracarys.json at the root
 //   of the monorepo), of the manifest and of the profile, as
 //   src/tests/test-monorepo/AUTOMATION-CONTRACT.md fixes them. The index maps
@@ -27,7 +33,7 @@
 //   last: the API never sees the tables empty, and a process that ends in the
 //   middle leaves the old commit in catalog, so the next load starts over.
 import {Git, Repository} from "git.mh"
-import {Shell} from "shell.mh"
+import {Shell, ShellResult} from "shell.mh"
 import {Sqlite} from "db.mh"
 
 /// A file of a commit: its path in the monorepo and its text.
@@ -53,27 +59,55 @@ export tool Monorepo {
 
     available_ref(): string -> "refs/dracarys/available"
 
-    // missing: the path does not exist; valid: a directory with .git; corrupt: it
-    // exists without .git (an empty directory included), or a file is in its place.
+    // missing: the path does not exist. valid: a repository of its own, whose git
+    // directory is its .git. corrupt: a file in its place, a directory without
+    // .git (an empty one included), or a .git that does not make it a repository
+    // of its own: HEAD missing or a broken .git, a .git file or link to another
+    // git directory, a copy that git sees inside another work tree. git runs
+    // with Git's guard, so a broken .git never leads it to a repository above
+    // the copy. Fails when git cannot run (timeout, missing executable): the
+    // copy could not be inspected, and no caller should clone over it.
     copy_state(path: string): string {
         if (!fs.exists(path)) {
             return "missing"
         }
 
-        if (!dir.exists(path)) {
+        if (!dir.exists(path) || !fs.exists(fs.join(path, ".git"))) {
             return "corrupt"
         }
 
-        if (fs.exists(fs.join(path, ".git"))) {
-            return "valid"
+        var argv = Git.local_argv(["rev-parse", "--show-prefix", "--show-toplevel", "--absolute-git-dir"])
+
+        return self.repository_state(Shell.try_run(argv, Git.shell_options({dir: path}, path)))
+    }
+
+    // valid or corrupt, from the result of git rev-parse --show-prefix
+    // --show-toplevel --absolute-git-dir run in a copy that has .git. git that
+    // refuses the directory (exit > 0) makes it corrupt; git that could not run
+    // (negative code of Shell) fails, classified.
+    repository_state(result: ShellResult): string {
+        if (result.exit_code < 0) {
+            fail(Git.failure_message("rev-parse", result))
         }
 
-        return "corrupt"
+        return if (result.exit_code == 0 && self.is_own_repository(result.stdout)) "valid" else "corrupt"
+    }
+
+    // The rule on the output of that rev-parse: the copy is the top of its work
+    // tree (empty prefix) and the git directory is <top>/.git. git gives both
+    // paths with the links resolved, with "/" also on Windows.
+    is_own_repository(stdout: string): bool {
+        var lines = stdout.split("\n").map((line) -> line.trim())
+
+        if (lines.size() < 3) {
+            return false
+        }
+
+        return lines[0].is_empty() && !lines[1].is_empty() && lines[2] == "${lines[1]}/.git"
     }
 
     // The full SHA of refs/dracarys/available, or null when the copy is not valid
-    // or the ref does not exist. Without .git, git is not called: it would find a
-    // repository above the copy.
+    // or the ref does not exist. A copy that is not valid is not read.
     available_version(path: string): string {
         if (self.copy_state(path) != "valid") {
             return null
@@ -100,6 +134,98 @@ export tool Monorepo {
     // The copy as a repository for local reads. The commands' timeout is the
     // default of Shell, 60s, as in available_version.
     repository(path: string): Repository -> {dir: path}
+}
+
+// An agent's own copies of the monorepo, inside its data directory: a clone of
+// a branch (Gendry's base and issue copies, Samwell's base copy) and a bare
+// control repository with only origin, through which Reservations reads and
+// writes the refs. Generalized from Gendry's FixCopy, which delegates here.
+// A copy or a control repository is used only when the directory itself is
+// the repository (is_repository): with a broken .git, git would find the
+// repository around the data directory and change it, so anything else is
+// emptied and cloned or initialized again.
+export tool MonorepoCopy {
+    // A bare repository with only the remote origin, for the reservation refs
+    // (Reservations reads and writes them through it). Created once; the URL
+    // follows the configuration. credential is the NAME of the token variable.
+    control(path: string, url: string, credential: string): Repository {
+        var repo = {dir: path, credential: credential, timeout: "120s"}
+
+        if (!self.is_repository(path, true)) {
+            self.empty(path)
+            dir.create(path)
+            Git.must_run_local(repo, ["init", "--quiet", "--bare"], "init")
+        }
+
+        Git.must_run_local(repo, ["config", "remote.origin.url", url], "config")
+        Git.must_run_local(repo, ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], "config")
+
+        return repo
+    }
+
+    // Fetches the copy when it is a repository of its own, or clones the
+    // branch again from an empty directory.
+    refresh(repo: Repository, url: string, branch: string): bool {
+        if (self.is_repository(repo.dir, false)) {
+            Git.must_run_local(repo, ["config", "remote.origin.url", url], "config")
+            Git.fetch(repo)
+        } else {
+            self.empty(repo.dir)
+            Git.clone(repo, url, branch)
+        }
+
+        return true
+    }
+
+    // True only when path itself is a repository (bare: path is the git
+    // directory; otherwise path/.git). A copy whose .git is missing or broken
+    // would make git find a repository above it, such as the one around the
+    // data directory, and a later git config or fetch would change that one.
+    is_repository(path: string, bare: bool): bool {
+        if (!dir.exists(path) || (!bare && Monorepo.copy_state(path) != "valid")) {
+            return false
+        }
+
+        var real = Shell.try_run(["pwd", "-P"], {cwd: path, timeout: "10s"})
+        var found = Shell.try_run(Git.local_argv(["rev-parse", "--absolute-git-dir"]), {cwd: path, timeout: "60s"})
+
+        if (real.exit_code != 0 || found.exit_code != 0) {
+            return false
+        }
+
+        var expected = if (bare) real.stdout.trim() else fs.join(real.stdout.trim(), ".git")
+
+        return found.stdout.trim() == expected
+    }
+
+    // Removes what a broken copy left, so the clone starts from an empty directory.
+    empty(path: string): bool {
+        if (dir.exists(path)) {
+            dir.clear(path)
+        } else if (fs.exists(path)) {
+            fs.delete(path)
+        }
+
+        return true
+    }
+
+    // The text of the index (dracarys.json) of the commit, or null without one.
+    index(repo: Repository, sha: string): any {
+        if (Git.entries(repo, sha, [AutomationContract.index_file()]).is_empty()) {
+            return null
+        }
+
+        return Git.blob(repo, sha, AutomationContract.index_file())
+    }
+
+    // A JSON file of the commit, or null when it is missing or is not JSON.
+    read_json(repo: Repository, sha: string, path: string): any {
+        try {
+            return json.parse(Git.blob(repo, sha, path))
+        } catch (e) {
+            return null
+        }
+    }
 }
 
 export tool AutomationContract {

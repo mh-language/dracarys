@@ -1,0 +1,39 @@
+# Override of compose.test.yml (F08-T08, F08-E08): the Gendry instances in API
+# mode, against the fake-ai-provider, for CO-08 and CO-09. Only the AI
+# variables change:
+# - GENDRY_AI_MODE API and GENDRY_AI_PROVIDER anthropic: the Messages API at
+#   GENDRY_AI_API_URL/v1/messages;
+# - GENDRY_AI_MODEL, required in API mode; the fake echoes it;
+# - GENDRY_AI_TEST_COMMAND empty, which counts as missing: the startup refuses
+#   it with a provider other than test;
+# - ANTHROPIC_API_KEY, the provider's key: a test value, which the fake only
+#   checks for presence (without a key it answers 401 in every mode).
+#
+# The test chooses the fake's answer through POST /_control/mode
+# {"mode": "api-success" | "invalid-key" | "unavailable"} on
+# 127.0.0.1:FAKE_AI_PROVIDER_PORT, and reads the calls with GET /_control/state.
+#
+# Recreate an instance in API mode, from the repository root, once the stack
+# is up (--no-deps: see compose.test.yml):
+#
+#   docker compose -f src/tests/e2e/compose.test.yml -f src/tests/e2e/compose.gendry-api.yml up -d --force-recreate --no-deps gendry-a
+#
+# The same command without this file puts it back in CLI mode. The startup
+# validation of the API environment:
+#
+#   docker compose -f src/tests/e2e/compose.test.yml -f src/tests/e2e/compose.gendry-api.yml run --rm --no-deps validate-gendry
+services:
+  validate-gendry:
+    environment: &gendry-api-environment
+      GENDRY_AI_MODE: API
+      GENDRY_AI_PROVIDER: anthropic
+      GENDRY_AI_MODEL: fake-model
+      GENDRY_AI_API_URL: http://fake-ai-provider:8080
+      GENDRY_AI_TEST_COMMAND: ""
+      ANTHROPIC_API_KEY: test-anthropic-key
+
+  gendry-a:
+    environment: *gendry-api-environment
+
+  gendry-b:
+    environment: *gendry-api-environment

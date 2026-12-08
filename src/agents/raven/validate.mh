@@ -22,7 +22,8 @@ export tool RavenConfig {
         Config.duration("RAVEN_ATTEMPT_TIMEOUT"),
         Config.optional(Config.list("RAVEN_RETRY_FAILURES", ["GIT_TRANSIENT", "GIT_PERMANENT"]), "GIT_TRANSIENT"),
 
-        // GitHub credential: reads the repository and the releases and opens the PRs.
+        // GitHub credential: reads the repository and opens the pull requests
+        // (Gendry's fixes and Samwell's migrations); the only one allowed to.
         CommonVariables.credential("RAVEN_GITHUB_TOKEN")
     ]
 

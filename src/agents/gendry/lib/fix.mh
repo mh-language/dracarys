@@ -1,0 +1,1062 @@
+// Fix: Gendry's fix flow (F08-T04; "Passo a passo do Gendry" in
+// doc/solucao.md) and the failure policy of the AI (F08-T05). The loop
+// (gendry/gendry.mh, F08-T06) opens the database (Db.open(Agent.Gendry) and the
+// schema), reads FixConfig.read() and calls, for each issue:
+// - FixCatalog.refresh(settings): the automation ids of the index of the base
+//   branch, once per pass;
+// - Fix.process(settings, number, ids): one pass over the issue: a new attempt,
+//   or the resumption of the instance's open attempt (in a worker process);
+// - Fix.look(settings, issue, ids): the loop's own look at an issue of the
+//   listing, without a reservation: the entry decision and the reservation as
+//   the loop's control repository reads it; null when a worker should take it;
+// - Fix.resume(settings, number) and Fix.apply_answer(settings, id): the
+//   resumption of an open attempt, after a restart (open_issues) or after the
+//   loop's own Deliveries.process answered a handoff (answered_issues);
+// - Fix.renew_open(settings, now): the renewal of the reservations of the
+//   instance's open attempts, every GENDRY_RESERVATION_TTL/3.
+//
+// A pass over an issue without an open attempt of this instance:
+// 1. reads the issue (GitHub) and its Failure data (FixIssue.read with the ids);
+// 2. decides by FixRules.entry, in the order of #45: dracarys:in-review or
+//    dracarys:fix-failed are skipped; AUTOMATION_ID_MISSING and
+//    AUTOMATION_UNKNOWN are insufficient data on any instance; an automation
+//    outside GENDRY_ENABLED_AUTOMATIONS is ignored (only the local issue row
+//    records it: no reservation, label or comment, CO-04); FIELD_MISSING:<name>
+//    is insufficient data on the instances that enable the automation;
+// 3. with insufficient data, records the problem and the body version and
+//    comments once per body version: the comment carries the marker, which any
+//    instance looks for before commenting. No reservation, label or code edit;
+//    a changed body is read again on the next pass (CO-05);
+// 4. reserves the issue (Reservations.claim): Held or InReview is skipped;
+// 5. records the attempt (stage reservation) and applies dracarys:in-progress
+//    before any edit.
+//
+// Then the attempt goes through its stages, each one recorded in fix_attempt
+// before the next starts, with what it found in details:
+// - branch: clone or fetch the issue's copy, recreate fix/<n>-<automation>
+//   from origin/GENDRY_BASE_BRANCH, and find the automation, its project, its
+//   profile and the build tool in the index of the base commit;
+// - ai: Ai.fix in the copy, with the output outside it;
+// - verification: something changed, only inside the automation folder, and
+//   the build of the profile's tool passes (msbuild is skipped outside Windows);
+// - candidate: the local commit and candidates/<id>.tar (git archive of the
+//   whole commit, index included);
+// - validation: POST /v1/internal/validations with the automation's profile
+//   and the parameters of "How to reproduce", the Idempotency-Key written
+//   before the call; then GET /v1/executions/{id} until succeeded or failed,
+//   for at most GENDRY_ATTEMPT_TIMEOUT from the request;
+// - publication: renew the reservation (lost: no push and no delivery), push
+//   the commit with a lease and the credential helper, renew again, write the
+//   handoff and the OpenPullRequest delivery with the same notification_id;
+// - handoff: send and follow the delivery; opened goes to closing in_review,
+//   revalidate back to validation (a new round, at most FixRules.max_rounds()),
+//   a refusal fails the fix;
+// - closing: the end the attempt reached, idempotent: in_review (the
+//   reservation in_review with the PR, dracarys:in-review on and
+//   dracarys:in-progress off), fix_failed (the comment with the cause,
+//   dracarys:fix-failed on, dracarys:in-progress off, the reservation
+//   released) or release (dracarys:in-progress off and the reservation
+//   released, for a credential failure).
+//
+// Failures (F08-T05): every failure becomes a FixFailure (FixRules.classify or
+// FixRules.of_ai) and FixRules.action decides: Release (AI credential: one
+// attempt, the issue back to the queue, stop: true), NextAttempt (repeatable,
+// while the attempts of the round are below GENDRY_MAX_ATTEMPTS), FixFailed
+// (final, or the attempts ran out), Defer (transient: the attempt stays open
+// in its stage and the reservation is kept; a later pass resumes it), Halt
+// (Defer with stop: true: the instance cannot work), Abandon (the reservation
+// is another instance's: the attempt ends interrupted, its OpenPullRequest
+// still pending is cancelled and never sent, and the issue is left alone).
+// In the closing stage a failure only defers: the end is already
+// decided, and a permanent GitHub refusal of one action skips that action.
+//
+// Every write of an attempt's stage goes through Fix.record_stage, every end of
+// a pass through Fix.record_outcome and every failure through the policy
+// (after_failure, or problem outside an attempt): their log lines (FixLog,
+// fix-log.mh) are written there, and the stages add the facts those records
+// do not see: the AI, the candidate, the validation, the push and the
+// delivery. Structured events, if Phase 12 (a proposal) is resumed, would go
+// into the same points.
+//
+// A resumed attempt checks its reservation first (renew; for closing, check):
+// another instance's ends it as interrupted (RESERVATION_LOST). Every stage is
+// safe to run again except ai: an attempt found in ai ends as interrupted
+// (FIX_INTERRUPTED, repeatable).
+import {Config} from "../../common/config.mh"
+import {Shell} from "../../common/shell.mh"
+import {Clock} from "../../common/clock.mh"
+import {Git, Repository} from "../../common/git.mh"
+import {GitHub, GitHubRepository, GitHubIssue} from "../../common/github.mh"
+import {Reservations, ReservationOutcome, ClaimAction} from "../../common/reservations.mh"
+import {Ai, AiConfig, AiSettings} from "../../common/ai.mh"
+import {A2aTarget} from "../../common/a2a.mh"
+import {Deliveries} from "../../common/deliveries.mh"
+import {AutomationContract} from "../../common/automations.mh"
+import {FailureData} from "../../common/issues.mh"
+import {GendryConfig} from "../validate.mh"
+import {FixIssue} from "issue.mh"
+import {FixRules, FixEntry, FixFailure, FixFailureKind, FixAction, FixAnswer} from "fix-rules.mh"
+import {FixRecords} from "fix-records.mh"
+import {FixPaths, FixCopy, FixBuild, FixApi} from "fix-work.mh"
+import {FixLog, FixFacts} from "fix-log.mh"
+
+/// What the fix flow reads from the configuration, without any credential:
+/// github and raven carry only the NAMES of the token variables. dotnet is the
+/// build command; validation_wait and answer_wait are the seconds a pass waits
+/// for the validation (-1: until GENDRY_ATTEMPT_TIMEOUT) and for the Raven's
+/// answer before it returns Waiting.
+export type FixSettings = { instance: string, data_dir: string, monorepo: string, monorepo_url: string, base_branch: string, enabled: string[], max_attempts: number, attempt_timeout: string, reservation_ttl: string, api_url: string, github: GitHubRepository, raven: A2aTarget, ai: AiSettings, dotnet: string, platform: string, validation_wait: number, answer_wait: number }
+
+/// How a pass over an issue ended.
+export enum FixOutcome { Ignored, InsufficientData, Skipped, InReview, Waiting, Deferred, FixFailed, Released, Lost }
+
+/// The end of a pass: the outcome, the attempt (0 without one), the code and
+/// the message of a failure or a skip, and stop: the instance must not take a
+/// new issue until a restart (a credential failure, F08-T05).
+export type FixResult = { outcome: FixOutcome, issue_number: number, attempt: number, code: string, message: string, stop: bool }
+
+/// The issue as a pass reads it.
+export type FixContext = { number: number, title: string, body: string, data: any }
+
+/// One stage done: the attempt to go on with, or the result that ends the pass.
+export type FixMove = { attempt: number, result?: FixResult }
+
+/// One change of an attempt (Fix.record_stage): the keys added to details;
+/// closing, code, message and reopen for the closing stage; outcome, code and
+/// message for the end; instance, branch and provider for the start;
+/// reserved, the ReservationOutcome of the claim that came before (its log line).
+export type FixStageChange = { patch?: any, closing?: string, code?: string, message?: string, reopen?: bool, outcome?: string, instance?: string, branch?: string, provider?: string, reserved?: string }
+
+/// The entry decision of an issue (Fix.screen): the result that ends the pass
+/// (Skip, Insufficient, Ignore), or none when the issue proceeds, with its
+/// Failure data and automation.
+export type FixScreen = { result?: FixResult, data: any, automation: string }
+
+export tool FixConfig {
+    // The settings, read at the point of use from Gendry's declaration. The
+    // startup has already validated them (GendryConfig.require_valid).
+    read(): FixSettings {
+        var declaration = GendryConfig.declaration()
+        var monorepo = Config.read(declaration, "DRACARYS_MONOREPO")
+
+        return {
+            instance: Reservations.identity(),
+            data_dir: Config.read(declaration, "DRACARYS_DATA_DIR"),
+            monorepo: monorepo,
+            monorepo_url: Config.read(declaration, "DRACARYS_MONOREPO_URL"),
+            base_branch: Config.read(declaration, "GENDRY_BASE_BRANCH"),
+            enabled: Config.to_list(Config.read(declaration, "GENDRY_ENABLED_AUTOMATIONS")),
+            max_attempts: Config.to_integer(Config.read(declaration, "GENDRY_MAX_ATTEMPTS")),
+            attempt_timeout: Config.read(declaration, "GENDRY_ATTEMPT_TIMEOUT"),
+            reservation_ttl: Config.read(declaration, "GENDRY_RESERVATION_TTL"),
+            api_url: Config.read(declaration, "GENDRY_API_URL"),
+            github: {api_url: Config.read(declaration, "GITHUB_API_URL"), repository: monorepo, credential: "GENDRY_GITHUB_TOKEN", timeout: "60s"},
+            raven: {url: Config.read(declaration, "GENDRY_RAVEN_URL"), credential: "GENDRY_RAVEN_TOKEN", timeout: "60s"},
+            ai: AiConfig.settings("GENDRY", declaration, "GENDRY_ATTEMPT_TIMEOUT"),
+            dotnet: "dotnet",
+            platform: os.platform(),
+            validation_wait: -1,
+            answer_wait: 30
+        }
+    }
+}
+
+export tool FixCatalog {
+    // Clones or fetches the instance's base copy and returns the automation ids
+    // of the index (dracarys.json) of origin/GENDRY_BASE_BRANCH. Fails when that
+    // commit has no valid index.
+    refresh(settings: FixSettings): string[] {
+        var repo = {dir: FixPaths.base(settings.data_dir), credential: settings.github.credential, timeout: settings.attempt_timeout}
+
+        FixCopy.refresh(repo, settings.monorepo_url, settings.base_branch)
+
+        var sha = Git.sha(repo, "refs/remotes/origin/${settings.base_branch}")
+
+        return FixIssue.catalog_ids(FixCopy.index(repo, sha), sha)
+    }
+}
+
+export tool Fix {
+    // One pass over the issue (see the header). catalog: FixCatalog.refresh.
+    process(settings: FixSettings, number: number, catalog: string[]): FixResult {
+        var issue = null
+
+        try {
+            issue = GitHub.get_issue(settings.github, number)
+        } catch (e) {
+            return self.problem(number, 0, FixRules.classify("${e}"))
+        }
+
+        var context = self.context(issue)
+        var open = FixRecords.open_attempt(number, settings.instance)
+
+        if (open != null) {
+            return self.resume_attempt(settings, context, open)
+        }
+
+        try {
+            return self.enter(settings, context, issue.labels, catalog)
+        } catch (e) {
+            return self.problem(number, 0, FixRules.classify("${e}"))
+        }
+    }
+
+    // Resumes the instance's open attempt of the issue; without one, Skipped.
+    resume(settings: FixSettings, number: number): FixResult {
+        if (FixRecords.open_attempt(number, settings.instance) == null) {
+            return self.record_outcome(FixOutcome.Skipped, number, 0, "", "issue #${number} has no open attempt of instance ${settings.instance}", false, {quiet: true})
+        }
+
+        return self.process(settings, number, [])
+    }
+
+    // Applies the Raven's answer to the handoff of the notification: resumes
+    // its attempt, whose handoff stage reads the answer.
+    apply_answer(settings: FixSettings, notification_id: string): FixResult {
+        var handoff = FixRecords.handoff(notification_id)
+
+        if (handoff == null) {
+            return self.record_outcome(FixOutcome.Skipped, 0, 0, "", "no handoff ${notification_id}", false, {quiet: true})
+        }
+
+        return self.resume(settings, handoff.issue_number)
+    }
+
+    // The loop's look at an issue of the listing that has no open attempt of
+    // the instance (see the header): the entry decision, then, for an issue to
+    // fix, the reservation read through the loop's control repository. Held
+    // (another instance's live reservation) and InReview end the look as
+    // Skipped. Returns that result, or null when a worker should take the
+    // issue. Claims nothing: the worker's pass does (claim).
+    look(settings: FixSettings, issue: GitHubIssue, catalog: string[]): any {
+        var context = self.context(issue)
+        var screened = self.screen(settings, context, issue.labels, catalog)
+
+        if (screened?.result != null) {
+            return screened.result
+        }
+
+        return self.standing(settings, context, screened.data)
+    }
+
+    // The reservation of an issue that proceeds, as the loop reads it.
+    standing(settings: FixSettings, context: FixContext, data: any): any {
+        var number = context.number
+        var ref = FixRules.reservation_ref(number)
+        var control = FixCopy.control(FixPaths.control(settings.data_dir), settings.monorepo_url, settings.github.credential)
+        var current = Reservations.read(control, ref)
+        var reservation = Reservations.decode_content(current.content)
+        var action = Reservations.decide(current.sha, reservation, settings.instance, Clock.now_utc(), settings.reservation_ttl)
+
+        if (action == ClaimAction.Held) {
+            return self.record_outcome(FixOutcome.Skipped, number, 0, "", "issue #${number} is reserved by instance ${reservation?.instance ?? "unknown"}", false, {ref: ref, reason: "held"})
+        }
+
+        if (action == ClaimAction.InReview) {
+            FixRecords.save_issue(number, data, "in_review", "", "", Clock.now_utc())
+
+            return self.record_outcome(FixOutcome.Skipped, number, 0, "", "issue #${number} is in review", false, {ref: ref, reason: "in_review"})
+        }
+
+        return null
+    }
+
+    // The issues with an open attempt of the instance (to resume at startup).
+    open_issues(instance: string): number[] -> FixRecords.open_attempts(instance).map((row) -> row.issue_number)
+
+    // The issues whose pending handoff the Raven answered.
+    answered_issues(): number[] -> FixRecords.answered()
+
+    // Renews the reservations of the instance's open attempts, from the loop's
+    // own control repository. Returns [{issue_number, outcome}] (outcome as text,
+    // or "error: <message>"). Each renewal has its log line (FixLog.renewal); a
+    // Lost one is a warning only while its attempt is still open and not
+    // closing: a closing attempt may have just released it.
+    renew_open(settings: FixSettings, now: string): any[] {
+        var control = FixCopy.control(FixPaths.control(settings.data_dir), settings.monorepo_url, settings.github.credential)
+        var renewed = []
+
+        for (var row in FixRecords.open_attempts(settings.instance)) {
+            renewed += [{issue_number: row.issue_number, outcome: self.renew_attempt(settings, control, row.issue_number, row.number, now)}]
+        }
+
+        return renewed
+    }
+
+    // The renewal of one issue's reservation before the loop sends its
+    // pending request for the pull request: the old owner renews before
+    // asking for it (F08-CA10). Returns the outcome as renew_open does.
+    renew_issue(settings: FixSettings, number: number, now: string): string {
+        var control = FixCopy.control(FixPaths.control(settings.data_dir), settings.monorepo_url, settings.github.credential)
+        var attempt = FixRecords.open_attempt(number, settings.instance)
+
+        return self.renew_attempt(settings, control, number, attempt?.number ?? 0, now)
+    }
+
+    // One renewal through the control repository, with its log line.
+    renew_attempt(settings: FixSettings, control: any, number: number, attempt: number, now: string): string {
+        var outcome = ""
+
+        try {
+            outcome = "${Reservations.renew(control, FixRules.reservation_ref(number), settings.instance, now).outcome}"
+        } catch (e) {
+            outcome = "error: ${Shell.summary("${e}")}"
+        }
+
+        var current = if (outcome == "Lost") FixRecords.attempt(number, attempt) else null
+
+        FixLog.renewal(number, attempt, outcome, current != null && current.ended_at == null && current.stage != "closing")
+
+        return outcome
+    }
+
+    // --- Entry -----------------------------------------------------------------
+
+    enter(settings: FixSettings, context: FixContext, labels: string[], catalog: string[]): FixResult {
+        var screened = self.screen(settings, context, labels, catalog)
+
+        return screened?.result ?? self.claim(settings, context, screened.data, screened.automation)
+    }
+
+    // The entry decision, in the order of #45 (FixRules.entry): Skip,
+    // Insufficient and Ignore end the pass here; Proceed returns the data.
+    screen(settings: FixSettings, context: FixContext, labels: string[], catalog: string[]): FixScreen {
+        var number = context.number
+        var reading = FixIssue.read(context.body, catalog)
+        var automation = FixIssue.value(reading.data, "automation_id")
+        var entry = FixRules.entry(labels, reading.problem, automation, settings.enabled)
+        var now = Clock.now_utc()
+
+        if (entry == FixEntry.Skip) {
+            var reviewed = labels.contains(FixRules.in_review_label())
+
+            FixRecords.save_issue(number, reading.data, if (reviewed) "in_review" else "failed", reading.problem, "", now)
+
+            return {result: self.record_outcome(FixOutcome.Skipped, number, 0, "", "issue #${number} has the label ${if (reviewed) FixRules.in_review_label() else FixRules.fix_failed_label()}", false, {reason: if (reviewed) "in_review" else "fix_failed"}), data: reading.data, automation: automation}
+        }
+
+        if (entry == FixEntry.Insufficient) {
+            return {result: self.insufficient(settings, context, reading.data, reading.problem, automation), data: reading.data, automation: automation}
+        }
+
+        if (entry == FixEntry.Ignore) {
+            FixRecords.save_issue(number, reading.data, "ignored", "", "", now)
+
+            return {result: self.record_outcome(FixOutcome.Ignored, number, 0, "", "automation ${automation} is not in GENDRY_ENABLED_AUTOMATIONS", false, {automation_id: automation}), data: reading.data, automation: automation}
+        }
+
+        return {data: reading.data, automation: automation}
+    }
+
+    // Insufficient data: one comment per body version (see the header).
+    insufficient(settings: FixSettings, context: FixContext, data: any, problem: string, automation: string): FixResult {
+        var number = context.number
+        var version = FixCopy.body_version(FixPaths.issue(settings.data_dir, number), context.body)
+        var local = FixRecords.issue(number)
+        var known = local != null && local.state == "insufficient_data" && local.body_version == version && local.problem == problem
+
+        if (!known) {
+            var marker = FixRules.insufficient_marker(version)
+            var bodies = GitHub.comments(settings.github, number).map((comment) -> comment.body)
+
+            if (!FixRules.has_marker(bodies, marker)) {
+                GitHub.comment(settings.github, number, FixRules.insufficient_comment(problem, automation, version))
+            }
+
+            FixRecords.save_issue(number, data, "insufficient_data", problem, version, Clock.now_utc())
+        }
+
+        return self.record_outcome(FixOutcome.InsufficientData, number, 0, problem, FixRules.insufficient_reason(problem, automation), false, {automation_id: automation, quiet: known})
+    }
+
+    // Reserves the issue and starts an attempt.
+    claim(settings: FixSettings, context: FixContext, data: any, automation: string): FixResult {
+        var number = context.number
+        var now = Clock.now_utc()
+        var reserved = Reservations.claim(self.issue_control(settings, number), FixRules.reservation_ref(number), settings.instance, now, settings.reservation_ttl)
+
+        if (reserved.outcome == ReservationOutcome.Held) {
+            return self.record_outcome(FixOutcome.Skipped, number, 0, "", "issue #${number} is reserved by instance ${reserved?.reservation?.instance ?? "unknown"}", false, {ref: FixRules.reservation_ref(number), reason: "held"})
+        }
+
+        if (reserved.outcome == ReservationOutcome.InReview) {
+            FixRecords.save_issue(number, data, "in_review", "", "", now)
+
+            return self.record_outcome(FixOutcome.Skipped, number, 0, "", "issue #${number} is in review", false, {ref: FixRules.reservation_ref(number), reason: "in_review"})
+        }
+
+        FixRecords.save_issue(number, data, "in_progress", "", "", now)
+
+        if (FixRecords.used(number) >= settings.max_attempts) {
+            var last = FixRecords.last_used(number)
+
+            self.record_stage(number, last.number, "closing", {closing: "fix_failed", reopen: true, reserved: "${reserved.outcome}"})
+
+            return self.drive(settings, context, last.number)
+        }
+
+        var attempt = FixRecords.next_number(number)
+
+        self.record_stage(number, attempt, "reservation", {instance: settings.instance, branch: FixRules.branch(number, automation), provider: settings.ai.provider, patch: {automation: automation}, reserved: "${reserved.outcome}"})
+
+        return self.drive(settings, context, attempt)
+    }
+
+    // Resumes an open attempt after checking its reservation.
+    resume_attempt(settings: FixSettings, context: FixContext, attempt: any): FixResult {
+        var number = context.number
+
+        try {
+            var control = self.issue_control(settings, number)
+            var ref = FixRules.reservation_ref(number)
+
+            if (attempt.stage == "closing") {
+                var standing = Reservations.check(control, ref, settings.instance)
+
+                if (!standing.held && !standing.sha.is_empty()) {
+                    return self.abandon(number, attempt.number, FixRules.failure(FixFailureKind.Lost, "RESERVATION_LOST", "the reservation of issue #${number} belongs to another instance"))
+                }
+
+                return self.drive(settings, context, attempt.number)
+            }
+
+            var renewed = Reservations.renew(control, ref, settings.instance, Clock.now_utc())
+
+            if (renewed.outcome == ReservationOutcome.Lost) {
+                return self.abandon(number, attempt.number, FixRules.failure(FixFailureKind.Lost, "RESERVATION_LOST", "the reservation of issue #${number} is no longer this instance's"))
+            }
+
+            if (FixRules.resume_stage(attempt.stage).is_empty()) {
+                var move = self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Repeatable, "FIX_INTERRUPTED", "the attempt was interrupted in the ${attempt.stage} stage"))
+
+                return move?.result ?? self.drive(settings, context, move.attempt)
+            }
+
+            return self.drive(settings, context, attempt.number)
+        } catch (e) {
+            return self.problem(number, attempt.number, FixRules.classify("${e}"))
+        }
+    }
+
+    // --- Stages ----------------------------------------------------------------
+
+    // Runs the stages of the attempt until one ends the pass.
+    drive(settings: FixSettings, context: FixContext, attempt: number): FixResult {
+        var current = attempt
+        var result = null
+        var guard = 0
+
+        while (result == null && guard < 60) {
+            guard = guard + 1
+
+            var move = self.step(settings, context, current)
+
+            if (move?.result != null) {
+                result = move.result
+            } else {
+                current = move.attempt
+            }
+        }
+
+        return result ?? self.record_outcome(FixOutcome.Deferred, context.number, current, "FIX_ERROR", "the attempt did not end in 60 stages", false, {})
+    }
+
+    // One stage of the open attempt; a failure goes through the policy.
+    step(settings: FixSettings, context: FixContext, number: number): FixMove {
+        var attempt = FixRecords.attempt(context.number, number)
+
+        if (attempt == null || attempt.ended_at != null) {
+            return {attempt: number, result: self.record_outcome(FixOutcome.Skipped, context.number, number, "", "attempt ${number} of issue #${context.number} is not open", false, {quiet: true})}
+        }
+
+        try {
+            return self.stage(settings, context, attempt)
+        } catch (e) {
+            return self.after_failure(settings, attempt, FixRules.classify("${e}"))
+        }
+    }
+
+    stage(settings: FixSettings, context: FixContext, attempt: any): FixMove -> match attempt.stage {
+        "reservation" -> self.at_reservation(settings, context, attempt)
+        "branch" -> self.at_branch(settings, context, attempt)
+        "ai" -> self.at_ai(settings, context, attempt)
+        "verification" -> self.at_verification(settings, context, attempt)
+        "candidate" -> self.at_candidate(settings, context, attempt)
+        "validation" -> self.at_validation(settings, context, attempt)
+        "publication" -> self.at_publication(settings, context, attempt)
+        "handoff" -> self.at_handoff(settings, context, attempt)
+        "closing" -> self.at_closing(settings, context, attempt)
+        _ -> self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Repeatable, "FIX_INTERRUPTED", "unknown stage ${attempt.stage}"))
+    }
+
+    // dracarys:in-progress before any edit.
+    at_reservation(settings: FixSettings, context: FixContext, attempt: any): FixMove {
+        GitHub.add_labels(settings.github, context.number, [FixRules.in_progress_label()])
+        self.record_stage(context.number, attempt.number, "branch", {})
+
+        return {attempt: attempt.number}
+    }
+
+    // The branch from the base, and the automation in the base's index.
+    at_branch(settings: FixSettings, context: FixContext, attempt: any): FixMove {
+        var automation = "${attempt.details?.automation ?? ""}"
+        var repo = self.work(settings, context.number)
+        var base = FixCopy.prepare(repo, settings.monorepo_url, settings.base_branch, attempt.branch)
+        var location = AutomationContract.locate(FixCopy.index(repo, base), automation, base)
+
+        if (!location.ok) {
+            return self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Final, location.code, location.message))
+        }
+
+        var manifest = FixCopy.read_json(repo, base, location.manifest)
+        var problems = AutomationContract.manifest_problems(automation, manifest)
+        var path = if (problems.is_empty()) location.profiles.get(manifest.profile, null) else null
+        var profile = if (path == null) null else FixCopy.read_json(repo, base, path)
+
+        if (!problems.is_empty() || profile == null || !AutomationContract.profile_problems(profile).is_empty()) {
+            return self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Final, "INVALID_MANIFEST", "the manifest or the profile of ${automation} is not valid at ${base}: ${[...problems, ...(if (profile == null) ["profile not found"] else AutomationContract.profile_problems(profile))].join("; ")}"))
+        }
+
+        self.record_stage(context.number, attempt.number, "ai", {patch: {base_sha: base, folder: location.folder, project: manifest.project, profile_id: manifest.profile, build_tool: profile.build_tool}})
+
+        return {attempt: attempt.number}
+    }
+
+    // The AI changes the copy of the branch (its cwd).
+    at_ai(settings: FixSettings, context: FixContext, attempt: any): FixMove {
+        var details = attempt.details
+        var request = {
+            workdir: self.work(settings, context.number).dir,
+            output_dir: fs.join(FixPaths.attempt(settings.data_dir, context.number, attempt.number), "ai"),
+            issue: {number: context.number, title: context.title, body: context.body, automation_id: details.automation, automation_path: details.folder}
+        }
+        var result = Ai.fix(settings.ai, request)
+
+        if (!result.ok) {
+            var failure = FixRules.of_ai(result)
+
+            FixLog.ai_finished(context.number, attempt.number, false, failure.code, failure.message)
+
+            return self.after_failure(settings, attempt, failure)
+        }
+
+        FixLog.ai_finished(context.number, attempt.number, true, "", "${result?.summary ?? ""}")
+        self.record_stage(context.number, attempt.number, "verification", {patch: {ai_summary: result.summary}})
+
+        return {attempt: attempt.number}
+    }
+
+    // Something changed, only in the automation folder, and the build passes.
+    at_verification(settings: FixSettings, context: FixContext, attempt: any): FixMove {
+        var details = attempt.details
+        var repo = self.work(settings, context.number)
+        var paths = Git.stage_all(repo)
+
+        if (paths.is_empty()) {
+            return self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Final, "FIX_NO_CHANGE", "the AI did not change the working copy"))
+        }
+
+        var outside = FixRules.outside(paths, details.folder)
+
+        if (!outside.is_empty()) {
+            return self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Final, "FIX_OUTSIDE_AUTOMATION", "the AI changed files outside ${details.folder}: ${outside[..10].join(", ")}"))
+        }
+
+        var out = fs.join(FixPaths.attempt(settings.data_dir, context.number, attempt.number), "build")
+        var build = FixBuild.build(settings.dotnet, settings.platform, details.build_tool, fs.join(repo.dir, details.folder), details.project, out, settings.attempt_timeout)
+
+        if (build.status == "failed") {
+            return self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Final, "BUILD_FAILED", build.summary))
+        }
+
+        self.record_stage(context.number, attempt.number, "candidate", {patch: {build: build}})
+
+        return {attempt: attempt.number}
+    }
+
+    // The local commit and the candidate file.
+    at_candidate(settings: FixSettings, context: FixContext, attempt: any): FixMove {
+        var details = attempt.details
+        var number = context.number
+        var row = FixRecords.candidate(number, attempt.number)
+
+        if (row == null) {
+            var repo = self.work(settings, number)
+            var head = Git.sha(repo, "HEAD")
+            var sha = if (head == details.base_sha) Git.commit_staged(repo, "Gendry", "gendry@dracarys.localhost", FixRules.commit_message(number, details.automation, details?.ai_summary ?? "")) else head
+            var placed = FixCopy.publish_candidate(FixPaths.candidates(settings.data_dir), FixRules.candidate_id(number, attempt.number), settings.instance, repo, sha)
+
+            row = {id: placed.id, issue_number: number, attempt: attempt.number, automation_id: details.automation, profile_id: details.profile_id, branch: attempt.branch, commit_sha: sha, file: placed.file, created_at: Clock.now_utc()}
+            FixRecords.add_candidate(row)
+            FixLog.candidate(number, attempt.number, row.id, sha)
+        }
+
+        self.record_stage(number, attempt.number, "validation", {patch: {candidate_id: row.id, round: details?.round ?? 1}})
+
+        return {attempt: attempt.number}
+    }
+
+    // The validation of the candidate by Drogon, through the API.
+    at_validation(settings: FixSettings, context: FixContext, attempt: any): FixMove {
+        var number = context.number
+        var candidate = FixRecords.candidate(number, attempt.number)
+        var key = FixRules.validation_key(candidate.id, attempt.details?.round ?? 1)
+
+        FixRecords.request_validation(key, candidate.id, Clock.now_utc())
+
+        var row = FixRecords.validation(key)
+        var execution = "${row?.execution_id ?? ""}"
+
+        if (execution.is_empty()) {
+            var body = {automation_id: candidate.automation_id, issue_number: number, candidate_version_id: candidate.id, profile_id: candidate.profile_id, parameters: FixRules.parameters(context.body)}
+
+            execution = FixApi.request_validation(settings.api_url, key, body)
+            FixRecords.started_validation(key, execution, Clock.now_utc())
+            FixRecords.note(number, attempt.number, {execution_id: execution}, Clock.now_utc())
+            FixLog.validation_requested(number, attempt.number, candidate.id, execution)
+        }
+
+        return self.poll_validation(settings, attempt, key, execution, row.requested_at)
+    }
+
+    // Follows the execution until it ends, the deadline passes or the pass's
+    // wait is over.
+    poll_validation(settings: FixSettings, attempt: any, key: string, execution: string, requested_at: string): FixMove {
+        var number = attempt.issue_number
+        var candidate = "${attempt.details?.candidate_id ?? ""}"
+        var started = Clock.now_utc()
+        var limit = Config.to_seconds(settings.attempt_timeout)
+        var move = null
+
+        while (move == null) {
+            var view = FixApi.execution(settings.api_url, execution)
+            var status = "${view?.status ?? ""}"
+            var now = Clock.now_utc()
+
+            if (["pending", "running", "succeeded", "failed"].contains(status)) {
+                FixRecords.update_validation(key, status, view?.result, now)
+            }
+
+            if (status == "succeeded") {
+                FixLog.validation_finished(number, attempt.number, candidate, execution, "succeeded", "")
+                self.record_stage(number, attempt.number, "publication", {patch: {validation_summary: "${view?.result?.summary ?? ""}"}})
+                move = {attempt: attempt.number}
+            } else if (status == "failed") {
+                FixLog.validation_finished(number, attempt.number, candidate, execution, "failed", "${view?.result?.failure?.code ?? ""}")
+                move = self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Final, "VALIDATION_FAILED", "execution ${execution} failed: ${view?.result?.failure?.code ?? ""}: ${view?.result?.failure?.message ?? view?.result?.summary ?? ""}"))
+            } else if (time.diff(now, requested_at) >= limit) {
+                FixLog.validation_finished(number, attempt.number, candidate, execution, "timeout", "VALIDATION_TIMEOUT")
+                move = self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Repeatable, "VALIDATION_TIMEOUT", "execution ${execution} is still ${status} after ${settings.attempt_timeout}"))
+            } else if (settings.validation_wait >= 0 && time.diff(now, started) >= settings.validation_wait) {
+                move = {attempt: attempt.number, result: self.record_outcome(FixOutcome.Waiting, number, attempt.number, "", "validation ${execution} is ${status}", false, {})}
+            } else {
+                time.sleep(2s)
+            }
+        }
+
+        return move
+    }
+
+    // Ownership, push, ownership again, then the request of the pull request.
+    at_publication(settings: FixSettings, context: FixContext, attempt: any): FixMove {
+        var number = context.number
+        var details = attempt.details
+        var control = self.issue_control(settings, number)
+        var ref = FixRules.reservation_ref(number)
+
+        if (Reservations.renew(control, ref, settings.instance, Clock.now_utc()).outcome == ReservationOutcome.Lost) {
+            return self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Lost, "RESERVATION_LOST", "the reservation of issue #${number} was lost before the push"))
+        }
+
+        var candidate = FixRecords.candidate(number, attempt.number)
+        var repo = self.work(settings, number)
+        var head = "refs/heads/${attempt.branch}"
+        var remote = Git.remote_ref(repo, head)
+
+        if (remote != candidate.commit_sha) {
+            var pushed = Git.push(repo, "${candidate.commit_sha}:${head}", {lease: "${head}:${remote}"})
+
+            if (!pushed.accepted) {
+                fail("GIT_TRANSIENT: git push of ${attempt.branch} was rejected: ${pushed.reason}")
+            }
+
+            FixLog.pushed(number, attempt.number, attempt.branch, candidate.commit_sha)
+        }
+
+        if (Reservations.renew(control, ref, settings.instance, Clock.now_utc()).outcome == ReservationOutcome.Lost) {
+            return self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Lost, "RESERVATION_LOST", "the reservation of issue #${number} was lost after the push"))
+        }
+
+        var id = "${details?.notification_id ?? ""}"
+        var now = Clock.now_utc()
+
+        if (id.is_empty()) {
+            id = uuid.v7()
+            FixRecords.note(number, attempt.number, {notification_id: id}, now)
+        }
+
+        var execution = "${details?.execution_id ?? ""}"
+        var summary = "${details?.validation_summary ?? ""}"
+        var description = FixRules.description(number, context.data, "${details?.ai_summary ?? ""}", candidate.id, candidate.profile_id, execution, summary)
+        var checks = FixRules.checks(details?.build, candidate.profile_id, execution, summary)
+
+        var recorded = Deliveries.find(id) != null
+
+        FixRecords.add_handoff(id, number, candidate.id, attempt.branch, settings.base_branch, candidate.commit_sha, now)
+        Deliveries.record_as(id, "OpenPullRequest", FixRules.payload(settings.monorepo, number, attempt.branch, settings.base_branch, candidate.commit_sha, description, checks), now)
+
+        if (!recorded) {
+            FixLog.delivery_recorded(id, number, attempt.number)
+        }
+
+        self.record_stage(number, attempt.number, "handoff", {})
+
+        return {attempt: attempt.number}
+    }
+
+    // Sends and follows the delivery until the Raven answers or the pass's wait
+    // is over.
+    at_handoff(settings: FixSettings, context: FixContext, attempt: any): FixMove {
+        var id = "${attempt.details?.notification_id ?? ""}"
+        var started = Clock.now_utc()
+        var move = null
+
+        if (id.is_empty() || Deliveries.find(id) == null) {
+            self.record_stage(context.number, attempt.number, "publication", {})
+
+            return {attempt: attempt.number}
+        }
+
+        while (move == null) {
+            var row = Deliveries.find(id)
+            var now = Clock.now_utc()
+
+            if (Deliveries.is_due(row, now)) {
+                var previous = "${row?.error ?? ""}"
+                var sent = Deliveries.process_one(settings.raven, row, now)
+
+                FixLog.delivery_changed(sent, previous, context.number)
+                row = Deliveries.find(id)
+            }
+
+            var answer = FixRules.answer(row)
+
+            if (answer != FixAnswer.Waiting) {
+                move = self.apply(settings, attempt, row, answer)
+            } else if (time.diff(Clock.now_utc(), started) >= settings.answer_wait) {
+                move = {attempt: attempt.number, result: self.record_outcome(FixOutcome.Waiting, context.number, attempt.number, "", "the Raven has not answered notification ${id}: ${row?.error ?? row.status}", false, {})}
+            } else {
+                time.sleep(1s)
+            }
+        }
+
+        return move
+    }
+
+    // The Raven's answer: opened ends the attempt in review; revalidate opens a
+    // new round of validation; anything else fails the fix.
+    apply(settings: FixSettings, attempt: any, row: any, answer: FixAnswer): FixMove {
+        var number = attempt.issue_number
+        var id = row.notification_id
+        var now = Clock.now_utc()
+
+        if (answer == FixAnswer.Opened) {
+            FixRecords.answer_handoff(id, "opened", row.response.number, row.response.url, now)
+            FixRecords.note(number, attempt.number, {pr_number: row.response.number, pr_url: row.response.url}, now)
+            self.record_stage(number, attempt.number, "closing", {closing: "in_review"})
+
+            return {attempt: attempt.number}
+        }
+
+        if (answer == FixAnswer.Revalidate) {
+            var round = (attempt.details?.round ?? 1) + 1
+
+            FixRecords.answer_handoff(id, "revalidate", null, null, now)
+
+            if (round > FixRules.max_rounds()) {
+                return self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Final, "REVALIDATE_LIMIT", "the Raven asked for ${FixRules.max_rounds()} validations of the branch ${attempt.branch}"))
+            }
+
+            self.record_stage(number, attempt.number, "validation", {patch: {round: round, execution_id: null, validation_summary: null, notification_id: null}})
+
+            return {attempt: attempt.number}
+        }
+
+        return self.after_failure(settings, attempt, FixRules.failure(FixFailureKind.Final, "HANDOFF_REFUSED", FixRules.refusal(row)))
+    }
+
+    // The decided end of the attempt (see the header).
+    at_closing(settings: FixSettings, context: FixContext, attempt: any): FixMove {
+        var mode = "${attempt.details?.closing ?? "fix_failed"}"
+        var result = if (mode == "in_review") self.close_in_review(settings, attempt) else if (mode == "release") self.close_released(settings, attempt) else self.close_failed(settings, attempt)
+
+        return {attempt: attempt.number, result: result}
+    }
+
+    close_in_review(settings: FixSettings, attempt: any): FixResult {
+        var number = attempt.issue_number
+        var pr = attempt.details.pr_number
+        var marked = Reservations.mark_in_review(self.issue_control(settings, number), FixRules.reservation_ref(number), settings.instance, pr, Clock.now_utc())
+
+        if (marked.outcome == ReservationOutcome.Lost) {
+            return self.abandon(number, attempt.number, FixRules.failure(FixFailureKind.Lost, "RESERVATION_LOST", "the reservation of issue #${number} was lost before the review"))
+        }
+
+        self.label(settings, number, FixRules.in_review_label())
+        self.unlabel(settings, number, FixRules.in_progress_label())
+
+        var now = Clock.now_utc()
+
+        self.record_stage(number, attempt.number, "", {outcome: "handed_off"})
+        FixRecords.set_state(number, "in_review", now)
+
+        return self.record_outcome(FixOutcome.InReview, number, attempt.number, "", "pull request #${pr}: ${attempt.details?.pr_url ?? ""}", false, {pr_number: pr})
+    }
+
+    close_failed(settings: FixSettings, attempt: any): FixResult {
+        var number = attempt.issue_number
+        var code = "${attempt?.failure_code ?? ""}"
+        var message = "${attempt?.message ?? ""}"
+        var comment = FixRules.failed_comment(code, message, settings.instance, attempt.number, FixRecords.used(number))
+
+        self.comment_once(settings, number, FixRules.failed_marker(settings.instance, attempt.number), comment)
+        self.label(settings, number, FixRules.fix_failed_label())
+        self.unlabel(settings, number, FixRules.in_progress_label())
+        Reservations.release(self.issue_control(settings, number), FixRules.reservation_ref(number), settings.instance)
+
+        var now = Clock.now_utc()
+
+        self.record_stage(number, attempt.number, "", {outcome: "failed", patch: {fix_failed: true}})
+        FixRecords.set_state(number, "failed", now)
+
+        return self.record_outcome(FixOutcome.FixFailed, number, attempt.number, code, message, false, {})
+    }
+
+    close_released(settings: FixSettings, attempt: any): FixResult {
+        var number = attempt.issue_number
+
+        self.unlabel(settings, number, FixRules.in_progress_label())
+        Reservations.release(self.issue_control(settings, number), FixRules.reservation_ref(number), settings.instance)
+
+        var now = Clock.now_utc()
+
+        self.record_stage(number, attempt.number, "", {outcome: "failed"})
+        FixRecords.set_state(number, "new", now)
+
+        return self.record_outcome(FixOutcome.Released, number, attempt.number, "${attempt?.failure_code ?? ""}", "${attempt?.message ?? ""}", true, {})
+    }
+
+    // --- Failure policy (F08-T05) -------------------------------------------------
+
+    after_failure(settings: FixSettings, attempt: any, failure: FixFailure): FixMove {
+        var number = attempt.issue_number
+        var action = self.policy(settings, attempt, failure)
+
+        FixLog.failure(number, attempt.number, attempt.stage, "${failure.kind}", "${action}", failure.code, failure.message)
+
+        if (action == FixAction.Abandon) {
+            return {attempt: attempt.number, result: self.abandon(number, attempt.number, failure)}
+        }
+
+        if (attempt.stage == "closing") {
+            return {attempt: attempt.number, result: self.defer(attempt, failure, action == FixAction.Halt)}
+        }
+
+        if (action == FixAction.Release) {
+            self.record_stage(number, attempt.number, "closing", {closing: "release", code: failure.code, message: failure.message})
+
+            return {attempt: attempt.number}
+        }
+
+        if (action == FixAction.FixFailed) {
+            self.record_stage(number, attempt.number, "closing", {closing: "fix_failed", code: failure.code, message: failure.message})
+
+            return {attempt: attempt.number}
+        }
+
+        if (action == FixAction.NextAttempt) {
+            var next = FixRecords.next_number(number)
+
+            self.record_stage(number, attempt.number, "", {outcome: if (failure.code == "FIX_INTERRUPTED") "interrupted" else "failed", code: failure.code, message: failure.message})
+            self.record_stage(number, next, "reservation", {instance: settings.instance, branch: attempt.branch, provider: settings.ai.provider, patch: {automation: attempt.details?.automation}})
+
+            return {attempt: next}
+        }
+
+        return {attempt: attempt.number, result: self.defer(attempt, failure, action == FixAction.Halt)}
+    }
+
+    // The action of the failure: Lost abandons; in the closing stage the end
+    // is already decided, so the failure only defers it (Halt stops the
+    // instance); elsewhere, FixRules.action.
+    policy(settings: FixSettings, attempt: any, failure: FixFailure): FixAction {
+        if (failure.kind == FixFailureKind.Lost) {
+            return FixAction.Abandon
+        }
+
+        if (attempt.stage == "closing") {
+            return if (failure.kind == FixFailureKind.Halt) FixAction.Halt else FixAction.Defer
+        }
+
+        return FixRules.action(failure.kind, FixRecords.used(attempt.issue_number), settings.max_attempts)
+    }
+
+    // The attempt stays open in its stage, with the failure in last_error.
+    defer(attempt: any, failure: FixFailure, stop: bool): FixResult {
+        var now = Clock.now_utc()
+
+        FixRecords.note(attempt.issue_number, attempt.number, {last_error: {code: failure.code, message: failure.message, at: now}}, now)
+
+        return self.record_outcome(FixOutcome.Deferred, attempt.issue_number, attempt.number, failure.code, failure.message, stop, {})
+    }
+
+    // The reservation is another instance's: the attempt ends, and labels and
+    // comments are left alone. A request for the pull request still pending
+    // is cancelled, never to be sent (F08-CA10): only the owner of the
+    // reservation asks for it.
+    abandon(number: number, attempt: number, failure: FixFailure): FixResult {
+        var now = Clock.now_utc()
+
+        for (var id in FixRecords.pending_handoffs(number)) {
+            if (Deliveries.cancel(id, "${failure.code}: ${failure.message}", now)) {
+                FixLog.delivery_cancelled(number, attempt, id, failure.code)
+            }
+        }
+
+        self.record_stage(number, attempt, "", {outcome: "interrupted", code: "RESERVATION_LOST", message: failure.message})
+        FixRecords.set_state(number, "new", now)
+
+        return self.record_outcome(FixOutcome.Lost, number, attempt, "RESERVATION_LOST", failure.message, false, {})
+    }
+
+    // A failure outside an attempt: deferred (Halt also stops the instance),
+    // or skipped when it is final (reason failed).
+    problem(number: number, attempt: number, failure: FixFailure): FixResult {
+        if (failure.kind == FixFailureKind.Transient || failure.kind == FixFailureKind.Halt) {
+            return self.record_outcome(FixOutcome.Deferred, number, attempt, failure.code, failure.message, failure.kind == FixFailureKind.Halt, {})
+        }
+
+        return self.record_outcome(FixOutcome.Skipped, number, attempt, failure.code, failure.message, false, {reason: "failed"})
+    }
+
+    // --- GitHub actions of the closing stage ----------------------------------------
+
+    label(settings: FixSettings, number: number, label: string): bool {
+        try {
+            GitHub.add_labels(settings.github, number, [label])
+        } catch (e) {
+            self.tolerate("${e}")
+        }
+
+        return true
+    }
+
+    unlabel(settings: FixSettings, number: number, label: string): bool {
+        try {
+            GitHub.remove_label(settings.github, number, label)
+        } catch (e) {
+            self.tolerate("${e}")
+        }
+
+        return true
+    }
+
+    // Comments unless a comment of the issue already has the marker.
+    comment_once(settings: FixSettings, number: number, marker: string, body: string): bool {
+        try {
+            var bodies = GitHub.comments(settings.github, number).map((comment) -> comment.body)
+
+            if (!FixRules.has_marker(bodies, marker)) {
+                GitHub.comment(settings.github, number, body)
+            }
+        } catch (e) {
+            self.tolerate("${e}")
+        }
+
+        return true
+    }
+
+    // A final refusal of GitHub skips the action; any other failure goes on,
+    // and the closing stage is deferred.
+    tolerate(message: string): bool {
+        if (FixRules.classify(message).kind != FixFailureKind.Final) {
+            fail(message)
+        }
+
+        log.warn("closing: GitHub refused an action, skipped:", Shell.summary(message))
+
+        return true
+    }
+
+    // --- Helpers -------------------------------------------------------------------
+
+    context(issue: GitHubIssue): FixContext -> {number: issue.number, title: issue.title, body: issue.body, data: FailureData.parse(issue.body)}
+
+    work(settings: FixSettings, number: number): Repository -> {dir: FixPaths.work(settings.data_dir, number), credential: settings.github.credential, timeout: settings.attempt_timeout}
+
+    issue_control(settings: FixSettings, number: number): Repository -> FixCopy.control(FixPaths.issue_control(settings.data_dir, number), settings.monorepo_url, settings.github.credential)
+
+    // --- The two records of the flow ---------------------------------------------
+    //
+    // Every change of an attempt goes through record_stage, and every end of a
+    // pass (a decision over the issue or a failure) through record_outcome, so
+    // structured events of the flow, if Phase 12 is resumed, would have one
+    // place each.
+
+    // The one write of an attempt's stage: started (stage reservation, with
+    // instance, branch and provider), moved to a stage with the keys it adds to
+    // details, sent to closing (closing: the end, with its cause; reopen: an
+    // attempt already ended), or ended (outcome, with stage "": the attempt keeps
+    // the stage it reached). Returns whether the attempt changed.
+    record_stage(number: number, attempt: number, stage: string, change: FixStageChange): bool {
+        var now = Clock.now_utc()
+        var patch = change?.patch ?? {}
+        var code = change?.code ?? ""
+        var message = change?.message ?? ""
+        var reserved = change?.reserved ?? ""
+        var outcome = change?.outcome ?? ""
+        var changed = false
+
+        if (!outcome.is_empty()) {
+            changed = FixRecords.close(number, attempt, outcome, code, message, patch, now)
+        } else if (stage == "reservation") {
+            changed = FixRecords.start_attempt(number, attempt, change?.instance ?? "", change?.branch ?? "", change?.provider ?? "", patch, now)
+        } else if (stage == "closing" && (change?.reopen ?? false)) {
+            changed = FixRecords.reopen(number, attempt, change?.closing ?? "fix_failed", now)
+        } else if (stage == "closing") {
+            changed = FixRecords.to_closing(number, attempt, change?.closing ?? "fix_failed", code, message, now)
+        } else {
+            changed = FixRecords.move(number, attempt, stage, patch, now)
+        }
+
+        if (!changed) {
+            return false
+        }
+
+        if (!outcome.is_empty()) {
+            FixLog.ended(number, attempt, outcome, if (code.is_empty()) "${FixRecords.attempt(number, attempt)?.failure_code ?? ""}" else code)
+        } else if (stage == "reservation") {
+            FixLog.started(number, attempt, reserved, "${patch?.automation ?? ""}", change?.branch ?? "")
+        } else {
+            FixLog.stage(number, attempt, stage, self.stage_note(stage, change))
+        }
+
+        return true
+    }
+
+    // The note of a stage's log line: the end that closing applies, and the
+    // reservation of an attempt reopened by a claim.
+    stage_note(stage: string, change: FixStageChange): string {
+        var closing = if (stage == "closing") "${change?.closing ?? ""}" else ""
+        var reserved = "${change?.reserved ?? ""}"
+
+        return [closing, if (reserved.is_empty()) "" else "reservation ${reserved}"].filter((part) -> !part.is_empty()).join(", ")
+    }
+
+    // The end of a pass over the issue, with the facts its log line needs.
+    record_outcome(outcome: FixOutcome, number: number, attempt: number, code: string, message: string, stop: bool, facts: FixFacts): FixResult {
+        FixLog.outcome("${outcome}", number, attempt, code, message, stop, facts)
+
+        return {outcome: outcome, issue_number: number, attempt: attempt, code: code, message: message, stop: stop}
+    }
+}

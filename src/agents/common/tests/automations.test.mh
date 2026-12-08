@@ -3,9 +3,37 @@
 // Drogon's catalog, read from a commit of a local copy and recorded in Drogon's
 // test database.
 import {Monorepo, AutomationContract, Catalog} from "../automations.mh"
+import {Git} from "../git.mh"
+import {Shell} from "../shell.mh"
 import {Sqlite} from "../db.mh"
 import {TestSupport} from "../../tests/support.mh"
 import {DrogonSupport} from "../../tests/drogon-support.mh"
+
+// The copies whose .git is not their own live inside an OUTER repository of
+// the test (never the project's), in .mhl/test-tmp/automations-own. The outer
+// repository has refs/dracarys/available, so a read that climbed to it would
+// return its commit instead of null.
+tool CopyCase {
+    // git with an identity and without signing or hooks, under Git's guard.
+    git(args: string[], cwd: string): string -> Shell.must_run(["git", "-c", "user.name=dracarys-test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], Git.shell_options({dir: cwd}, cwd)).stdout.trim()
+
+    // A repository with one empty commit, created in parent/name. Returns its path.
+    repository(parent: string, name: string): string {
+        self.git(["init", "--quiet", "-b", "main", name], parent)
+        self.git(["commit", "--quiet", "--allow-empty", "-m", name], fs.join(parent, name))
+
+        return fs.join(parent, name)
+    }
+
+    link(target: string, path: string): bool {
+        Shell.must_run(["ln", "-s", target, path], {timeout: "10s"})
+
+        return true
+    }
+
+    // What a read could change in the outer repository: its config, refs and HEAD.
+    snapshot(outer: string): any -> {config: fs.read(fs.join(outer, ".git", "config")), refs: self.git(["for-each-ref", "--format=%(refname) %(objectname)"], outer), head: self.git(["rev-parse", "HEAD"], outer)}
+}
 
 tool CatalogCase {
     manifest(): any -> json.parse(DrogonSupport.manifest("extract-orders", "linux-dotnet8-x64"))
@@ -47,6 +75,90 @@ test automations {
         are_equal(Monorepo.available_ref(), "refs/dracarys/available")
 
         TestSupport.discard("automations-copy")
+    }
+
+    describe a_copy_whose_git_directory_is_not_its_own_is_corrupt_and_never_read {
+        var root = TestSupport.temp_dir("automations-own")
+        var outer = CopyCase.repository(root, "outer")
+
+        CopyCase.git(["config", "remote.origin.url", "https://outer.invalid/outer.git"], outer)
+        CopyCase.git(["update-ref", Monorepo.available_ref(), CopyCase.git(["rev-parse", "HEAD"], outer)], outer)
+
+        var before = CopyCase.snapshot(outer)
+        var copy = CopyCase.repository(outer, "monorepo")
+
+        are_equal(Monorepo.copy_state(copy), "valid")
+        is_null(Monorepo.available_version(copy))
+
+        // HEAD missing: without the guard, git would take the outer repository.
+        fs.delete(fs.join(copy, ".git", "HEAD"))
+
+        are_equal(Monorepo.copy_state(copy), "corrupt")
+        is_null(Monorepo.available_version(copy))
+
+        // An empty .git directory.
+        var empty = fs.join(outer, "empty")
+
+        dir.create(fs.join(empty, ".git"))
+        are_equal(Monorepo.copy_state(empty), "corrupt")
+
+        // A .git file and a .git link that point to the outer git directory.
+        var pointer = fs.join(outer, "pointer")
+        var linked = fs.join(root, "linked")
+
+        dir.create(pointer)
+        fs.write(fs.join(pointer, ".git"), "gitdir: ${fs.join(outer, ".git")}\n")
+        dir.create(linked)
+        CopyCase.link(fs.join(outer, ".git"), fs.join(linked, ".git"))
+
+        are_equal(Monorepo.copy_state(pointer), "corrupt")
+        is_null(Monorepo.available_version(pointer))
+        are_equal(Monorepo.copy_state(linked), "corrupt")
+        is_null(Monorepo.available_version(linked))
+
+        // The broken copy reached through a link of its own: the ceiling stays
+        // at the parent of the link and git finds the outer repository, which
+        // the rule refuses (the copy is not the top of that work tree).
+        var alias = fs.join(root, "alias")
+
+        CopyCase.link(copy, alias)
+        are_equal(Monorepo.copy_state(alias), "corrupt")
+        is_null(Monorepo.available_version(alias))
+
+        // A healthy copy reached through a link stays valid.
+        var real = CopyCase.repository(root, "real")
+        var real_alias = fs.join(root, "real-alias")
+
+        CopyCase.link(real, real_alias)
+        are_equal(Monorepo.copy_state(real_alias), "valid")
+
+        are_equal(CopyCase.snapshot(outer), before)
+
+        TestSupport.discard("automations-own")
+    }
+
+    describe the_state_of_a_copy_comes_from_git_and_fails_when_git_cannot_run {
+        var top = "\n/data/monorepo\n/data/monorepo/.git\n"
+
+        is_true(Monorepo.is_own_repository(top))
+        is_true(Monorepo.is_own_repository("\nC:/data/monorepo\nC:/data/monorepo/.git\n"))
+        is_false(Monorepo.is_own_repository("monorepo/\n/data\n/data/.git\n"))
+        is_false(Monorepo.is_own_repository("\n/data/monorepo\n/data/outer/.git\n"))
+        is_false(Monorepo.is_own_repository("\n\n/.git\n"))
+        is_false(Monorepo.is_own_repository(""))
+
+        are_equal(Monorepo.repository_state({stdout: top, stderr: "", exit_code: 0, failure: ""}), "valid")
+        are_equal(Monorepo.repository_state({stdout: "", stderr: "fatal: not a git repository (or any of the parent directories): .git", exit_code: 128, failure: ""}), "corrupt")
+
+        var message = ""
+
+        try {
+            Monorepo.repository_state({stdout: "", stderr: "timeout of 60s exceeded", exit_code: -1, failure: "TIMEOUT"})
+        } catch (e) {
+            message = "${e}"
+        }
+
+        are_equal(message, "GIT_TRANSIENT: git rev-parse failed (timeout of 60s exceeded)")
     }
 
     describe a_manifest_of_the_contract_has_no_problem {

@@ -22,6 +22,24 @@ test gendry_schema {
         are_equal(Schemas.divergent_rejections(cases), [])
     }
 
+    describe issue_keeps_the_body_version_of_insufficient_data {
+        Schemas.recreate(Agent.Gendry)
+
+        var issue = {number: 44, state: "insufficient_data", problem: "AUTOMATION_ID_MISSING", body_version: "4b825dc642cb6eb9a060e54bf8d69288fbee4904", read_at: "2026-12-07T10:00:00Z", updated_at: "2026-12-07T10:00:00Z"}
+
+        are_equal(Schemas.insert("issue", issue), 1)
+        are_equal(Sqlite.query("SELECT state, problem, body_version FROM issue")[0], {state: "insufficient_data", problem: "AUTOMATION_ID_MISSING", body_version: "4b825dc642cb6eb9a060e54bf8d69288fbee4904"})
+    }
+
+    describe fix_attempt_reaches_the_closing_stage {
+        Schemas.recreate(Agent.Gendry)
+
+        var attempt = {issue_number: 42, number: 1, instance: "gendry-a", stage: "closing", details: {closing: "fix_failed"}, started_at: "2026-12-07T10:00:00Z", updated_at: "2026-12-07T10:00:00Z"}
+
+        are_equal(Schemas.insert("fix_attempt", attempt), 1)
+        are_equal(Sqlite.query("SELECT stage, json_extract(details, '$.closing') AS closing FROM fix_attempt")[0], {stage: "closing", closing: "fix_failed"})
+    }
+
     describe fix_attempt_open_and_closed {
         Schemas.recreate(Agent.Gendry)
 
