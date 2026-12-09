@@ -1,0 +1,11 @@
+/// Criterion 6: the url read with sensitive: false and PROBE_URL unset or blank.
+extension a2a Plain {
+    url: env("PROBE_URL", sensitive: false)
+}
+
+workflow UrlBlank {
+    step Calls {
+        var r = Plain.send(skill: "Wait", wait: false, on_error: "result")
+        log("6 not refused: kind=${r.kind} reason=${r?.reason} message=${r?.message}")
+    }
+}

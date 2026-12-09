@@ -39,6 +39,8 @@ O mesmo formato serve de base para levar os eventos a uma ferramenta externa dep
 
   O MHL não tem `rename` e não exporta OpenTelemetry. Tem `os.pid()` (sonda F12-T01), e o `mhl serve a2a` 3.2.0 descarta o `log()` das skills; o 3.3.1 passou a escrevê-lo no stdout do servidor ([solicitação 10](../../doc/solicitacoes-mhl/resolvidas/saida-das-skills-servidas.md)).
 
+  **Nota de 2026-12-09 (MHL 3.5.1, adotado).** Desde o MHL 3.4.0, o runtime registra spans de execução, step, chamada de agente, `cmd`/`git`/`http` e extensão, e os entrega à extensão que `MHL_TELEMETRY` nomeia. O pacote oficial `mhl.otel` exporta esses spans por OTLP. Os spans não levam valores de argumento, então não carregam as chaves de correlação do caso. Isso entra na revisão das decisões D1 e D6 quando a fase for retomada ([verificação do MHL 3.5.1](../../doc/investigacao-mhl-3.md#verificação-do-mhl-351-e-do-mhla2a-120-solicitação-9)).
+
 ## Decisões (registradas, a revisar)
 Aprovadas em 2026-12-07 e devolvidas à proposta no mesmo dia, junto com a fase. Ficam como ponto de partida da revisão.
 

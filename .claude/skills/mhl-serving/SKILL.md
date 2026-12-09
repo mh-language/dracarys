@@ -1,6 +1,6 @@
 ---
 name: mhl-serving
-description: Expose mhl workflows to other agents with mhl serve. Use for MCP tools, A2A skills, the mhl_run_* async tools, input and output contracts for callers, human-in-the-loop resume, --token and --state-dir hardening, and mhl pack.
+description: Expose mhl workflows to other agents with mhl serve. Use for MCP tools, A2A skills, the mhl_run_* async tools, input and output contracts for callers, human-in-the-loop resume, --token and --state-dir hardening, OpenTelemetry tracing, and mhl pack.
 ---
 
 # mhl serving
@@ -75,6 +75,12 @@ Then shape the surface:
 | `mhl serve mcp --http [--addr h:p] <dir>` | Streamable HTTP at `/mcp`, default `127.0.0.1:8711`; also `/healthz`, `/readyz`, `/metrics` |
 | `mhl serve a2a [--addr h:p] <dir>` | A2A at `/.well-known/agent-card.json`, default `127.0.0.1:8710` |
 
+A served workflow's `log()` and `log.*` lines reach the server's own output, redacted as
+under `mhl run`, along with its `session:`/`step:` lines. `serve a2a` writes them to
+stdout, each prefixed with the skill and the A2A task id: `[Echo task=858a…] via-log one`.
+`serve mcp` writes them to stderr, without a prefix; over HTTP, `mhl_run_logs` also returns
+an async run's lines.
+
 Smoke-test a directory without any client:
 
 ```sh
@@ -134,9 +140,27 @@ Before binding beyond loopback:
 - Set `--max-concurrent-runs` and `--drain-timeout`.
 - Every served workflow runs with the server's credentials and filesystem. Treat tool
   inputs as untrusted: argv arrays, `path_guard: "no_traversal"`, and no `os.*` in prompts.
+- To bound what agents and commands can reach, serve from an unprivileged container whose
+  only way out is an allowlist proxy. `deploy/container` in the mhl repository is a Compose
+  recipe for it: no root, read-only image and workflows, one writable `/work` volume.
+- To isolate one agent or command from the rest, give it `sandbox: { image: ... }`: a
+  container of its own per call. It needs Docker or Podman beside mhl, so it suits a host
+  or VM dedicated to mhl. Never mount the Docker socket into the server's container for it:
+  that socket is root on the host.
 
 For several replicas, use one `extension state` with the `cas` capability. A store without
 it needs `--single-replica`.
+
+## Tracing
+
+Set `MHL_TELEMETRY` to the id of an installed `telemetry` extension to record a span per run,
+step, agent call and attempt, `cmd`/`git`/`http` op and extension call. For OpenTelemetry,
+`mhl extension install mhl.otel`, then `MHL_TELEMETRY=mhl.otel` with
+`OTEL_EXPORTER_OTLP_ENDPOINT` (http/protobuf or grpc) and `OTEL_SERVICE_NAME`. Spans carry
+names and outcomes, never prompts, responses or arguments. A caller's `traceparent` header
+on `tools/call`, `run/start`, `run/resume` or A2A `message/send` makes the run its child.
+`cli/*` agents and `cmd.exec` get `TRACEPARENT`, so a traced tool nests under the step that
+called it.
 
 ## Sealed deployments
 

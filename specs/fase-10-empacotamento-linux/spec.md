@@ -34,7 +34,7 @@ IN-07, IN-08 e IN-03 na variante Linux on-premises, simulada localmente. EC2 Lin
     - o runtime ASP.NET Core 11;
     - o SDK de `DRACARYS_DOTNET_SDK_VERSION` e os runtimes de `DRACARYS_DOTNET_RUNTIMES`, por `dotnet-install.sh`;
     - git, `bsdtar` (`libarchive-tools`, a extração das versões), `coreutils` (o `timeout` do Drogon) e `tzdata` (os fusos do sistema que as automações .NET leem; o `mhl` tem a própria base de fusos);
-    - `mhl` 3.2.0 conferido por checksum, com `mhl version` igual a `mhl 3.2.0`;
+    - `mhl` 3.5.1 conferido por checksum, com `mhl version` igual a `mhl 3.5.1`;
     - o bundle de `src/deployment/extensions.pin.json` para a arquitetura da imagem, em `extensions/` ao lado do binário do `mhl` (F00-T08: `mhl extension list` mostra `bundled ok`);
     - um `.dockerignore` que exclui `.mhl/`, porque um lock de projeto sombrearia o bundle;
     - os CLIs Claude Code, Codex e Copilot;
@@ -57,7 +57,7 @@ IN-07, IN-08 e IN-03 na variante Linux on-premises, simulada localmente. EC2 Lin
   - a leitura e a escrita de cada agente habilitado no próprio banco;
   - o acesso às aplicações-alvo listadas em `DRACARYS_VERIFY_TARGETS`;
   - a sessão gráfica, quando exigida, o que é não aplicável no Linux;
-  - `mhl version` igual a 3.2.0.
+  - `mhl version` igual a 3.5.1.
 
   A saída é um relatório por item (ok ou falha, com o motivo) e o código de saída 1 quando há falha. (F10-E05)
 - [ ] **F10-T05** Escrever `package.mh`. Ele recebe a versão de `src/deployment/manifest.json` e:

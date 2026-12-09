@@ -1,0 +1,14 @@
+/// Criterion 5, by the letter: the url read without sensitive: false. It is
+/// still masked; the runtime chose the explicit mark (url.mh) over a rule by
+/// the package's sensitive properties.
+extension a2a Plain {
+    url: env("PROBE_URL")
+}
+
+workflow UrlNoMark {
+    step Calls {
+        var r = Plain.send(skill: "Wait", wait: false, on_error: "result")
+        log("5b error: ${r.message}")
+        log("5b later text: calling http://127.0.0.1:18853/ again")
+    }
+}

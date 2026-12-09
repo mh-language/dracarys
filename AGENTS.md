@@ -38,7 +38,7 @@ Registre o caso em "Bloqueios e decisões" do `progresso.md`. A limitação do M
   - Todo o resto do código próprio (agentes, workflows, instalação, operação e empacotamento): MHL, em `src/agents/`.
   - Dublês de teste que servem HTTP: C#, em `src/tests/`.
 - **Estrutura de `src/agents/<agente>/`.** A raiz guarda só as entradas, ou seja, o que `mhl run` ou `mhl serve` inicia, além do `schema.sql` e do `README.md`, que diz quem roda cada entrada. As tools ficam em `lib/` e os testes em `tests/`. O `common/` segue o mesmo padrão. Toda entrada nova entra no README do agente e no índice `src/agents/README.md`.
-- **MHL 3.2.0**, conferido por `mhl version`, com o `mhl.data.sqlite` 1.0.1 fixado em `src/deployment/extensions.pin.json`.
+- **MHL 3.5.1**, conferido por `mhl version`, com o `mhl.data.sqlite` 1.0.1 da `packages-v1.4.0` fixado em `src/deployment/extensions.pin.json`.
   - Um `.mh` está pronto quando `mhl lint` imprime `No problems found.` e `mhl test` sai com 0.
   - Antes de um `mhl run` real, rode `--dry-run`.
 - **Credenciais.** São lidas com `env(nome, sensitive: true)` no ponto de uso, dentro de uma `tool`. Ficam fora de `var`, `const`, `mem` e entradas de workflow, porque o checkpoint grava esses valores em claro. Também ficam fora de argv e de logs. Os processos filhos passam pelo `Shell`, que remove as credenciais do ambiente, salvo a que a chamada declara precisar.

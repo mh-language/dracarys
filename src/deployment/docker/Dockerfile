@@ -1,4 +1,4 @@
-# Dracarys image, first version (F05-T09, F05-E06): the HTTP API, the MHL 3.2.0
+# Dracarys image, first version (F05-T09, F05-E06): the HTTP API, the MHL 3.5.1
 # runtime with the bundled SQLite extension, the agents' sources and the .NET SDK
 # and runtimes that build and run the automations. Phase 10 (F10-T01) completes
 # it with the AI CLIs and /opt/dracarys/image-manifest.json.
@@ -35,7 +35,7 @@
 # Layout:
 #   /opt/dracarys/api      the published API (dotnet /opt/dracarys/api/Dracarys.Api.dll)
 #   /opt/dracarys/agents   the MHL project of src/agents, the working directory
-#   /opt/mhl/mhl           mhl 3.2.0, also on the PATH as /usr/local/bin/mhl
+#   /opt/mhl/mhl           mhl 3.5.1, also on the PATH as /usr/local/bin/mhl
 #   /opt/mhl/extensions    the bundle of src/deployment/extensions.pin.json, next
 #                          to the binary, so that it loads without
 #                          MHL_BUNDLED_EXTENSIONS
@@ -145,7 +145,7 @@ bsdtar -xf "$check/nested.tar" -C "$check/out"
 rm -rf "$check"
 EOF
 
-# mhl 3.2.0 from the v3.2.0 release of mh-language/mhl-core-runtime, checked
+# mhl 3.5.1 from the v3.5.1 release of mh-language/mhl-core-runtime, checked
 # against the sha256 of the release's checksums.txt, and the bundle of the
 # extensions pin for the image architecture (the pin carries the package sha256).
 # The archive has no folders, so its tar runs on the target platform.
@@ -154,10 +154,10 @@ ARG TARGETARCH
 COPY src/deployment/extensions.pin.json /tmp/extensions.pin.json
 RUN <<'EOF'
 set -eu
-version=3.2.0
+version=3.5.1
 case "$TARGETARCH" in
-  amd64) sha256=9af69b4081af36ee70aabd5cf0503147ba3388fd45b8f5a4f9ae7d77d25ff184 ;;
-  arm64) sha256=6554b715d61d1531cfb1447f731277f27343b43fa0be7a5b3d7e648cb4db4f84 ;;
+  amd64) sha256=b58848a774ebc5964326ab866398e8bac708b34f297e05d44bad3ee71e6dbf5a ;;
+  arm64) sha256=df53c00cd1591ebd554b301668dbd909676c36154a7f9f847eddfe8f26221111 ;;
   *) echo "mhl ${version}: no linux build for the architecture ${TARGETARCH}" >&2; exit 1 ;;
 esac
 archive="mhl-${version}-linux-${TARGETARCH}.tar.gz"
@@ -226,7 +226,7 @@ WORKDIR /opt/dracarys/agents
 RUN <<'EOF'
 set -eu
 mhl version
-mhl version | grep -qx 'mhl 3.2.0' || { echo "mhl is not 3.2.0" >&2; exit 1; }
+mhl version | grep -qx 'mhl 3.5.1' || { echo "mhl is not 3.5.1" >&2; exit 1; }
 mhl extension list
 mhl extension list | grep -Eq '^mhl\.data\.sqlite +1\.0\.1 +bundled +\[data\] ok$' || { echo "the bundled mhl.data.sqlite 1.0.1 is not ok" >&2; exit 1; }
 test ! -e /opt/dracarys/agents/.mhl || { echo "the build context carried src/agents/.mhl" >&2; exit 1; }

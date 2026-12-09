@@ -1,0 +1,11 @@
+{
+  "lockfile_version": 2,
+  "extensions": {
+    "mhl.a2a": {
+      "version": "1.2.0",
+      "sha256": "4b630ee8f32c20fe30e2c2d33e8a413330fd43da8db06b3960988e92441c1d91",
+      "package_sha256": "59b37054bac346e1b58cea2e2b676dfabe63ea86dadc078eb569fb70bb15d776",
+      "source": "https://github.com/mh-language/mhl-core-runtime/releases/download/packages-v1.4.0/mhl-a2a.tar.gz#sha256=1c696ff194a143f284048d2e1b5cdd697fe803e2197f6fb5b8f616439354f555"
+    }
+  }
+}

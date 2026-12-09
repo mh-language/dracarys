@@ -1,0 +1,15 @@
+/// Side finding: a timeout read without sensitive: false is masked, so its
+/// short value ("2s") becomes [REDACTED] wherever it appears.
+extension a2a Hang {
+    url: env("HANG_URL", sensitive: false)
+    timeout: env("PROBE_TIMEOUT")
+}
+
+workflow MaskProbe {
+    step NoWait {
+        var before = time.now()
+        var r = Hang.send(skill: "Wait", wait: false, on_error: "result")
+        log("mask: after ${time.diff(time.now(), before)}s kind=${r.kind} reason=${r?.reason}")
+        log("mask: the text 2s and the word 2seconds")
+    }
+}

@@ -1,6 +1,6 @@
 # Sonda do prazo das requisições do `mhl.a2a` 1.1.0
 
-Sustenta a [solicitação 9](../../../../doc/solicitacoes-mhl/timeout-do-cliente-a2a.md). O ambiente da rodada de 2026-12-07:
+Sustenta a [solicitação 9](../../../../doc/solicitacoes-mhl/resolvidas/timeout-do-cliente-a2a.md). O ambiente da rodada de 2026-12-07:
 - MHL 3.2.0 em macOS arm64;
 - `mhl.a2a` 1.1.0, da release `packages-v1.2.0`, instalado pela URL e com `--allow-unofficial`, porque o 3.2.0 ainda lista a `packages-v1.1.1`. O lock está em `client/extensions.lock`.
 

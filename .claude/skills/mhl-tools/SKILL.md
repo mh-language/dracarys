@@ -85,6 +85,9 @@ test shell {
 - A `cmd` call and a `cli/*` agent pass their whole environment to the child, `--env-file`
   included. Give each child only the credentials it needs: `env_remove: ["GITHUB_TOKEN"]`,
   or `env_clear: true` with `env: {...}` for an allowlist.
+- Run untrusted code, such as a test suite an agent just wrote, in a container:
+  `cmd.exec(["npm", "test"], cwd: "repo", sandbox: { image: "node:22" })`. Only `cwd`
+  (at `/work`) and what `env:` sets reach it, with no network unless `network: true`.
 - Set `timeout:` on every `cmd` and `http` call. A `cmd` timeout raises; to keep the rest
   of a `cmd.exec_all` batch when one command hangs, add `on_timeout: "result"` and check
   each result's `timed_out`.
@@ -205,7 +208,9 @@ agent Triager {
     command: "echo"
     args: ["${prompt}"]
 
-    // The model cannot call MCP itself, so the hook does it first.
+    // A cli/* model cannot call MCP through mhl, so the hook does it first.
+    // (A model engine could: wrap the call in a tool method and list it in
+    // the agent's tools:, as the mhl-agents skill shows.)
     before: () -> {
         return { issue: Issues.call("get_issue", {number: 42}) }
     }
@@ -228,7 +233,8 @@ extension mcp Tracker {
 extension a2a Translator {
     url: "https://translator.example.com/a2a"
     headers: { "Authorization": "Bearer " + env("A2A_TOKEN") }
-    poll_timeout: 120s
+    timeout: 30s          // each HTTP request (default 60s)
+    poll_timeout: 120s    // the whole wait of a send
 }
 
 // In a step:
@@ -254,6 +260,8 @@ if (later.kind == "error") {
 `on_error: "result"`: the failure comes back as `{kind: "error", method, reason, code,
 http_status, message, task_id, state}` (`reason`: `rpc`, `http`, `transport`,
 `invalid_response`, `poll_timeout`, `interrupted`). These options need `mhl.a2a` 1.1.0.
+`timeout:` (on the declaration, or by name on a call) is the deadline of each HTTP request,
+not of a waiting `send`; it needs `mhl.a2a` 1.2.0.
 
 Each call is stateless. `.call` on MCP takes the tool name and an arguments object. A
 server asking for interactive input (`input_required`) is rejected, so design around
@@ -284,7 +292,10 @@ applies to a value read from the environment, never to a default:
   in output and in the string variables a checkpoint saves (a `--resume` reads them back
   masked), so keep `sensitive: true` for real secrets.
 - **Always** for `env("KEY")` in agent `command`/`args`/`env` and extension properties,
-  with or without `sensitive: true`.
+  with or without `sensitive: true`. A required value that is not a secret, such as a url,
+  takes `sensitive: false`: `url: env("A2A_URL", sensitive: false)` still fails when unset,
+  but is masked only by the automatic rule. Properties the package declares sensitive (the
+  credential `headers` of `mcp`/`a2a`) are masked anyway.
 
 Read every credential whose name falls outside the rule with `sensitive: true`.
 

@@ -2,7 +2,7 @@
 
 Testes da [Fase 00](../specs/fase-00-testes-iniciais-mhl/spec.md). Cada item registra a pergunta, o programa de teste, o comando, a saída observada e a consequência para o [plano](../specs/plano.md). Os programas ficam em [`specs/fase-00-testes-iniciais-mhl/sondas/`](../specs/fase-00-testes-iniciais-mhl/sondas/), um diretório por tarefa. Para reproduzir, rode o comando indicado a partir do diretório do teste, com o estado e as saídas num diretório temporário (veja "Reprodução" no resumo).
 
-As seis limitações que viraram [solicitações](solicitacoes-mhl/) foram resolvidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1; veja a [verificação do MHL 3.1.0](#verificação-do-mhl-310-e-do-mhldatasqlite-101). As solicitações 7 e 8, abertas depois dela, foram resolvidas no MHL 3.2.0 e no `mhl.a2a` 1.1.0; veja a [verificação do MHL 3.2.0](#verificação-do-mhl-320-e-do-mhla2a-110). A solicitação 10 foi resolvida no MHL 3.3.1; veja a [verificação do MHL 3.3.1](#verificação-do-mhl-331-solicitação-10).
+As seis limitações que viraram [solicitações](solicitacoes-mhl/) foram resolvidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1; veja a [verificação do MHL 3.1.0](#verificação-do-mhl-310-e-do-mhldatasqlite-101). As solicitações 7 e 8, abertas depois dela, foram resolvidas no MHL 3.2.0 e no `mhl.a2a` 1.1.0; veja a [verificação do MHL 3.2.0](#verificação-do-mhl-320-e-do-mhla2a-110). A solicitação 10 foi resolvida no MHL 3.3.1; veja a [verificação do MHL 3.3.1](#verificação-do-mhl-331-solicitação-10). A solicitação 9 foi resolvida no `mhl.a2a` 1.2.0 e no MHL 3.3.0, e o projeto adotou o MHL 3.5.1; veja a [verificação do MHL 3.5.1](#verificação-do-mhl-351-e-do-mhla2a-120-solicitação-9).
 
 Os arquivos e as saídas das sondas mantêm os nomes da época, em português. As consequências citam os nomes atuais do código, em inglês, conforme o [glossário](glossario.md).
 
@@ -808,9 +808,9 @@ X_TOKEN='abcdef123' (long.mh) → token is [REDACTED]
     - o log e os erros mostram `[REDACTED]`;
     - o processo da extensão recebe só as variáveis do manifesto (proxy e certificados), e o token chega a ele pelo protocolo, sem passar por argv.
 
-    O conflito é com a letra da regra, que precisa citar o `headers:` de extensão quando o pacote for adotado. Há um efeito colateral: sem valor padrão, um `env()` em propriedade de extensão é tratado como credencial, então a URL do Raven, lida com `url: env(...)`, vira `[REDACTED]` em toda saída seguinte, inclusive nos erros de entrega. O contorno é `env(..., default: "")`, que perde a recusa automática da variável ausente; o pedido entrou na [solicitação 9](solicitacoes-mhl/timeout-do-cliente-a2a.md).
+    O conflito é com a letra da regra, que precisa citar o `headers:` de extensão quando o pacote for adotado. Há um efeito colateral: sem valor padrão, um `env()` em propriedade de extensão é tratado como credencial, então a URL do Raven, lida com `url: env(...)`, vira `[REDACTED]` em toda saída seguinte, inclusive nos erros de entrega. O contorno é `env(..., default: "")`, que perde a recusa automática da variável ausente; o pedido entrou na [solicitação 9](solicitacoes-mhl/resolvidas/timeout-do-cliente-a2a.md).
 
-**Consequência.** O projeto adotou o MHL 3.2.0 em 2026-12-07 (decisão do usuário): runtime do host, imagem, skills e `Config.env_value`, que deixou de reler a variável. O `common/a2a.mh` continua, e o prazo fixo virou a [solicitação 9](solicitacoes-mhl/timeout-do-cliente-a2a.md).
+**Consequência.** O projeto adotou o MHL 3.2.0 em 2026-12-07 (decisão do usuário): runtime do host, imagem, skills e `Config.env_value`, que deixou de reler a variável. O `common/a2a.mh` continua, e o prazo fixo virou a [solicitação 9](solicitacoes-mhl/resolvidas/timeout-do-cliente-a2a.md).
 
 ## Verificação do MHL 3.3.1 (solicitação 10)
 
@@ -854,10 +854,91 @@ via-dev-stdout one
 
 **Mudanças do 3.3.0 que chegam junto** (CHANGELOG do runtime):
 - **`env("KEY", sensitive: false)`.** Numa propriedade de extensão ou em `command`, `args`, `env`, `cwd` e `log` de agente, mantém o valor obrigatório e legível. Isso resolve o efeito colateral da URL do Raven descrito na verificação do 3.2.0.
-- **`mhl.a2a` 1.2.0.** O `mhl extension install` passa a instalar os pacotes da `packages-v1.3.0`, entre eles o `mhl.a2a` 1.2.0. A declaração `extension a2a` ganha a propriedade `timeout`. É o pedido da [solicitação 9](solicitacoes-mhl/timeout-do-cliente-a2a.md), que ainda precisa de verificação própria.
+- **`mhl.a2a` 1.2.0.** O `mhl extension install` passa a instalar os pacotes da `packages-v1.3.0`, entre eles o `mhl.a2a` 1.2.0. A declaração `extension a2a` ganha a propriedade `timeout`. É o pedido da [solicitação 9](solicitacoes-mhl/resolvidas/timeout-do-cliente-a2a.md), que ainda precisa de verificação própria.
 - **Propriedade de extensão não declarada vira erro**, no `mhl lint` e antes da extensão subir. O projeto não declara extensão além do `mhl.data.sqlite` e passou no lint.
 
 **Conclusão.** A solicitação 10 foi atendida pelo MHL 3.3.1. Nos servidores `raven-a2a-*`, o `log()` das skills passa a chegar ao stdout do contêiner, como a D1 da observabilidade pedia. Para o projeto valer disso, falta adotar o 3.3.1, o que é decisão do usuário: runtime do host, imagem com sha256 e skills. Até lá, o evento das skills servidas vai só para o arquivo.
+
+## Verificação do MHL 3.5.1 e do `mhl.a2a` 1.2.0 (solicitação 9)
+
+**Pergunta.** O MHL 3.5.1, publicado em 2026-12-08, e o `mhl.a2a` 1.2.0, que ele lista, atendem a [solicitação 9](solicitacoes-mhl/resolvidas/timeout-do-cliente-a2a.md)? O projeto continua passando com o 3.5.1? O que muda em relação ao 3.2.0 adotado?
+
+**Versões.**
+- `mhl version` → `mhl 3.5.1`. O binário de `~/.mhl/bin/mhl` (sha256 `7d500a6a…3be9`) é o mesmo do `mhl-3.5.1-darwin-arm64.tar.gz` da release `v3.5.1`, que confere com o `checksums.txt` (`189f87a9…5768`). Os arquivos Linux do `checksums.txt` são:
+  - `mhl-3.5.1-linux-amd64.tar.gz`: `b58848a774ebc5964326ab866398e8bac708b34f297e05d44bad3ee71e6dbf5a`;
+  - `mhl-3.5.1-linux-arm64.tar.gz`: `df53c00cd1591ebd554b301668dbd909676c36154a7f9f847eddfe8f26221111`.
+- O 3.5.1 lista a `packages-v1.4.0`. Essa release traz o `mhl.a2a` 1.2.0, o mesmo da `packages-v1.3.0`, que o 3.3.0 já listava, e o `mhl.data.sqlite` 1.0.1, a mesma versão da `packages-v1.1.1`, mas gerada de novo:
+  - `mhl-a2a.tar.gz`: `1c696ff194a143f284048d2e1b5cdd697fe803e2197f6fb5b8f616439354f555`;
+  - `mhl-sql-sqlite.tar.gz`: `2bafa4915f9a8e94f99794ee96df59d17446c3936d1c561ce5b5470b87b73ecf`.
+- `mhl extension install mhl.a2a` instala o 1.2.0 por id, sem `--allow-unofficial`, e o lock não traz `"unofficial"`.
+- As skills da tag `v3.5.1` do `mhl-lang` diferem das do 3.2.0 em seis arquivos. As novidades cobrem `sandbox`, `guard`, model engines, `eval`, tracing, `env(…, sensitive: false)` e a propriedade de extensão desconhecida.
+
+**Programas.** Em [`specs/fase-00-testes-iniciais-mhl/sondas/mhl-a2a-1.2.0/`](../specs/fase-00-testes-iniciais-mhl/sondas/mhl-a2a-1.2.0/), com o README que diz como rodar, um programa por critério da solicitação e `mask.mh`, para o achado lateral.
+
+**Saída observada** (trecho; a saída completa está no README da sonda):
+```text
+1 env property: after 2s kind=error reason=transport code=0 message=… Post "http://127.0.0.1:18852/": context deadline exceeded
+1 literal: after 2s kind=error reason=transport code=0
+1 per call: after 3s kind=error reason=transport code=0     (declaração com 30s, chamada com 3s)
+2 no property: after 60s kind=error reason=transport code=0
+3 long skill: after 70s kind=task state=completed data={"status":"done"}
+typo.mh:4: error: a2a "Typo": unknown property "poll_timout" — the a2a extension declares only url, headers, timeout, poll_interval, poll_timeout
+5 error: … Post "http://127.0.0.1:18853/": dial tcp 127.0.0.1:18853: connect: connection refused
+5 later text: calling http://127.0.0.1:18853/ again
+5 token echo: [REDACTED]
+… Plain.send: auth: environment variable "PROBE_URL" is missing or empty
+… Plain.send: auth: environment variable "PROBE_URL" is blank (whitespace only)
+mask: after [REDACTED] kind=error reason=transport            (timeout: env("PROBE_TIMEOUT"), sem sensitive: false)
+mask: the text [REDACTED] and the word [REDACTED]econds
+```
+
+**Critérios da solicitação.**
+1. Com `timeout: env("PROBE_TIMEOUT", sensitive: false)` e `PROBE_TIMEOUT=2s`, o envio sem espera a um servidor mudo volta em 2 s com `kind=error`, `reason=transport` e `code=0`. O literal `timeout: 2s` dá o mesmo resultado. **Atendido.**
+2. Sem a propriedade, a mesma chamada leva 60 s. **Atendido.**
+3. Com `timeout: 2s` e `poll_timeout: 300s`, o `send` com espera a uma skill de 70 s completa com `state=completed`. **Atendido.**
+4. `poll_timout: 5s` é erro no `mhl lint` e na execução, antes de qualquer requisição. **Atendido.**
+5. Com `url: env("PROBE_URL", sensitive: false)`, a URL aparece no erro e no texto escrito depois, e o token do `headers:` continua `[REDACTED]`. **Atendido com a marcação explícita** do MHL 3.3.0. Pela letra do critério, sem `sensitive: false`, a URL continua `[REDACTED]` (`urlnomark.mh`): o runtime não seguiu as propriedades que o pacote declara sensíveis e preferiu a marcação explícita, que cobre o mesmo uso.
+6. Com a URL ausente ou em branco, a chamada é recusada antes de qualquer requisição. **Atendido.**
+
+O comportamento esperado 2, o prazo por chamada, também foi atendido: `timeout: 3s` numa chamada substitui os 30 s da declaração.
+
+**Achado lateral.** Numa propriedade de extensão, um `env()` sem `sensitive: false` é mascarado, ainda que não seja segredo. Um valor curto, como o `2s` de um prazo, some de toda saída seguinte, inclusive dentro de outras palavras (`[REDACTED]econds`). Na troca do `common/a2a.mh` (F07-T12), a URL e o prazo vão com `sensitive: false`.
+
+**Projeto.** Com o 3.5.1 e o bundle do pin novo:
+- `mhl lint src/agents` e `mhl lint src/tests` → `No problems found.`, sem mudança no código;
+- `mhl test src/agents` → 4150 passed, 0 failed, 1 incomplete (4m42s), o mesmo total do 3.2.0. O incompleto é o loop habilitado do Samwell, que só roda no Linux;
+- `dotnet test src/Dracarys.slnx` → 184 e 134 passed;
+- imagem: `mhl version` → `mhl 3.5.1` e `mhl.data.sqlite 1.0.1 bundled [data] ok`, com o bundle gerado do pin novo;
+- E2E, cada um em pilha nova e com `down -v` no fim:
+  - `issues.test.mh` → 75 passed;
+  - `execution.test.mh` → 85 passed;
+  - `sync.test.mh` → 49 passed;
+  - `fix.test.mh` → 159 passed (6m35s).
+- O `raven-a2a-drogon` do E2E mostra no stdout as linhas das skills, como `[RegisterIssue task=…] step: Register`.
+
+**Mudanças de 3.3.0 a 3.5.1 que tocam o projeto** (CHANGELOG do runtime):
+- **Pin do SQLite (3.2.0, efeito no 3.5.1).** Desde a 3.2.0, o `mhl extension bundle` só aceita um pacote `mhl.*` que seja o arquivo da lista oficial do runtime. O pin da `packages-v1.1.1` passou no 3.2.0, que listava essa release. O 3.5.1 o recusa: `ids starting with "mhl." are reserved for the official packages, and this is not the archive the official list pins`. O pin foi para a `packages-v1.4.0`. O binário do `mhl.data.sqlite` mudou, mas o `extension.mh` e o `README.md` do pacote são iguais.
+- **Log das skills servidas (3.3.1).** Os servidores `raven-a2a-*` passam a ter o `log()` das skills no stdout do contêiner ([solicitação 10](solicitacoes-mhl/resolvidas/saida-das-skills-servidas.md)).
+- **Timeout de step e cancelamento dentro de tools (3.4.0).** Os daemons não usam timeout de step, então nada muda neles.
+- **Resume de `parallel` (3.5.1).** O projeto não usa `parallel` nem `--resume`.
+- **Recursos novos do 3.4.0, não adotados:**
+  - model engines (`engine:` com `extension model` e `tools:`);
+  - `sandbox:` em agentes `cli/*` e em `cmd.exec`;
+  - `eval` e `mhl eval`;
+  - `guard`;
+  - tracing por `MHL_TELEMETRY` e `mhl.otel`;
+  - a receita `deploy/container`.
+
+  Ficam registrados no `plano.md` ("Recursos do 3.4.0 fora do desenho") para decisão do usuário.
+
+**Consequência.** O projeto adotou o MHL 3.5.1 em 2026-12-09 (decisão do usuário):
+- runtime do host;
+- imagem, com o sha256 da `v3.5.1`;
+- pin do `mhl.data.sqlite` na `packages-v1.4.0` e bundles de desenvolvimento gerados de novo;
+- skills da tag `v3.5.1`;
+- `mhlproj.json`.
+
+A solicitação 9 foi resolvida, e a troca do `common/a2a.mh` pelo `mhl.a2a` 1.2.0 é a tarefa F07-T12.
 
 ## Processo em segundo plano (Drogon contínuo)
 

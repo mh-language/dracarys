@@ -24,13 +24,21 @@ Os cenários de `cenarios-de-teste.md` com as fixtures de `fixtures-de-teste.md`
 2. **Controle compartilhado.** É feito com refs atômicas `refs/dracarys/...` no próprio monorepo do GitHub. Não há infraestrutura nova.
 3. **Samwell Tarly.** Reutiliza o módulo de IA do Gendry, com credencial própria. Porta para o .NET moderno no Linux as automações em .NET Framework, de qualquer versão, e em .NET anterior ao destino, e entrega a migração em um pull request para validação humana, sem release (decisão do usuário de 2026-12-06).
 4. **IA padrão.** Claude Code CLI (`claude -p`). Codex CLI, Copilot CLI, Anthropic Messages API e OpenAI Responses API são selecionáveis por variável de ambiente.
-5. **Runtime.** MHL **3.2.0**, já instalado em `~/.mhl/bin/mhl`, com o `mhl.data.sqlite` 1.0.1. O projeto começou no 3.0.0, adotou o 3.1.0 em 2026-12-06, quando ele atendeu as seis solicitações da Fase 00, e o 3.2.0 em 2026-12-07, quando ele atendeu a solicitação 7. O fonte e o CHANGELOG estão em `~/dev/mhl-lang`.
-6. **`~/dev/dracarys-old` fica fora.** Nenhum código, achado ou modelo dele é usado. Tudo parte de `doc/` e das skills do MHL, copiadas em `.claude/skills/` (hoje as da 3.2.0).
+5. **Runtime.** MHL **3.5.1**, já instalado em `~/.mhl/bin/mhl`, com o `mhl.data.sqlite` 1.0.1 da `packages-v1.4.0`. O projeto começou no 3.0.0, adotou o 3.1.0 em 2026-12-06, quando ele atendeu as seis solicitações da Fase 00, o 3.2.0 em 2026-12-07, quando ele atendeu a solicitação 7, e o 3.5.1 em 2026-12-09, que lista o `mhl.a2a` 1.2.0 da solicitação 9 e traz o log das skills servidas da solicitação 10. O fonte e o CHANGELOG estão em `~/dev/mhl-lang`.
+6. **`~/dev/dracarys-old` fica fora.** Nenhum código, achado ou modelo dele é usado. Tudo parte de `doc/` e das skills do MHL, copiadas em `.claude/skills/` (hoje as da 3.5.1).
 
-### Fatos do MHL 3.2.0 que moldam o desenho
-Fontes: skills em `~/dev/mhl-lang/skills/` e `CHANGELOG.md`, conferidas na Fase 00 e nas verificações do 3.1.0 e do 3.2.0 ([`doc/investigacao-mhl-3.md`](../doc/investigacao-mhl-3.md)). Os itens marcados com 3.1.0 ou 3.2.0 mudaram nessa versão; os demais valem desde o 3.0.0.
-- **A2A e MCP.** Os clientes saíram do runtime e só funcionam com os pacotes `mhl.a2a` e `mhl.mcp`. Os agentes chamam o Raven por `http.post` JSON-RPC (`message/send` e `tasks/get`), sem pacote: o `mhl.a2a` 1.0.0 não envia `metadata.skill` nem `metadata.input`, espera a tarefa terminar e só expõe o erro como texto ([solicitação 8](../doc/solicitacoes-mhl/resolvidas/cliente-a2a.md)). O `mhl.a2a` 1.1.0, com o MHL 3.2.0, resolveu os três pontos, mas cada requisição tem prazo fixo de 60 s, e o `DROGON_HTTP_TIMEOUT` deixaria de valer ([solicitação 9](../doc/solicitacoes-mhl/timeout-do-cliente-a2a.md)). Até lá, o cliente próprio fica. Desde a 3.2.0, os ids `mhl.*` são reservados aos pacotes que o runtime lista, e o 3.2.0 lista a `packages-v1.1.1`: o 1.1.0 só se instala com `--allow-unofficial`. O `mhl serve a2a` (`--addr`, `--token`/`MHL_SERVE_TOKEN`) não mudou na chamada; desde a 3.2.0, a resposta traz a saída da skill também como parte `data`. Ele não tem `--state-dir` nem limite de concorrência, não deduplica por `messageId` e perde as tarefas ao reiniciar (`-32001`). Desde a 3.1.0, `--principal-header` passa um cabeçalho para `context.principal`, mas confia em quem tiver o token, que é um só por servidor.
-- **SQLite.** Vem do pacote `mhl.data.sqlite` **1.0.1**, da release `packages-v1.1.1`: `…/packages-v1.1.1/mhl-sql-sqlite.tar.gz#sha256=fd50dfc293de380b151d6f5a837fa0673baa44763d5b34efe3a31d45228dc03b`, conforme o `SHA256SUMS` publicado. A cópia em `~/dev/mhl-lang/src/mhl-packages/dist/release/` é um build local, com outro hash, e não é usada (F00-T08).
+### Fatos do MHL 3.5.1 que moldam o desenho
+Fontes: skills em `~/dev/mhl-lang/skills/` e `CHANGELOG.md`, conferidas na Fase 00 e nas verificações do 3.1.0, do 3.2.0, do 3.3.1 e do 3.5.1 ([`doc/investigacao-mhl-3.md`](../doc/investigacao-mhl-3.md)). Os itens marcados com uma versão mudaram nela; os demais valem desde o 3.0.0.
+- **A2A e MCP.** Os clientes saíram do runtime e só funcionam com os pacotes `mhl.a2a` e `mhl.mcp`. Hoje os agentes chamam o Raven pelo cliente próprio `common/a2a.mh`, por `http.post` JSON-RPC (`message/send` e `tasks/get`). O `mhl.a2a` 1.0.0 não enviava `metadata.skill` nem `metadata.input`, esperava a tarefa terminar e só expunha o erro como texto ([solicitação 8](../doc/solicitacoes-mhl/resolvidas/cliente-a2a.md)). O 1.1.0 resolveu os três pontos, mas fixava em 60 s o prazo de cada requisição ([solicitação 9](../doc/solicitacoes-mhl/resolvidas/timeout-do-cliente-a2a.md)).
+  - O `mhl.a2a` 1.2.0 aceita `timeout:` na declaração e em cada chamada, e resolveu a solicitação 9. A troca do cliente próprio pelo pacote é a tarefa F07-T12.
+  - Desde a 3.2.0, os ids `mhl.*` são reservados aos pacotes que o runtime lista. O 3.5.1 lista a `packages-v1.4.0`, então `mhl extension install mhl.a2a` instala o 1.2.0 sem `--allow-unofficial`.
+  - Desde a 3.3.0, uma propriedade que a extensão não declara é erro, no `mhl lint` e na execução.
+  - O `mhl serve a2a` (`--addr`, `--token`/`MHL_SERVE_TOKEN`) não mudou na chamada. Desde a 3.2.0, a resposta traz a saída da skill também como parte `data`. Desde a 3.3.1, o `log()` e o `log.*` das skills servidas saem no stdout do servidor, com o prefixo `[<skill> task=<id>]`.
+  - O servidor não tem `--state-dir` nem limite de concorrência, não deduplica por `messageId` e perde as tarefas ao reiniciar (`-32001`).
+  - Desde a 3.1.0, `--principal-header` passa um cabeçalho para `context.principal`, mas confia em quem tiver o token, que é um só por servidor.
+- **SQLite.** Vem do pacote `mhl.data.sqlite` **1.0.1**, da release `packages-v1.4.0`: `…/packages-v1.4.0/mhl-sql-sqlite.tar.gz#sha256=2bafa4915f9a8e94f99794ee96df59d17446c3936d1c561ce5b5470b87b73ecf`, conforme o `SHA256SUMS` publicado.
+  - A versão é a mesma da `packages-v1.1.1`, mas o arquivo foi gerado de novo, com outro sha256. O pin segue a release que o runtime lista, porque desde a 3.2.0 o `mhl extension bundle` recusa um pacote `mhl.*` que não seja o da lista oficial. O 3.5.1 recusa o pin da `packages-v1.1.1`.
+  - A cópia em `~/dev/mhl-lang/src/mhl-packages/dist/release/` é um build local, com outro hash, e não é usada (F00-T08).
   - Cada declaração `extension data` tem a própria conexão, e um `path` calculado segue cada chamada (1.0.1). O 1.0.0 abria um único banco por processo (F01-T05; [solicitação](../doc/solicitacoes-mhl/resolvidas/sqlite-um-banco-por-processo.md), atendida). A declaração continua única, `Sqlite`, em `common/db.mh`: `Db.open(Agent.X)` escolhe o banco do agente, com o caminho lido de `<AGENT>_DB` no ponto de uso, e pode trocar de agente no mesmo processo. Nos testes, cada agente tem o próprio arquivo.
   - Métodos: `query`, `queryRow`, `queryValue`, `exec` e `execScript`. Só há escrita com `read_only: false`.
   - Cada chamada roda uma instrução. A exceção é `execScript`, que roda várias em uma transação, sem parâmetros.
@@ -48,8 +56,18 @@ Fontes: skills em `~/dev/mhl-lang/skills/` e `CHANGELOG.md`, conferidas na Fase 
 - **Argumentos de tool.** Vinculam por posição, e o lint não acusa troca de ordem.
 - **`git.rev_parse`.** Devolve o hash curto.
 - **`env()`.** Devolve `""` quando a variável está ausente. Com `sensitive: true` (3.1.0), o valor é mascarado em toda saída seguinte e o checkpoint guarda só a referência `env("NAME")`, qualquer que seja o nome. Um valor em branco nunca é mascarado (3.2.0), e um valor curto é trocado onde quer que o texto apareça; em `command` e `args` de agente, o valor em branco é recusado como o ausente (3.2.0). Sem isso, vale a regra automática por nome e tamanho (achado lateral da Fase 00).
+  - Numa propriedade de extensão e em `command`, `args`, `env`, `cwd` e `log` de agente, um `env()` sem padrão é obrigatório e mascarado. Até um valor curto, como o `2s` de um prazo, é trocado onde aparecer.
+  - Com `sensitive: false` (3.3.0), ele continua obrigatório e só a regra automática o mascara. É o caso da URL e do prazo numa declaração `extension a2a` (sonda `mhl-a2a-1.2.0/`).
+  - Uma propriedade que o pacote declara sensível, como o `headers:` de credencial do `mhl.a2a`, é mascarada de qualquer forma.
 - **`time.*`.** `time.format` e `time.parse` aceitam `zone:` com um nome IANA (3.1.0), com horário de verão e a base de fusos embutida no `mhl`. Fuso desconhecido, `""` e `"Local"` lançam. Sem `zone:`, tudo é UTC.
 - **Estado no checkpoint.** `var`, `mem` e entradas vão para o checkpoint. Credenciais nunca ficam em `var` nem em entradas de workflow servido.
+- **Timeout de step dentro de tools (3.4.0).** O `timeout` de um step e o cancelamento de uma execução passaram a alcançar as chamadas `cmd`, `git`, `http`, de agente e de extensão feitas dentro de um método de `tool`, de um hook de agente ou de uma lambda. Os daemons não usam timeout de step, então nada muda neles.
+- **Recursos do 3.4.0 fora do desenho.** Nenhum destes recursos é usado pelo desenho atual. Adotar qualquer um é decisão do usuário:
+  - model engines (`engine:` com uma `extension model` e `tools:`);
+  - `sandbox:` em agentes `cli/*` e em `cmd.exec`, que exige Docker ou Podman;
+  - `eval` e `mhl eval`;
+  - `guard` em agentes;
+  - tracing por `MHL_TELEMETRY` (pacote `mhl.otel`).
 
 ## Desenho
 
@@ -123,7 +141,7 @@ src/
 ```
 Na raiz de cada agente ficam só as entradas (▶, os arquivos que `mhl run` ou `mhl serve` inicia), o `schema.sql` e um `README.md` que diz quem roda cada entrada. As tools ficam em `lib/`, e os testes em `tests/` (decisão do usuário de 2026-12-06). Os caminhos dos serviços não mudam, porque as entradas continuam na raiz.
 
-A preparação do repositório já criou na raiz: `.claude/skills/` com as skills do MHL (3.0.0, atualizadas para a 3.1.0 em 2026-12-06 e para a 3.2.0 em 2026-12-07), copiadas de `~/dev/mhl-lang/skills` (os links da `solucao.md` apontam para ela), `.claude/agents/`, `AGENTS.md`, `CLAUDE.md` e `.gitignore`.
+A preparação do repositório já criou na raiz: `.claude/skills/` com as skills do MHL (3.0.0, atualizadas para a 3.1.0 em 2026-12-06, para a 3.2.0 em 2026-12-07 e para a 3.5.1 em 2026-12-09), copiadas de `~/dev/mhl-lang/skills` (os links da `solucao.md` apontam para ela), `.claude/agents/`, `AGENTS.md`, `CLAUDE.md` e `.gitignore`.
 
 ### Contratos internos
 - **Catálogo do monorepo.**
@@ -183,7 +201,7 @@ A preparação do repositório já criou na raiz: `.claude/skills/` com as skill
 - **Implantação Linux.**
   - O Dockerfile tem o argumento obrigatório `DRACARYS_DOTNET_SDK_VERSION`. Sem ele, o build para com uma mensagem que cita o nome.
   - O argumento `DRACARYS_DOTNET_RUNTIMES` lista os runtimes dos perfis.
-  - A imagem leva o runtime ASP.NET Core 11, o `mhl` 3.2.0 conferido, as extensões em bundle, git, `bsdtar` (`libarchive-tools`), `coreutils`, `tzdata` (os fusos do sistema que as automações .NET leem; o `mhl` tem a própria base de fusos) e os CLIs de IA. O `.dockerignore` exclui `.mhl/`.
+  - A imagem leva o runtime ASP.NET Core 11, o `mhl` 3.5.1 conferido, as extensões em bundle, git, `bsdtar` (`libarchive-tools`), `coreutils`, `tzdata` (os fusos do sistema que as automações .NET leem; o `mhl` tem a própria base de fusos) e os CLIs de IA. O `.dockerignore` exclui `.mhl/`.
   - O manifesto registra as versões instaladas.
   - O compose tem um serviço por processo, todos da mesma imagem e com o mesmo volume: api, drogon, raven-sync, os três raven-a2a, gendry e samwell, além dos serviços `validate-*`. O serviço `drogon` roda o loop contínuo, com `init: true` para recolher os processos de execução.
 - **Implantação Windows.** `install-windows.mh` usa `schtasks`: na inicialização para os agentes em segundo plano e, para o Drogon, uma tarefa no logon da sessão dedicada, que roda o loop contínuo. Não há tarefa de execução agendada. A API sobe com `UseWindowsService()`. Os perfis e os runtimes também ficam configurados.
@@ -265,7 +283,7 @@ As limitações do MHL vão para `doc/solicitacoes-mhl/`, no formato que a `solu
 - controle do ambiente do processo filho;
 - resultado por comando quando um item do `cmd.exec_all` estoura o timeout.
 
-As quatro foram escritas na Fase 00 (F00-T16), e mais duas depois: um banco por processo no SQLite e mascaramento de segredos. As seis foram resolvidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1 e estão em `doc/solicitacoes-mhl/resolvidas/`. Depois vieram o mascaramento de valor em branco, resolvido no MHL 3.2.0, o cliente `mhl.a2a`, resolvido no `mhl.a2a` 1.1.0, e o timeout do cliente `mhl.a2a`, aberto em 2026-12-07. O controle do que foi aberto e resolvido é o [`README.md`](../doc/solicitacoes-mhl/README.md) da pasta.
+As quatro foram escritas na Fase 00 (F00-T16), e mais duas depois: um banco por processo no SQLite e mascaramento de segredos. As seis foram resolvidas no MHL 3.1.0 e no `mhl.data.sqlite` 1.0.1 e estão em `doc/solicitacoes-mhl/resolvidas/`. Depois vieram o mascaramento de valor em branco, resolvido no MHL 3.2.0, o cliente `mhl.a2a`, resolvido no `mhl.a2a` 1.1.0, o timeout do cliente `mhl.a2a`, resolvido no `mhl.a2a` 1.2.0, e a saída das skills servidas, resolvida no MHL 3.3.1. As dez estão resolvidas. O controle do que foi aberto e resolvido é o [`README.md`](../doc/solicitacoes-mhl/README.md) da pasta.
 
 ## Verificação de ponta a ponta (final)
 1. `mhl lint src/agents` imprime `No problems found.`, e `mhl test src/agents` sai com 0.

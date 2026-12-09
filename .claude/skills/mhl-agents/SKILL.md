@@ -1,22 +1,25 @@
 ---
 name: mhl-agents
-description: Declare and call LLM backends in mhl. Use for agent, router, prompt, skill and schema declarations, before and after hooks, structured output, and retry, cache, rate_limit or fallback configuration.
+description: Declare and call LLM backends in mhl. Use for agent, router, prompt, skill and schema declarations, before and after hooks, guardrails on prompts and responses, structured output, and retry, cache, rate_limit or fallback configuration.
 ---
 
 # mhl agents
 
-Assumes the `mhl-language` skill. An `agent` is a **one-shot call**: a CLI subprocess
-(`cli/*`) or an Ollama request (`ollama/*`) that takes a prompt and returns a string. It
-cannot call a tool mid-generation on mhl's behalf. So the program does the deterministic
-work around the model: it fetches the data, builds the prompt, and validates the answer.
+Assumes the `mhl-language` skill. An `agent` takes a prompt and returns a string. A CLI
+subprocess (`cli/*`) or an Ollama request (`ollama/*`) is a **one-shot call**: it cannot
+call a tool mid-generation on mhl's behalf, so the program does the deterministic work
+around the model: it fetches the data, builds the prompt, and validates the answer. A
+**model engine** (`engine: Claude`, an `extension model`) is the exception: its model may
+call the `tool` methods the agent lists in `tools:` (see below).
 
 ## Declaring an agent
 
-The runtime reads exactly: `engine`, `command`, `args`, `stdin`, `cwd`, `endpoint`,
-`temperature`, `log`, `log_mode`, `trace`, `retry`, `cache`, `rate_limit`, `fallback`,
-`timeout`, `kill_grace`, `skills`, `system_prompt`, `before`, `after`, `description`.
+The runtime reads exactly: `engine`, `command`, `args`, `stdin`, `cwd`, `env`,
+`env_remove`, `env_clear`, `endpoint`, `temperature`, `log`, `log_mode`, `trace`, `retry`,
+`cache`, `rate_limit`, `fallback`, `timeout`, `kill_grace`, `sandbox`, `tools`, `skills`,
+`system_prompt`, `before`, `after`, `guard`, `description`.
 Anything else fails both `mhl lint` and the call itself, including `api_key` (let the CLI
-read its own environment). `Name.run(...)` takes only `prompt`, `schema`, `skills`,
+read its own environment; a model engine's key is its extension declaration's). `Name.run(...)` takes only `prompt`, `schema`, `skills`,
 `timeout` and the agent's own declared `input`s. Any other argument is an error, not an
 ignored extra.
 
@@ -69,6 +72,21 @@ test summarizer {
     }
 }
 ```
+
+**Sandbox an agent that runs commands it chooses.** `sandbox: { image: "node:22" }` runs
+every call in a fresh container (Docker, or Podman, or `MHL_SANDBOX_RUNTIME`). `cwd` is
+mounted at `/work`, the container gets only what `env:` sets, and it has no network
+unless `network: true`. `read_only: true` mounts `cwd` read-only, for a reviewer. The CLI
+must be in the image, and a model CLI needs `network: true` to reach its API. Without a
+container runtime the call fails; it never falls back to the host.
+
+The container does not see your logins. Give the CLI an API key through `env:`
+(`ANTHROPIC_API_KEY: env("ANTHROPIC_API_KEY")`), or mount a login kept in a file with
+`credentials: ["~/.codex"]`: read-write, under the container's `HOME`, so a refreshed
+token reaches yours. Claude Code keeps a subscription login in the macOS Keychain, which
+cannot be mounted: on a Mac use `claude setup-token` and pass the token as
+`CLAUDE_CODE_OAUTH_TOKEN` in `env:`; on Linux, `credentials: ["~/.claude",
+"~/.claude.json"]` works. Mount only the CLI's own login, never `~/.ssh`.
 
 **Give every network-bound agent a `timeout:`.** Without one, a CLI that hangs on a dead
 connection hangs the step forever. The deadline applies per attempt. When it elapses, the
@@ -199,6 +217,107 @@ test reviewer {
 Both hooks take zero parameters. Assignments inside them never reach the caller, so the
 return value (or a tool, extension or `mem` effect) is the only way out. `after` must
 return a string or nothing.
+
+## Model engine: tools the model calls
+
+When the model must decide which data it needs, give it tools. An agent whose `engine:` is
+the name of an `extension model` declaration is answered by that extension (an API, not a
+CLI), and `tools:` lists the `tool` methods its model may call: `Tool.method`, or a whole
+`Tool` for every method that is not `internal`.
+
+```mh
+extension model Claude from "mhl.model.anthropic" {
+    api_key: env("ANTHROPIC_API_KEY")
+    model: "claude-opus-5-5"
+}
+
+tool Repo {
+    /// Reads a file of the repository.
+    read_file(path: string): string -> fs.read(path)
+
+    /// Lists the files under a directory, sorted.
+    list(path: string = "."): string[] -> fs.list(path)
+
+    internal token(): string -> env("REPO_TOKEN")
+}
+
+agent Reviewer {
+    engine: Claude
+    tools: [Repo]               // read_file and list; never the internal one
+    timeout: 5m                 // the whole call, tools included
+    retry: { max_attempts: 2 }
+}
+
+workflow Review {
+    step Ask {
+        log(Reviewer.run(prompt: "Review the error handling of src/main.go"))
+    }
+}
+```
+
+- Install the engine first: `mhl extension install mhl.model.anthropic`. For OpenAI or
+  Gemini models, `mhl.model.openai` (`api_key: env("OPENAI_API_KEY")`) and
+  `mhl.model.google` (`api_key: env("GEMINI_API_KEY")`) are the same engine with the same
+  properties; they have no default `model`, so name one.
+- The model sees `Repo-read_file`, described by the method's `///` doc, with its
+  parameters as the input schema. Write that doc for the model: say what the tool returns.
+- A failing tool, a wrong argument type, an unknown tool: each goes back to the model as an
+  error it can react to. The call fails only on the API's own errors, a timeout, or too many
+  turns.
+- Tool results are redacted before the model sees them. A tool may not `pause`, `break` or
+  `goto`.
+- `command`, `args`, `stdin`, `cwd`, `env`, `sandbox`, `log`, `kill_grace`, `endpoint` and
+  `temperature` do not apply to a model engine: the model and its settings are the
+  declaration's. `tools:` on a `cli/*` agent is an error: the CLI runs its own tools.
+- Prefer a `before` hook when the data is known up front: it costs no model turn.
+
+## Guardrails
+
+Check what goes to the model and what comes back with `guard`, not with an instruction
+in the prompt. `input` checks read the prompt once, before anything starts. `output`
+checks read every response, cached ones included. A check is a one-parameter lambda or a
+`Tool.method` that takes the text, and returns `true`, `false` or `{ok, reason}`.
+
+```mh
+tool Policy {
+    no_secrets(text: string) -> {
+        if (text.contains("sk-")) {
+            return { ok: false, reason: "quotes an API key" }
+        }
+        return true
+    }
+}
+
+agent Writer {
+    command: "echo"
+    guard: {
+        input: [(text) -> !text.contains("password")]
+        output: [Policy.no_secrets]
+    }
+    retry: { max_attempts: 2, delay: 10ms, retry_on: ["guardrail"] }
+}
+
+test writer_guard {
+    describe a_refused_response_fails_the_call {
+        var message = ""
+        try {
+            Writer.run(prompt: "use sk-123")
+        } catch (e) {
+            message = e
+        }
+        is_true(message.contains("output guard Policy.no_secrets refused: quotes an API key"))
+    }
+}
+```
+
+- An input refusal fails the call at once: no attempt, no retry, no fallback.
+- An output refusal fails that attempt. `retry_on: ["guardrail"]` asks again, then each
+  `fallback` is tried, and its answer passes through the same guard. A refused response
+  is never cached.
+- A check that raises or returns anything else fails the call, with no retry and no
+  fallback. Keep checks deterministic and cheap.
+- An uncaught refusal fails the step with reason `guardrail` (`stop_failure`,
+  `--format json` `kind`).
 
 ## Prompts
 

@@ -33,7 +33,7 @@ Fase 10: pacote, manifesto e `verify.mh`. Fases 03, 05 e 09: automações e flux
 ## Tarefas
 - [ ] **F11-T01** Escrever `install-windows.mh` com a entrada `simulate: bool` (padrão `false`). No modo simulação, devolve a lista ordenada de ações e comandos sem executar nada. As ações:
   1. Criar `C:\Dracarys\{bin,data,config,logs}`, com o caminho configurável, e aplicar ACLs restritas em `config` e `data`.
-  2. Copiar `mhl.exe` 3.2.0, conferido por checksum, e o bundle `windows/amd64` de `src/deployment/extensions.pin.json` em `extensions\` ao lado do `mhl.exe` (F00-T08).
+  2. Copiar `mhl.exe` 3.5.1, conferido por checksum, e o bundle `windows/amd64` de `src/deployment/extensions.pin.json` em `extensions\` ao lado do `mhl.exe` (F00-T08).
   3. Instalar os runtimes e SDKs dos perfis habilitados com `dotnet-install.ps1`. O `clock.mh` converte fusos IANA com a base embutida no `mhl`, sem PowerShell 7.
   4. Publicar a API e registrá-la com `sc.exe create`, já que ela usa `UseWindowsService()`.
   5. Criar as tarefas com `schtasks`:

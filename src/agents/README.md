@@ -1,6 +1,6 @@
 # Dracarys agents (MHL)
 
-MHL project of the four agents (Drogon, Three-Eyed Raven, Gendry and Samwell Tarly), of the common tools and of operations. The runtime is **MHL 3.2.0** (`mhl version`), recorded in `mhlproj.json`.
+MHL project of the four agents (Drogon, Three-Eyed Raven, Gendry and Samwell Tarly), of the common tools and of operations. The runtime is **MHL 3.5.1** (`mhl version`), recorded in `mhlproj.json`.
 
 ## Layout
 
@@ -76,7 +76,7 @@ Every `mhl run` service starts with `--env-file` pointing to an empty file and i
 
 ## SQLite extension
 
-Each agent's database uses the `mhl.data.sqlite` 1.0.1 package. The extension is **not** vendored in this project: `mhl extension install` would bring only the host binary, and the project lock (`.mhl/extensions.lock`) would take precedence over the bundle, breaking the extension in the Linux container (F00-T08). The single source is the pin [`../deployment/extensions.pin.json`](../deployment/extensions.pin.json), with the sha256 `fd50dfc293de380b151d6f5a837fa0673baa44763d5b34efe3a31d45228dc03b` of the `packages-v1.1.1` release.
+Each agent's database uses the `mhl.data.sqlite` 1.0.1 package. The extension is **not** vendored in this project: `mhl extension install` would bring only the host binary, and the project lock (`.mhl/extensions.lock`) would take precedence over the bundle, breaking the extension in the Linux container (F00-T08). The single source is the pin [`../deployment/extensions.pin.json`](../deployment/extensions.pin.json), with the sha256 `2bafa4915f9a8e94f99794ee96df59d17446c3936d1c561ce5b5470b87b73ecf` of the `packages-v1.4.0` release. Since MHL 3.2.0 the `mhl.*` ids are reserved for the official packages: `mhl extension bundle` takes the archive only when it is the one the runtime's official list pins, so the pin follows the release that the runtime lists (`packages-v1.4.0` for MHL 3.5.1).
 
 For development, generate a local bundle and point `MHL_BUNDLED_EXTENSIONS` to it, from the repository root:
 

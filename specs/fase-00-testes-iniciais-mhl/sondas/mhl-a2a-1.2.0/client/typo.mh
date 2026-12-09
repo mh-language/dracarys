@@ -1,0 +1,12 @@
+/// Criterion 4: a property the package does not declare (a typo).
+extension a2a Typo {
+    url: env("PROBE_URL", sensitive: false)
+    poll_timout: 5s
+}
+
+workflow TypoProbe {
+    step Call {
+        var r = Typo.send(skill: "Wait", wait: false, on_error: "result")
+        log("typo: kind=${r.kind}")
+    }
+}

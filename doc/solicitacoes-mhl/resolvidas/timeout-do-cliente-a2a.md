@@ -1,12 +1,20 @@
 # Solicitação: o cliente `mhl.a2a` deve aceitar um prazo configurável para cada requisição e não mascarar a URL
 
-**Situação.** Aberta em 2026-12-07. Nada está bloqueado. O projeto continua com o cliente próprio `src/agents/common/a2a.mh`, que já lê o prazo de cada chamada do ambiente. O `mhl.a2a` 1.1.0 resolveu a [solicitação 8](resolvidas/cliente-a2a.md). O prazo é o ponto que falta para trocar o cliente próprio pelo pacote, e a URL mascarada é um custo de diagnóstico, com contorno.
+**Situação.** Resolvida no `mhl.a2a` 1.2.0 (`packages-v1.3.0`) e no MHL 3.3.0, e conferida com o MHL 3.5.1, que lista a `packages-v1.4.0` (2026-12-09). Os critérios 1 a 6 foram verificados no macOS arm64 ([verificação](../../investigacao-mhl-3.md#verificação-do-mhl-351-e-do-mhla2a-120-solicitação-9)):
+- **Prazo.** O `timeout:` da declaração vale para cada requisição, e o mesmo nome por chamada o substitui. Esta parte veio do `mhl.a2a` 1.2.0.
+- **Propriedade desconhecida.** É erro, no `mhl lint` e na execução. Veio do MHL 3.3.0.
+- **URL legível.** `env("…", sensitive: false)` deixa a URL legível e continua recusando a variável ausente ou em branco. Também veio do MHL 3.3.0. O critério 5 foi atendido por essa marcação explícita: sem ela, a URL continua mascarada, porque o runtime não segue as propriedades que o pacote declara sensíveis.
+- **Instalação.** O pacote se instala por id, sem `--allow-unofficial`.
+
+Uma ressalva para a adoção: sem `sensitive: false`, um prazo lido com `env()` também é mascarado, e o valor curto (`2s`) some de toda saída seguinte. A troca do `common/a2a.mh` pelo pacote é a tarefa F07-T12.
+
+Aberta em 2026-12-07, quando o `mhl.a2a` 1.1.0 resolveu a [solicitação 8](cliente-a2a.md) e o prazo fixo ficou como o ponto que faltava para trocar o cliente próprio pelo pacote.
 
 **Versão testada.**
 - MHL 3.2.0 (`mhl version`) e `mhl.a2a` 1.1.0, de `packages-v1.2.0`, instalado pela URL e com `--allow-unofficial`. Rodada em macOS arm64.
-- Sonda: [`specs/fase-00-testes-iniciais-mhl/sondas/mhl-a2a-1.1.0/`](../../specs/fase-00-testes-iniciais-mhl/sondas/mhl-a2a-1.1.0/).
+- Sonda: [`specs/fase-00-testes-iniciais-mhl/sondas/mhl-a2a-1.1.0/`](../../../specs/fase-00-testes-iniciais-mhl/sondas/mhl-a2a-1.1.0/).
 
-**Impacto no projeto.** O Drogon notifica o Three-Eyed Raven por A2A dentro do loop principal. O prazo de cada chamada HTTP desse loop vem de `DROGON_HTTP_TIMEOUT`: para a API REST do GitHub e para o servidor A2A do Raven, tanto no `message/send` quanto no `tasks/get` ([`VARIABLES.md`](../../src/agents/VARIABLES.md)). O Gendry e o Samwell vão usar o mesmo cliente.
+**Impacto no projeto.** O Drogon notifica o Three-Eyed Raven por A2A dentro do loop principal. O prazo de cada chamada HTTP desse loop vem de `DROGON_HTTP_TIMEOUT`: para a API REST do GitHub e para o servidor A2A do Raven, tanto no `message/send` quanto no `tasks/get` ([`VARIABLES.md`](../../../src/agents/VARIABLES.md)). O Gendry e o Samwell vão usar o mesmo cliente.
 
 No `mhl.a2a` 1.1.0, o prazo de cada requisição é fixo em 60 s (`defaultTimeout`, em `client.go`), e a declaração não tem propriedade para mudá-lo. Com o pacote:
 - um Raven que aceita a conexão e não responde prende o loop do Drogon por 60 s em cada chamada, qualquer que seja o `DROGON_HTTP_TIMEOUT`;

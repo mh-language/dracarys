@@ -37,7 +37,7 @@ The accepted formats:
 
 ## Masking of credentials in the log
 
-The MHL 3.2.0 runtime masks, as `[REDACTED]`, a value read from the environment in every later output and error, and keeps only a reference or a mask of it in checkpoints. A value is masked in two ways:
+The MHL 3.5.1 runtime masks, as `[REDACTED]`, a value read from the environment in every later output and error, and keeps only a reference or a mask of it in checkpoints. A value is masked in two ways:
 
 - **Automatic rule.** For `env("NAME")` when both conditions hold:
   - **Name.** Contains `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PASSPHRASE` or `CREDENTIAL`, or contains `KEY` together with `API`, `ACCESS`, `PRIVATE`, `SECRET`, `CLIENT`, `ENCRYPT` or `SIGNING`.
