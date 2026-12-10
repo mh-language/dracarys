@@ -1,7 +1,0 @@
-/// A long secret stays masked.
-workflow Long {
-    step S {
-        var v = env("X_TOKEN", sensitive: true)
-        log("token is ${v}")
-    }
-}

@@ -1,6 +1,0 @@
-/// Misspelt named argument probe.
-workflow Typo {
-    step S {
-        log(env("X_SENHA", sensitve: true))
-    }
-}

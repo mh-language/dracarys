@@ -1,8 +1,0 @@
-/// Blank or short value marked sensitive.
-workflow Blank {
-    step S {
-        var v = env("X_TOKEN", sensitive: true)
-        log("value size: ${v.size()}")
-        log("Validate a step: after")
-    }
-}

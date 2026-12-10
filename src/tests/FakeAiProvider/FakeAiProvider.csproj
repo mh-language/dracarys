@@ -1,7 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk.Web">
-  <!-- Fake AI provider (F03-E03): Anthropic Messages and OpenAI Responses answers with the fixture
-       patch, the modes api-success, invalid-key and unavailable, and a count of the calls. -->
-  <PropertyGroup>
-    <RootNamespace>Dracarys.Fakes.AiProvider</RootNamespace>
-  </PropertyGroup>
-</Project>

@@ -1,8 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk.Web">
-  <!-- Fake target application (F03-E02): the orders table of doc/fixtures-de-teste.md in the
-       layouts original and changed, the behaviors unavailable, controlled-slow and
-       persistent-timeout, and the /_control endpoints. -->
-  <PropertyGroup>
-    <RootNamespace>Dracarys.Fakes.TargetApp</RootNamespace>
-  </PropertyGroup>
-</Project>
