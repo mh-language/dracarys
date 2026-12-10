@@ -1,78 +1,64 @@
 // Support for the tests of the SQLite schemas (F01-T07, F01-CA05).
-//
-// - expected(agent): the tables and indexes that the agent's schema creates,
-//   in the order of Db.objects() (type and name). The automatic PRIMARY KEY
-//   indexes (sqlite_autoindex_*) are left out, as in Db.objects().
-// - recreate(agent): in the agent's test file (Db.open_test(agent)), drops the
-//   agent's tables, and those its schema no longer has (retired), and applies
-//   the current schema, so that a changed DDL does not stay hidden behind a
-//   CREATE ... IF NOT EXISTS of an earlier round, nor a removed table in the
-//   test file of an earlier run.
-// - insert(table, row) and error(table, row): write a row from an object, with
-//   a single JSON argument; the columns missing from the object get the DEFAULT.
-import {Db, Agent, Sqlite} from "../common/db.mh"
+import {Agent, Db, Sqlite} from "../common/db.mh"
 import {TestSupport} from "support.mh"
 
+/// The objects each agent's schema creates, the agent's test database rebuilt from the
+/// current schema, and rows written from objects.
 export tool Schemas {
+    // A table or column name that is safe to put in the SQL text.
+    const IDENTIFIER = "[a-z_]+"
+
+    /// The agent's folder under src/agents.
     folder(agent: Agent): string -> "${agent}".to_lower()
 
-    file(agent: Agent): string -> fs.join(TestSupport.agents_root(), self.folder(agent), "schema.sql")
+    /// The path of the agent's schema.sql.
+    file(agent: Agent): string ->
+        fs.join(TestSupport.agents_root(), self.folder(agent), "schema.sql")
 
+    /// The tables of the agent's schema. The Raven is the only agent since the scope cut
+    /// of 2026-12-09.
     tables(agent: Agent): string[] -> match agent {
-        Agent.Drogon -> ["attempt", "automation", "catalog", "command", "delivery", "profile"]
-        Agent.Raven -> ["issue_execution_link", "notification", "pull_request", "sync_run"]
-        Agent.Gendry -> ["candidate", "delivery", "fix_attempt", "handoff", "issue", "validation"]
-        Agent.Samwell -> ["assessed_dependency", "cycle", "cycle_attempt", "delivery", "migration_port", "migration_validation", "publication"]
+        Agent.Raven -> ["sync_run"]
     }
 
+    /// The indexes of the agent's schema.
     indexes(agent: Agent): string[] -> match agent {
-        Agent.Drogon -> ["command_deadline", "command_idempotency", "command_queue", "delivery_status"]
-        Agent.Raven -> ["issue_execution_link_execution", "notification_operation", "pull_request_automation", "pull_request_candidate", "pull_request_issue", "sync_run_status"]
-        Agent.Gendry -> ["candidate_attempt", "delivery_status", "fix_attempt_open", "handoff_issue", "issue_state", "validation_candidate", "validation_execution"]
-        Agent.Samwell -> ["cycle_automation", "cycle_date", "delivery_status", "migration_validation_cycle", "publication_automation"]
+        Agent.Raven -> ["sync_run_status"]
     }
 
-    // The tables that the agent's schema had and no longer has: the Raven's
-    // migration releases, removed with the migration by pull request (F09-T01).
+    /// The tables that the agent's schema had and no longer has: the migration releases,
+    /// and the A2A and pull request tables removed with the scope cut of 2026-12-09.
     retired(agent: Agent): string[] -> match agent {
-        Agent.Raven -> ["release"]
-        _ -> []
+        Agent.Raven -> ["release", "notification", "issue_execution_link", "pull_request"]
     }
 
+    /// The tables and indexes that the agent's schema creates, in the order of
+    /// Db.objects(), which leaves out the automatic PRIMARY KEY indexes.
     expected(agent: Agent): any[] -> [
         ...self.indexes(agent).map((name) -> {type: "index", name: name}),
         ...self.tables(agent).map((name) -> {type: "table", name: name})
     ]
 
+    /// Rebuilds the agent's test database (Db.open_test) from the current schema.
     recreate(agent: Agent): bool {
         Db.open_test(agent)
 
-        var drop = [...self.tables(agent), ...self.retired(agent)].map((table) -> "DROP TABLE IF EXISTS ${table};").join("\n")
-
-        Sqlite.execScript(drop)
+        // Dropping the agent's tables, and those its schema no longer has, keeps a changed
+        // DDL from hiding behind a CREATE ... IF NOT EXISTS of an earlier round, and a
+        // removed table from staying in the test file of an earlier run.
+        Sqlite.execScript(self.drop_script(agent))
         Db.apply_schema(self.file(agent))
 
         return true
     }
 
-    // The section between "-- begin: <name>" and "-- end: <name>" of a schema.
-    section(agent: Agent, name: string): string {
-        var text = fs.read(self.file(agent))
-        var begin = "-- begin: ${name}"
-        var end = "-- end: ${name}"
-
-        if (!text.contains(begin) || !text.contains(end)) {
-            return ""
-        }
-
-        return text.split(begin)[1].split(end)[0]
-    }
-
+    /// Writes a row from an object, with a single JSON argument. The columns missing from
+    /// the object get their DEFAULT.
     insert(table: string, row: any): number {
         var columns = row.keys()
 
-        if (!table.matches("[a-z_]+") || !columns.all((column) -> column.matches("[a-z_]+"))) {
-            fail("invalid table or column")
+        if (!table.matches(IDENTIFIER) || !columns.all((column) -> column.matches(IDENTIFIER))) {
+            fail("Schemas.insert: invalid table or column in ${table} (${columns.join(", ")})")
         }
 
         var values = columns.map((column) -> "json_extract(?1, '$.${column}')").join(", ")
@@ -80,7 +66,7 @@ export tool Schemas {
         return Sqlite.exec("INSERT INTO ${table} (${columns.join(", ")}) SELECT ${values}", row)
     }
 
-    // The error message on insert, or "" when the row is accepted.
+    /// The error of inserting the row, or "" when the row is accepted.
     error(table: string, row: any): string {
         try {
             self.insert(table, row)
@@ -91,27 +77,38 @@ export tool Schemas {
         return ""
     }
 
-    // Cases {name, table, row, constraint} whose insert did not fail with the
-    // expected constraint, with the error obtained or "accepted". Expected: []. Each
-    // case is inserted once; give each row its own key, so that a case accepted
-    // by mistake does not hide the following ones behind a UNIQUE.
-    divergent_rejections(cases: any[]): string[] {
-        return cases
-            .map((item) -> {name: item.name, constraint: item.constraint, error: self.error(item.table, item.row)})
+    /// The cases {name, table, row, constraint} whose insert did not fail with the
+    /// expected constraint, each with the error obtained or "accepted". Expected: []. Each
+    /// case is inserted once: give each row its own key, so that a case accepted by mistake
+    /// does not hide the following ones behind a UNIQUE.
+    divergent_rejections(cases: any[]): string[] ->
+        cases
+            .map((item) -> self.attempted(item))
             .filter((obtained) -> !obtained.error.contains(obtained.constraint))
-            .map((obtained) -> "${obtained.name}: ${if (obtained.error.is_empty()) "accepted" else obtained.error}")
-    }
+            .map((obtained) -> self.rejection_text(obtained))
 
-    // Text with n repetitions of part.
-    repeat(part: string, n: number): string {
+    /// A text with part repeated times times.
+    repeat(part: string, times: number): string {
         var text = ""
 
-        while (text.size() < n * part.size()) {
+        while (text.size() < times * part.size()) {
             text = "${text}${part}"
         }
 
         return text
     }
 
-    count(table: string): number -> Sqlite.query("SELECT count(*) AS n FROM ${table}")[0].n
+    internal drop_script(agent: Agent): string ->
+        [...self.tables(agent), ...self.retired(agent)]
+            .map((table) -> "DROP TABLE IF EXISTS ${table};")
+            .join("\n")
+
+    internal attempted(item: any): any -> {
+        name: item.name
+        constraint: item.constraint
+        error: self.error(item.table, item.row)
+    }
+
+    internal rejection_text(obtained: any): string ->
+        "${obtained.name}: ${if (obtained.error.is_empty()) "accepted" else obtained.error}"
 }

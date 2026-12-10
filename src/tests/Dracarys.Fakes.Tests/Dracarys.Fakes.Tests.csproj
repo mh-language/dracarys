@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- Tests of the test doubles and of the reference automations (F03-E07): xUnit v3 on VSTest,
+  <!-- Tests of the FakeGitHub and of the automation contract (F03-E07): xUnit v3 on VSTest,
        so that dotnet test accepts filter "FullyQualifiedName~Dracarys.Fakes". -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -17,8 +17,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../FakeGitHub/FakeGitHub.csproj" />
-    <ProjectReference Include="../FakeTargetApp/FakeTargetApp.csproj" />
-    <ProjectReference Include="../FakeAiProvider/FakeAiProvider.csproj" />
   </ItemGroup>
   <ItemGroup>
     <!-- The fixtures are the acceptance criterion: the tests read the data, Selectors.cs of version A

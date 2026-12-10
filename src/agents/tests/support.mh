@@ -1,16 +1,19 @@
 // Support for the agents' mhl tests.
 //
-// MHL relative paths start from the working directory, not from the .mh
-// file. The tests run from src/agents or from the repository root, and the
-// temporary files stay in .mhl/test-tmp/ of that directory. That folder is
-// ignored by git but lies inside the project's work tree: a git command run in
-// a temporary copy whose .git is broken would find the project's repository
-// above it. Git's guard (common/git.mh) keeps every command on a Repository
-// inside its own directory, and Monorepo.copy_state refuses such a copy; a raw
-// git call in a test helper has no guard unless it passes Git.shell_options.
+// MHL relative paths start from the working directory, not from the .mh file. The tests
+// run from src/agents or from the repository root, and the temporary files stay in
+// .mhl/test-tmp/ of that directory. That folder is ignored by git but lies inside the
+// project's work tree: a git command run in a temporary copy whose .git is broken would
+// find the project's repository above it. Git's guard (common/git.mh) keeps every command
+// on a Repository inside its own directory, and Monorepo.copy_state refuses such a copy;
+// a raw git call in a test helper has no guard unless it passes Git.shell_options.
 
+/// Paths, processes and searches shared by the agents' tests.
 export tool TestSupport {
-    // Absolute path of src/agents.
+    // In place of a .env, so that a process sees only the variables a test gives it.
+    const NO_ENV_FILE = "/dev/null"
+
+    /// The absolute path of src/agents.
     agents_root(): string {
         if (fs.exists("mhlproj.json") && fs.exists("common/shell.mh")) {
             return os.cwd()
@@ -20,12 +23,12 @@ export tool TestSupport {
             return fs.join(os.cwd(), "src/agents")
         }
 
-        fail("run the tests from src/agents or from the repository root")
+        fail("agents_root: run the tests from src/agents or from the repository root, not ${os.cwd()}")
     }
 
-    // Absolute, empty temporary directory at .mhl/test-tmp/<name>.
+    /// An absolute, empty temporary directory at .mhl/test-tmp/<name>.
     temp_dir(name: string): string {
-        var path = fs.join(os.cwd(), ".mhl", "test-tmp", name)
+        var path = self.temp_path(name)
 
         dir.create(path)
         dir.clear(path)
@@ -33,9 +36,9 @@ export tool TestSupport {
         return path
     }
 
-    // Deletes the temporary directory created by temp_dir(name).
+    /// Deletes the temporary directory created by temp_dir(name).
     discard(name: string): bool {
-        var path = fs.join(os.cwd(), ".mhl", "test-tmp", name)
+        var path = self.temp_path(name)
 
         if (dir.exists(path)) {
             dir.clear(path)
@@ -45,55 +48,54 @@ export tool TestSupport {
         return true
     }
 
-    // Runs `mhl run <file>` with extra environment variables, without .env and with
-    // the state in a temporary directory. variables: ["NAME=value", ...].
-    run_mhl(file: string, variables: string[], state: string): any {
-        var argv = ["env", ...variables, os.executable(), "run", file, "--env-file", "/dev/null", "--state-dir", state]
+    /// Runs `mhl run <file>` with extra environment variables, without .env and with the
+    /// state in a temporary directory. variables: ["NAME=value", ...].
+    run_mhl(file: string, variables: string[], state: string): any ->
+        cmd.exec(["env", ...variables, ...self.mhl_run_argv(file, state)], timeout: 120s)
 
-        return cmd.exec(argv, timeout: 120s)
-    }
+    /// Like run_mhl, but the variables go through the env: option of cmd.exec, out of the
+    /// argv. environment: {NAME: "value", ...}.
+    run_mhl_with_env(file: string, environment: any, state: string): any ->
+        cmd.exec(self.mhl_run_argv(file, state), timeout: 120s, env: environment)
 
-    // Like run_mhl, but the variables go through the env: option of cmd.exec,
-    // out of the argv. environment: {NAME: "value", ...}.
-    run_mhl_with_env(file: string, environment: any, state: string): any {
-        var argv = [os.executable(), "run", file, "--env-file", "/dev/null", "--state-dir", state]
-
-        return cmd.exec(argv, timeout: 120s, env: environment)
-    }
-
-    // Like run_mhl, but with a cleared environment (env -i): the process only sees
-    // PATH, HOME and the given variables, as at a service's startup.
+    /// Like run_mhl, but with a cleared environment (env -i): the process only sees PATH,
+    /// HOME and the given variables, as at a service's startup.
     run_mhl_isolated(file: string, variables: string[], state: string): any {
         var base = ["PATH=${env("PATH")}", "HOME=${env("HOME")}"]
-        var argv = ["env", "-i", ...base, ...variables, os.executable(), "run", file, "--env-file", "/dev/null", "--state-dir", state]
+        var argv = ["env", "-i", ...base, ...variables, ...self.mhl_run_argv(file, state)]
 
         return cmd.exec(argv, timeout: 120s)
     }
 
-    // The files under root, at any depth. dir.list already returns the
-    // entries with the root path in front.
+    /// The files under root, at any depth.
     files(root: string): string[] {
         if (!dir.exists(root)) {
             return []
         }
 
+        // dir.list already returns the entries with the root path in front.
         return dir.list(root).flat_map((entry) -> self.files_at(entry))
     }
 
-    files_at(path: string): string[] {
-        if (dir.exists(path)) {
-            return self.files(path)
-        }
-
-        return [path]
-    }
-
-    // The values found in the texts or in the content and the name of the files
-    // under root, in the format "<value> in <where>". Expected: [].
+    /// The values found in the texts, or in the content or the name of the files under
+    /// root, each as "<value> in <where>". Expected: [].
     occurrences(values: string[], texts: any, root: string): string[] {
         var sources = texts.keys().map((name) -> {name: name, content: "${texts.get(name, "")}"})
-        var files = self.files(root).map((path) -> {name: path, content: "${path}\n${fs.read(path)}"})
+        var files = self.files(root)
+            .map((path) -> {name: path, content: "${path}\n${fs.read(path)}"})
 
-        return [...sources, ...files].flat_map((source) -> values.filter((value) -> source.content.contains(value)).map((value) -> "${value} in ${source.name}"))
+        return [...sources, ...files].flat_map((source) -> self.occurrences_in(source, values))
     }
+
+    internal temp_path(name: string): string -> fs.join(os.cwd(), ".mhl", "test-tmp", name)
+
+    internal mhl_run_argv(file: string, state: string): string[] ->
+        [os.executable(), "run", file, "--env-file", NO_ENV_FILE, "--state-dir", state]
+
+    internal files_at(path: string): string[] -> if (dir.exists(path)) self.files(path) else [path]
+
+    internal occurrences_in(source: any, values: string[]): string[] ->
+        values
+            .filter((value) -> source.content.contains(value))
+            .map((value) -> "${value} in ${source.name}")
 }

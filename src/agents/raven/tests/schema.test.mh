@@ -1,130 +1,59 @@
-// Tests of raven/schema.sql in the agent's test file (F01-T07,
-// F01-T10). The application in an empty database, per process, is in
+// Tests of raven/schema.sql on the Raven's test database (F01-T07, F01-T10). The
+// schema applied to an empty database, in a process of its own, is in
 // tests/schemas.test.mh (F01-CA05).
 import {Agent, Sqlite} from "../../common/db.mh"
 import {Schemas} from "../../tests/schemas.mh"
 
-tool RavenTest {
-    notification(id: string): any -> {notification_id: id, sender: "drogon", operation: "RegisterIssue", payload: {issue_number: 42, execution_id: "cd1d4754-e57a-4162-8f4a-d9ab2df7f107"}, received_at: "2026-12-03T14:01:06Z", updated_at: "2026-12-03T14:01:06Z"}
-
-    // INSERT … ON CONFLICT(notification_id) DO NOTHING, like the A2A skills.
-    register(row: any): number {
-        var sql = """
-            INSERT INTO notification (notification_id, sender, operation, payload, received_at, updated_at)
-            SELECT json_extract(?1, '$.notification_id'), json_extract(?1, '$.sender'), json_extract(?1, '$.operation'),
-                   json_extract(?1, '$.payload'), json_extract(?1, '$.received_at'), json_extract(?1, '$.updated_at')
-            WHERE true
-            ON CONFLICT(notification_id) DO NOTHING
-        """
-
-        return Sqlite.exec(sql, row)
-    }
-
-    pull_request(number: number, branch: string, commit: string): any -> {monorepo: "owner/monorepo", number: number, url: "https://github.com/owner/monorepo/pull/${number}", issue_number: 42, source_branch: branch, target_branch: "main", validated_commit: commit, notification_id: "n-${number}", registered_at: "2026-12-03T15:10:00Z"}
-
-    // A migration pull request of Samwell: the automation, no issue.
-    migration_pull_request(number: number, commit: string): any -> self.without_issue(self.pull_request(number, "migration/extract-orders-legacy/0123456789ab", commit)) with {automation_id: "extract-orders-legacy"}
-
-    without_issue(row: any): any {
-        var copy = {}
-
-        for (var key in row.keys().filter((name) -> name != "issue_number")) {
-            copy[key] = row.get(key, null)
-        }
-
-        return copy
-    }
-}
-
 test raven_schema {
-    describe repeated_notification_does_not_duplicate {
-        Schemas.recreate(Agent.Raven)
-
-        are_equal(RavenTest.register(RavenTest.notification("n-1")), 1)
-        are_equal(RavenTest.register(RavenTest.notification("n-1")), 0)
-        are_equal(Sqlite.query("SELECT status, payload FROM notification")[0], {status: "received", payload: {issue_number: 42, execution_id: "cd1d4754-e57a-4162-8f4a-d9ab2df7f107"}})
-    }
-
-    describe each_sender_only_arrives_through_its_skill {
-        Schemas.recreate(Agent.Raven)
-
-        var base = RavenTest.notification("x")
-
-        are_equal(Schemas.insert("notification", base with {notification_id: "g", sender: "gendry", operation: "OpenPullRequest"}), 1)
-        are_equal(Schemas.insert("notification", base with {notification_id: "s", sender: "samwell", operation: "OpenPullRequest", status: "opened"}), 1)
-
-        var cases = [
-            {name: "drogon_opening_pr", table: "notification", row: base with {notification_id: "r-1", operation: "OpenPullRequest"}, constraint: "notification_sender"},
-            {name: "gendry_registering_issue", table: "notification", row: base with {notification_id: "r-2", sender: "gendry"}, constraint: "notification_sender"},
-            {name: "unknown_sender", table: "notification", row: base with {notification_id: "r-3", sender: "raven"}, constraint: "notification_sender"},
-            {name: "unknown_status", table: "notification", row: base with {notification_id: "r-4", status: "ok"}, constraint: "notification_status"},
-            {name: "text_payload", table: "notification", row: base with {notification_id: "r-5", payload: "42"}, constraint: "CHECK"},
-            {name: "samwell_registering_issue", table: "notification", row: base with {notification_id: "r-6", sender: "samwell"}, constraint: "notification_sender"},
-            {name: "samwell_other_skill", table: "notification", row: base with {notification_id: "r-7", sender: "samwell", operation: "RegisterMigration"}, constraint: "notification_sender"},
-            {name: "pending_status", table: "notification", row: base with {notification_id: "r-8", sender: "samwell", operation: "OpenPullRequest", status: "pending"}, constraint: "notification_status"},
-            {name: "consumed_status", table: "notification", row: base with {notification_id: "r-9", sender: "samwell", operation: "OpenPullRequest", status: "consumed"}, constraint: "notification_status"}
-        ]
-
-        are_equal(Schemas.divergent_rejections(cases), [])
-    }
-
     describe sync_run_records_start_success_and_failure {
         Schemas.recreate(Agent.Raven)
 
         var start = {started_at: "2026-12-03T12:00:00Z", branch: "main"}
+        var ended_at = "2026-12-03T12:00:05Z"
+        var unavailable = "monorepo unavailable for execution"
+        var cases = [
+            {
+                name: "succeeded_without_commit"
+                table: "sync_run"
+                row: start with {status: "succeeded", ended_at: ended_at}
+                constraint: "CHECK"
+            },
+            {
+                name: "failed_without_operation"
+                table: "sync_run"
+                row: start with {status: "failed", ended_at: ended_at, error: unavailable}
+                constraint: "CHECK"
+            },
+            {
+                name: "ended_in_progress"
+                table: "sync_run"
+                row: start with {ended_at: ended_at}
+                constraint: "CHECK"
+            },
+            {
+                name: "unknown_status"
+                table: "sync_run"
+                row: start with {status: "stopped"}
+                constraint: "CHECK"
+            }
+        ]
+        var failed = start with {
+            status: "failed"
+            ended_at: ended_at
+            failed_operation: "clone"
+            error: unavailable
+        }
 
         are_equal(Schemas.insert("sync_run", start), 1)
-        are_equal(Sqlite.exec("UPDATE sync_run SET status = 'succeeded', ended_at = ?1, commit_sha = ?2, attempts = 1", "2026-12-03T12:00:05Z", "d5f265b8cb2cb7dc9057def13c0887c135de883d"), 1)
-
-        var cases = [
-            {name: "succeeded_without_commit", table: "sync_run", row: start with {status: "succeeded", ended_at: "2026-12-03T12:00:05Z"}, constraint: "CHECK"},
-            {name: "failed_without_operation", table: "sync_run", row: start with {status: "failed", ended_at: "2026-12-03T12:00:05Z", error: "monorepo unavailable for execution"}, constraint: "CHECK"},
-            {name: "ended_in_progress", table: "sync_run", row: start with {ended_at: "2026-12-03T12:00:05Z"}, constraint: "CHECK"},
-            {name: "unknown_status", table: "sync_run", row: start with {status: "stopped"}, constraint: "CHECK"}
-        ]
-
+        are_equal(
+            Sqlite.exec(
+                "UPDATE sync_run SET status = 'succeeded', ended_at = ?1, commit_sha = ?2, attempts = 1",
+                ended_at,
+                "d5f265b8cb2cb7dc9057def13c0887c135de883d"
+            ),
+            1
+        )
         are_equal(Schemas.divergent_rejections(cases), [])
-        are_equal(Schemas.insert("sync_run", start with {status: "failed", ended_at: "2026-12-03T12:00:05Z", failed_operation: "clone", error: "monorepo unavailable for execution"}), 1)
-    }
-
-    describe one_pull_request_per_candidate {
-        Schemas.recreate(Agent.Raven)
-
-        are_equal(Schemas.insert("pull_request", RavenTest.pull_request(100, "fix/42-extract-orders", "aaa")), 1)
-        is_true(Schemas.error("pull_request", RavenTest.pull_request(101, "fix/42-extract-orders", "aaa")).contains("UNIQUE constraint failed: pull_request.monorepo, pull_request.source_branch, pull_request.validated_commit"))
-        is_true(Schemas.error("pull_request", RavenTest.pull_request(100, "other", "bbb")).contains("UNIQUE constraint failed: pull_request.monorepo, pull_request.number"))
-        are_equal(Schemas.insert("pull_request", RavenTest.pull_request(102, "fix/42-extract-orders", "bbb")), 1)
-    }
-
-    // F09-T01: a fix pull request has the issue and no automation; a migration
-    // pull request, the automation and no issue. Exactly one of the two.
-    describe a_pull_request_is_of_an_issue_or_of_an_automation {
-        Schemas.recreate(Agent.Raven)
-
-        var fix = RavenTest.pull_request(100, "fix/42-extract-orders", "aaa")
-        var migration = RavenTest.migration_pull_request(200, "ccc")
-
-        are_equal(Schemas.insert("pull_request", fix), 1)
-        are_equal(Schemas.insert("pull_request", migration), 1)
-        are_equal(Sqlite.query("SELECT number, issue_number, automation_id FROM pull_request ORDER BY number"), [{number: 100, issue_number: 42, automation_id: null}, {number: 200, issue_number: null, automation_id: "extract-orders-legacy"}])
-
-        var cases = [
-            {name: "neither_issue_nor_automation", table: "pull_request", row: RavenTest.without_issue(RavenTest.pull_request(201, "fix/43-a", "c1")), constraint: "pull_request_subject"},
-            {name: "issue_and_automation", table: "pull_request", row: RavenTest.pull_request(202, "fix/44-a", "c2") with {automation_id: "extract-orders"}, constraint: "pull_request_subject"},
-            {name: "empty_automation", table: "pull_request", row: RavenTest.migration_pull_request(203, "c3") with {automation_id: ""}, constraint: "CHECK"},
-            {name: "issue_zero", table: "pull_request", row: RavenTest.pull_request(204, "fix/0-a", "c4") with {issue_number: 0}, constraint: "CHECK"},
-            {name: "same_migration_candidate", table: "pull_request", row: RavenTest.migration_pull_request(205, "ccc"), constraint: "UNIQUE constraint failed: pull_request.monorepo, pull_request.source_branch, pull_request.validated_commit"}
-        ]
-
-        are_equal(Schemas.divergent_rejections(cases), [])
-    }
-
-    describe issue_execution_link_does_not_duplicate {
-        Schemas.recreate(Agent.Raven)
-
-        var link = {monorepo: "owner/monorepo", issue_number: 42, execution_id: "cd1d4754-e57a-4162-8f4a-d9ab2df7f107", notification_id: "n-1", registered_at: "2026-12-03T14:01:06Z"}
-
-        are_equal(Schemas.insert("issue_execution_link", link), 1)
-        is_true(Schemas.error("issue_execution_link", link).contains("UNIQUE"))
+        are_equal(Schemas.insert("sync_run", failed), 1)
     }
 }

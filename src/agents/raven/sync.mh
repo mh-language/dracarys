@@ -1,26 +1,20 @@
-// Sync loop of the Three-Eyed Raven (F04-E02), the raven-sync service:
+// The sync loop of the Three-Eyed Raven (F04-E02), the raven-sync service:
 //
-//     mhl run src/agents/raven/sync.mh --env-file <empty file> --state-dir <the service's own>
+//     mhl run src/agents/raven/sync.mh --env-file <empty file> --state-dir <its own>
 //
-// - A loop workflow run without --resume (plan, "Daemons sem --resume"): the
-//   durable state is the copy and the Raven's SQLite, and each new process starts
-//   from zero. The trigger is the interval: RAVEN_INTERVAL between the end of a
-//   run and the start of the next one.
-// - on session_start validates the configuration (RavenConfig and
-//   DRACARYS_MAX_CYCLES), applies the schema and closes the runs left in_progress.
-//   An invalid configuration ends the process with 1 before the first run. Hooks
-//   do not run under mhl test and Name.run refuses a loop, so the loop is covered
-//   by process tests (raven/tests/sync.test.mh).
-// - Each iteration runs one sync inside try: a failure is logged and the loop
-//   goes on, so an iteration never takes the process down.
-// - DRACARYS_MAX_CYCLES (tests only) ends the run with break after that many
-//   iterations, with exit code 0. The header has no max: the loop runs until the
-//   process is stopped, and this break is what keeps lint from warning that the
-//   loop has no way to stop.
-import {SyncLoop} from "lib/sync-tools.mh"
+// - It runs without --resume (plan, "Daemons sem --resume"): the durable state is the copy
+//   and the Raven's SQLite, and each new process starts from zero. The trigger is the
+//   interval: RAVEN_INTERVAL between the end of a run and the start of the next one.
+// - on session_start validates the configuration, so an invalid one ends the process with
+//   1 before the first run. Hooks do not run under mhl test and Name.run refuses a loop,
+//   so the loop is covered by process tests (raven/tests/raven-sync.test.mh).
+// - The header has no max: the loop runs until the process is stopped. DRACARYS_MAX_CYCLES
+//   (tests only) ends it with break, and exit code 0, after that many iterations; that
+//   break also keeps lint from warning that the loop has no way to stop.
+import {SyncLoop} from "lib/sync-loop.mh"
 
 /// Keeps the local copy of the monorepo in sync with RAVEN_BRANCH and publishes the
-/// version available to Drogon in refs/dracarys/available. A failure keeps the last
+/// version available in refs/dracarys/available. A failure keeps the last
 /// valid version. It never opens pull requests nor touches the GitHub API.
 loop workflow RavenSync {
     mem cycles = 0
@@ -32,11 +26,7 @@ loop workflow RavenSync {
     step Cycle {
         self.cycles = cycles + 1
 
-        try {
-            SyncLoop.cycle()
-        } catch (e) {
-            log.error("sync iteration failed: ${e}")
-        }
+        SyncLoop.run_cycle()
 
         if (SyncLoop.is_last(cycles, SyncLoop.max_cycles())) {
             break "DRACARYS_MAX_CYCLES reached"

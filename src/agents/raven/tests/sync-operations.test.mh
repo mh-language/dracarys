@@ -1,0 +1,101 @@
+// Tests of the SyncOperations tool, raven/lib/sync-operations.mh (F04-T01, F04-T02),
+// against local bare repositories (tests/sync-support.mh). The runs that go through these
+// operations are tested in sync.test.mh.
+import {Git} from "../../common/git.mh"
+import {SyncOperations} from "../lib/sync-operations.mh"
+import {SyncSupport} from "../../tests/sync-support.mh"
+import {TestSupport} from "../../tests/support.mh"
+
+test sync_operations {
+    describe copy_state_tells_missing_valid_and_corrupt {
+        var root = TestSupport.temp_dir("sync-state")
+        var copy = fs.join(root, "copy")
+
+        are_equal(SyncOperations.copy_state(copy), "missing")
+
+        dir.create(copy)
+        are_equal(SyncOperations.copy_state(copy), "corrupt")
+
+        fs.write(fs.join(copy, "leftover.txt"), "x\n")
+        are_equal(SyncOperations.copy_state(copy), "corrupt")
+
+        fs.write(fs.join(root, "file"), "x\n")
+        are_equal(SyncOperations.copy_state(fs.join(root, "file")), "corrupt")
+
+        SyncSupport.origin(root)
+        Git.clone({dir: fs.join(root, "clone")}, SyncSupport.url(root), "main")
+        are_equal(SyncOperations.copy_state(fs.join(root, "clone")), "valid")
+
+        TestSupport.discard("sync-state")
+    }
+
+    describe available_version_is_null_until_published_and_never_reads_a_repository_above {
+        var root = TestSupport.temp_dir("sync-available")
+        var a = SyncSupport.origin(root)
+        var copy = fs.join(root, "clone")
+
+        is_null(SyncOperations.available_version(copy))
+
+        Git.clone({dir: copy}, SyncSupport.url(root), "main")
+        is_null(SyncOperations.available_version(copy))
+
+        Git.update_ref({dir: copy}, "refs/dracarys/available", a)
+        are_equal(SyncOperations.available_version(copy), a)
+
+        // A directory without .git inside a working copy that has the ref.
+        var inner = fs.join(copy, "automations")
+
+        are_equal(SyncOperations.copy_state(inner), "corrupt")
+        is_null(SyncOperations.available_version(inner))
+
+        TestSupport.discard("sync-available")
+    }
+
+    describe an_attempt_from_the_pull_does_not_fetch_first {
+        var root = TestSupport.temp_dir("sync-attempt")
+        var config = SyncSupport.config(root)
+
+        SyncSupport.origin(root)
+        Git.clone(SyncOperations.repository(config), config.url, "main")
+        SyncSupport.remove_origin(root)
+
+        var result = SyncOperations.attempt(config, "pull")
+        var unknown = SyncOperations.attempt(config, "rebase")
+
+        is_false(result.ok)
+        are_equal(result.operation, "pull")
+        are_equal(result.operations, ["pull"])
+        is_true(result.error.starts_with("GIT_PERMANENT: git pull failed"))
+        is_false(unknown.ok)
+        is_true(unknown.error.contains("unknown sync operation"))
+
+        TestSupport.discard("sync-attempt")
+    }
+
+    describe a_partial_clone_is_discarded_only_where_the_clone_wrote {
+        var root = TestSupport.temp_dir("sync-partial")
+        var created = fs.join(root, "created")
+        var emptied = fs.join(root, "emptied")
+        var absent = fs.join(root, "absent")
+        var file = fs.join(root, "file")
+
+        fs.write(fs.join(created, ".git", "HEAD"), "partial\n")
+        fs.write(fs.join(emptied, ".git", "HEAD"), "partial\n")
+
+        is_true(SyncOperations.discard_partial_clone(created, false))
+        is_true(SyncOperations.discard_partial_clone(emptied, true))
+        is_true(SyncOperations.discard_partial_clone(absent, false))
+
+        is_false(fs.exists(created))
+        is_true(dir.exists(emptied))
+        are_equal(dir.list(emptied), [])
+
+        is_true(SyncOperations.is_absent_or_empty(absent))
+        is_true(SyncOperations.is_absent_or_empty(emptied))
+
+        fs.write(file, "x\n")
+        is_false(SyncOperations.is_absent_or_empty(file))
+
+        TestSupport.discard("sync-partial")
+    }
+}

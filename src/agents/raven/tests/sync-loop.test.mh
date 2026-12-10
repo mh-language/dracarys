@@ -1,0 +1,49 @@
+// Tests of the pure rules of the SyncLoop tool, raven/lib/sync-loop.mh (F04-T04). The loop
+// itself runs as a process in raven-sync.test.mh.
+import {Agent} from "../../common/db.mh"
+import {Git} from "../../common/git.mh"
+import {SyncOperations} from "../lib/sync-operations.mh"
+import {RavenSchemaSql, SyncLoop} from "../lib/sync-loop.mh"
+import {Schemas} from "../../tests/schemas.mh"
+
+test sync_loop {
+    describe the_schema_text_is_the_schema_file {
+        are_equal(RavenSchemaSql().trim(), fs.read(Schemas.file(Agent.Raven)).trim())
+    }
+
+    describe config_from_maps_the_variables_and_holds_no_credential {
+        var config = SyncLoop.config_from({
+            DRACARYS_DATA_DIR: "/var/lib/dracarys"
+            DRACARYS_MONOREPO_URL: "https://github.com/owner/monorepo.git"
+            RAVEN_BRANCH: "main"
+            RAVEN_MAX_ATTEMPTS: "2"
+            RAVEN_RETRY_FAILURES: "GIT_TRANSIENT, GIT_PERMANENT"
+        })
+        var repository = SyncOperations.repository(config)
+
+        are_equal(config, {
+            dir: "/var/lib/dracarys/monorepo"
+            url: "https://github.com/owner/monorepo.git"
+            branch: "main"
+            max_attempts: 2
+            retry_failures: ["GIT_TRANSIENT", "GIT_PERMANENT"]
+            credential: "RAVEN_GITHUB_TOKEN"
+            timeout_variable: "RAVEN_ATTEMPT_TIMEOUT"
+        })
+        are_equal(repository, {
+            dir: "/var/lib/dracarys/monorepo"
+            credential: "RAVEN_GITHUB_TOKEN"
+            timeout_variable: "RAVEN_ATTEMPT_TIMEOUT"
+            timeout: ""
+        })
+        are_equal(Git.remote_options(repository, config.dir).env_keep, ["RAVEN_GITHUB_TOKEN"])
+    }
+
+    describe the_loop_stops_only_at_the_configured_number_of_cycles {
+        is_false(SyncLoop.is_last(1, 0))
+        is_false(SyncLoop.is_last(1000, 0))
+        is_false(SyncLoop.is_last(1, 2))
+        is_true(SyncLoop.is_last(2, 2))
+        is_true(SyncLoop.is_last(1, 1))
+    }
+}

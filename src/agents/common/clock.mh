@@ -1,69 +1,25 @@
-// Clock: the current instant in UTC and the local time of an IANA time zone.
-//
-// The local time comes from time.format(instant, layout, zone: <IANA name>), which
-// applies the zone's offset and daylight saving time. MHL uses the host's time zone
-// database when it has one and its embedded copy otherwise, so the conversion also
-// works in a container without time zone files and on Windows.
-// time.format raises on an unknown zone, on "" and on "Local", instead of falling
-// back to UTC; is_valid_time_zone tries a conversion and turns the error into false.
-// Do not rely on the case of a name: macOS accepts america/sao_paulo, Linux does not.
-
-/// Date and time of an instant on the wall clock of a time zone.
-export type LocalTime = { date: string, time: string, second: number }
-
+/// The current instant in UTC, RFC 3339 with Z. Only in tests, DRACARYS_CLOCK_OFFSET shifts
+/// it by a signed duration.
 export tool Clock {
-    // Current instant in UTC, RFC 3339 with Z. Only in tests,
-    // DRACARYS_CLOCK_OFFSET shifts the clock by a signed duration.
+    const OFFSET_VARIABLE = "DRACARYS_CLOCK_OFFSET"
+    const OFFSET_PATTERN = "-?[0-9]{1,9}(s|m|h|d)"
+
+    /// The current instant, shifted by DRACARYS_CLOCK_OFFSET when it is set.
     now_utc(): string {
-        var offset = env("DRACARYS_CLOCK_OFFSET").trim()
+        var offset = env(OFFSET_VARIABLE).trim()
 
-        if (offset.is_empty()) {
-            return time.now()
-        }
-
-        return self.shift(time.now(), offset)
+        return if (offset.is_empty()) time.now() else self.shift(time.now(), offset)
     }
 
-    // Adds a signed duration to the instant: -3h, 90m, 2d or 45s.
+    /// Adds a signed duration to the instant: -3h, 90m, 2d or 45s.
     shift(instant: string, offset: string): string {
+        // Like every message about a variable, this one never cites the value read.
         if (!self.is_valid_offset(offset)) {
-            fail("DRACARYS_CLOCK_OFFSET: expected format [-]<n>s, [-]<n>m, [-]<n>h or [-]<n>d")
+            fail("${OFFSET_VARIABLE}: expected format [-]<n>s, [-]<n>m, [-]<n>h or [-]<n>d")
         }
 
         return time.add(instant, offset)
     }
 
-    is_valid_offset(text: string): bool -> text.matches("-?[0-9]{1,9}(s|m|h|d)")
-
-    // Date, time and second of the instant in the IANA time zone.
-    local_time(instant: string, time_zone: string): LocalTime {
-        if (!self.is_valid_time_zone(time_zone)) {
-            fail("unknown time zone: ${time_zone}")
-        }
-
-        return self.parse(time.format(instant, "yyyy-MM-dd HH:mm:ss", zone: time_zone))
-    }
-
-    // True when time.format converts to the zone. The error message, which
-    // cites the name, never leaves this method.
-    is_valid_time_zone(time_zone: string): bool {
-        try {
-            return !time.format("1970-01-01T00:00:00Z", "yyyy-MM-dd", zone: time_zone).is_empty()
-        } catch (e) {
-            return false
-        }
-    }
-
-    // "YYYY-MM-DD HH:MM:SS" into {date, time, second}.
-    parse(text: string): LocalTime {
-        var clean = text.trim()
-
-        if (!clean.matches("[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")) {
-            fail("local time in unexpected format")
-        }
-
-        return {date: clean.substring(0, 10), time: clean.substring(11, 16), second: self.two_digits(clean.substring(17, 19))}
-    }
-
-    two_digits(text: string): number -> json.parse(if (text.starts_with("0")) text.substring(1, 2) else text)
+    is_valid_offset(text: string): bool -> text.matches(OFFSET_PATTERN)
 }

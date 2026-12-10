@@ -1,104 +1,152 @@
-// Support for the tests of the Three-Eyed Raven's sync (F04-T05, F04-T06): local
-// bare repositories, the environment of a raven/sync.mh process and the reading
-// of sync_run through tests/fixtures/sync-runs.mh, one process per database.
+// Support for the tests of the Three-Eyed Raven's sync (F04-T05, F04-T06).
 //
-// The repositories are built with local git only: an origin.git (bare, branch
-// main) fed by a seed working copy. The remote of the copy under test is
-// file://<root>/origin.git, so no credential and no network are involved.
-import {Shell} from "../common/shell.mh"
+// The repositories are built with local git only: an origin.git (bare, branch main) fed by
+// a seed working copy. The remote of the copy under test is file://<root>/origin.git, so
+// no credential and no network are involved.
 import {Git} from "../common/git.mh"
+import {Shell} from "../common/shell.mh"
+import {SyncConfig} from "../raven/lib/types.mh"
 import {TestSupport} from "support.mh"
 
+/// Local bare repositories, the environment and the runs of a raven/sync.mh process, and
+/// the reading of sync_run through tests/fixtures/sync-runs.mh, one process per database.
 export tool SyncSupport {
-    // git with an identity and without signing or hooks, for the test repositories.
-    git(args: string[], cwd: string): string -> Shell.must_run(["git", "-c", "user.name=dracarys-test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], {cwd: cwd, timeout: "60s", env: {GIT_CEILING_DIRECTORIES: Git.ceiling(cwd)}}).stdout.trim()
+    const BRANCH = "main"
+    const ORIGIN = "origin.git"
+    const SEED = "seed"
+    const RUNS_PREFIX = "runs: "
 
-    // Creates <root>/origin.git (bare, main) with commit A, pushed from <root>/seed.
-    // Returns the SHA of A.
+    // An identity, and no signing or hooks, so that the test repositories do not depend
+    // on the user's git configuration.
+    const GIT_SETTINGS = [
+        "-c",
+        "user.name=dracarys-test",
+        "-c",
+        "user.email=test@localhost",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null"
+    ]
+
+    /// Runs git in cwd for a test repository and returns its trimmed stdout.
+    git(args: string[], cwd: string): string {
+        var options = {cwd: cwd, timeout: "60s", env: {GIT_CEILING_DIRECTORIES: Git.ceiling(cwd)}}
+
+        return Shell.must_run(["git", ...GIT_SETTINGS, ...args], options).stdout.trim()
+    }
+
+    /// Creates <root>/origin.git (bare, main) with commit A, pushed from <root>/seed.
+    /// Returns the SHA of A.
     origin(root: string): string {
-        var seed = fs.join(root, "seed")
+        self.git(["init", "--quiet", "--bare", "-b", BRANCH, ORIGIN], root)
+        self.git(["init", "--quiet", "-b", BRANCH, SEED], root)
 
-        self.git(["init", "--quiet", "--bare", "-b", "main", "origin.git"], root)
-        self.git(["init", "--quiet", "-b", "main", "seed"], root)
+        var manifest = fs.join(self.automation_dir(root), "dracarys.json")
 
-        fs.write(fs.join(seed, "automations", "extract-orders", "dracarys.json"), "{\"id\": \"extract-orders\"}\n")
+        fs.write(manifest, "{\"id\": \"extract-orders\"}\n")
 
         return self.push(root, "A")
     }
 
-    // A new commit on main, pushed to the origin. Returns its SHA.
+    /// A new commit on main, pushed to the origin. Returns its SHA.
     commit(root: string, label: string): string {
-        fs.write(fs.join(root, "seed", "automations", "extract-orders", "VERSION"), "${label}\n")
+        self.write_version(root, label)
 
         return self.push(root, label)
     }
 
-    // Replaces main on the origin with a commit that does not descend from the
-    // current one (a rewritten history): a later pull --ff-only fails.
+    /// Replaces main on the origin with a commit that does not descend from the current
+    /// one, as a rewritten history: a later pull --ff-only fails. Returns its SHA.
     diverge(root: string, label: string): string {
-        var seed = fs.join(root, "seed")
+        var seed = fs.join(root, SEED)
 
-        fs.write(fs.join(seed, "automations", "extract-orders", "VERSION"), "${label}\n")
+        self.write_version(root, label)
         self.git(["add", "."], seed)
         self.git(["commit", "--quiet", "--amend", "-m", label], seed)
-        self.git(["push", "--quiet", "--force", fs.join(root, "origin.git"), "main"], seed)
+        self.git(["push", "--quiet", "--force", fs.join(root, ORIGIN), BRANCH], seed)
 
         return self.git(["rev-parse", "HEAD"], seed)
     }
 
-    push(root: string, label: string): string {
-        var seed = fs.join(root, "seed")
+    /// The URL of the origin under root.
+    url(root: string): string -> "file://${fs.join(root, ORIGIN)}"
 
-        self.git(["add", "."], seed)
-        self.git(["commit", "--quiet", "-m", label], seed)
-        self.git(["push", "--quiet", fs.join(root, "origin.git"), "main"], seed)
+    /// Removes the origin, as a remote that disappeared.
+    remove_origin(root: string): bool {
+        var origin = fs.join(root, ORIGIN)
 
-        return self.git(["rev-parse", "HEAD"], seed)
+        dir.clear(origin)
+        dir.delete(origin)
+
+        return true
     }
 
-    url(root: string): string -> "file://${fs.join(root, "origin.git")}"
+    /// The configuration of a run whose copy is <root>/data/monorepo and whose remote is
+    /// <root>/origin.git: two attempts, GIT_TRANSIENT retried.
+    config(root: string): SyncConfig -> {
+        dir: fs.join(root, "data", "monorepo")
+        url: self.url(root)
+        branch: BRANCH
+        max_attempts: 2
+        retry_failures: ["GIT_TRANSIENT"]
+        credential: ""
+        timeout_variable: ""
+        timeout: "60s"
+    }
 
-    // The full SHA of a ref in a working copy, or "" when it does not resolve.
+    /// The full SHA of a ref in a working copy, or "" when it does not resolve.
     rev(copy: string, ref: string): string {
         if (!dir.exists(fs.join(copy, ".git"))) {
             return ""
         }
 
-        var result = Shell.try_run(["git", "rev-parse", "--verify", "--quiet", "${ref}^{commit}"], {cwd: copy, timeout: "30s", env: {GIT_CEILING_DIRECTORIES: Git.ceiling(copy)}})
+        var argv = ["git", "rev-parse", "--verify", "--quiet", "${ref}^{commit}"]
+        var options = {cwd: copy, timeout: "30s", env: {GIT_CEILING_DIRECTORIES: Git.ceiling(copy)}}
+        var result = Shell.try_run(argv, options)
 
         return if (result.exit_code == 0) result.stdout.trim() else ""
     }
 
-    // The environment of a sync.mh process: the copy in <data>/monorepo, the
-    // database in db and the monorepo at url, with one cycle and a short interval.
+    /// The fake token of a sync.mh process, which the tests look for in its output.
+    fake_token(): string -> "ghp_k9q2_raven_process"
+
+    /// The environment of a sync.mh process: the copy in <data>/monorepo, the database in
+    /// db and the monorepo at url, with one cycle and a short interval.
     environment(data: string, db: string, url: string): any -> {
-        DRACARYS_INSTANCE_ID: "raven-test",
-        DRACARYS_DATA_DIR: data,
-        DRACARYS_MONOREPO_URL: url,
-        DRACARYS_MONOREPO: "fixtures/automations",
-        GITHUB_API_URL: "http://127.0.0.1:9",
-        RAVEN_DB: db,
-        RAVEN_BRANCH: "main",
-        RAVEN_INTERVAL: "100ms",
-        RAVEN_TIME_ZONE: "",
-        RAVEN_MAX_ATTEMPTS: "2",
-        RAVEN_ATTEMPT_TIMEOUT: "60s",
-        RAVEN_RETRY_FAILURES: "GIT_TRANSIENT",
-        RAVEN_GITHUB_TOKEN: "ghp_k9q2_raven_process",
+        DRACARYS_DATA_DIR: data
+        DRACARYS_MONOREPO_URL: url
+        DRACARYS_MONOREPO: "fixtures/automations"
+        GITHUB_API_URL: "http://127.0.0.1:9"
+        RAVEN_DB: db
+        RAVEN_BRANCH: BRANCH
+        RAVEN_INTERVAL: "100ms"
+        RAVEN_MAX_ATTEMPTS: "2"
+        RAVEN_ATTEMPT_TIMEOUT: "60s"
+        RAVEN_RETRY_FAILURES: "GIT_TRANSIENT"
+        RAVEN_GITHUB_TOKEN: self.fake_token()
         DRACARYS_MAX_CYCLES: "1"
     }
 
-    loop_file(): string -> fs.join(TestSupport.agents_root(), "raven", "sync.mh")
+    /// Runs raven/sync.mh in the foreground, with --env-file /dev/null and its own
+    /// --state-dir. Returns {exit_code, stdout, stderr}.
+    run_loop(environment: any, state: string): any ->
+        TestSupport.run_mhl_with_env(self.loop_file(), environment, state)
 
-    // Runs raven/sync.mh in the foreground, with --env-file /dev/null and its own
-    // --state-dir. Returns {exit_code, stdout, stderr}.
-    run_loop(environment: any, state: string): any -> TestSupport.run_mhl_with_env(self.loop_file(), environment, state)
-
-    // Starts raven/sync.mh in the background and returns at once. The output goes
-    // to <base>.log and the exit code to <base>.exit, when the process ends.
+    /// Starts raven/sync.mh in the background and returns at once. The output goes to
+    /// <base>.log and the exit code to <base>.exit, when the process ends.
     start(environment: any, state: string, base: string): bool {
         var script = "( \"$@\" >\"$0.log\" 2>&1; echo $? >\"$0.exit\" ) </dev/null >/dev/null 2>&1 &"
-        var argv = ["sh", "-c", script, base, os.executable(), "run", self.loop_file(), "--env-file", "/dev/null", "--state-dir", state]
+        var mhl_run = [
+            os.executable(),
+            "run",
+            self.loop_file(),
+            "--env-file",
+            "/dev/null",
+            "--state-dir",
+            state
+        ]
+        var argv = ["sh", "-c", script, base, ...mhl_run]
         var result = cmd.exec(argv, timeout: 30s, env: environment)
 
         if (result.exit_code != 0) {
@@ -108,40 +156,59 @@ export tool SyncSupport {
         return true
     }
 
-    // Waits until the file exists and contains text, for at most seconds. Returns
-    // whether it did.
+    /// Waits until the file exists and contains text, for at most seconds. Returns whether
+    /// it did.
     wait_for(file: string, text: string, seconds: number): bool {
-        var waited = 0
+        var polls = 0
 
-        while (waited < seconds * 5 && !self.contains(file, text)) {
+        while (polls < seconds * 5 && !self.has_text(file, text)) {
             time.sleep(200ms)
-            waited = waited + 1
+            polls = polls + 1
         }
 
-        return self.contains(file, text)
+        return self.has_text(file, text)
     }
 
-    contains(file: string, text: string): bool -> fs.exists(file) && fs.read(file).contains(text)
-
-    // The sync_run rows of the database at db, read by a separate process
-    // (tests/fixtures/sync-runs.mh) with RAVEN_DB pointing to it.
+    /// The sync_run rows of the database at db, read by a separate process
+    /// (tests/fixtures/sync-runs.mh) with RAVEN_DB pointing to it.
     runs(db: string, state: string): any[] {
         var fixture = fs.join(TestSupport.agents_root(), "tests", "fixtures", "sync-runs.mh")
         var result = TestSupport.run_mhl_with_env(fixture, {RAVEN_DB: db}, state)
 
         if (result.exit_code != 0) {
-            fail("sync-runs fixture failed: ${result.stderr}")
+            fail("sync-runs fixture failed for ${db}: ${result.stderr}")
         }
 
-        var line = result.stdout.split("\n").find((item) -> item.starts_with("runs: "))
+        var line = result.stdout.split("\n").find((output) -> output.starts_with(RUNS_PREFIX))
 
         if (line == null) {
-            fail("sync-runs fixture printed no runs line")
+            fail("sync-runs fixture printed no \"${RUNS_PREFIX}\" line: ${result.stdout}")
         }
 
-        return json.parse(line.substring(6, line.size()))
+        return json.parse(line.substring(RUNS_PREFIX.size(), line.size()))
     }
 
-    // The user id of the process: 0 makes permission tests meaningless.
+    /// Whether the process runs as root, which makes permission tests meaningless.
     is_root(): bool -> Shell.must_run(["id", "-u"], {timeout: "10s"}).stdout.trim() == "0"
+
+    internal automation_dir(root: string): string ->
+        fs.join(root, SEED, "automations", "extract-orders")
+
+    internal write_version(root: string, label: string): bool ->
+        fs.write(fs.join(self.automation_dir(root), "VERSION"), "${label}\n")
+
+    internal push(root: string, label: string): string {
+        var seed = fs.join(root, SEED)
+
+        self.git(["add", "."], seed)
+        self.git(["commit", "--quiet", "-m", label], seed)
+        self.git(["push", "--quiet", fs.join(root, ORIGIN), BRANCH], seed)
+
+        return self.git(["rev-parse", "HEAD"], seed)
+    }
+
+    internal loop_file(): string -> fs.join(TestSupport.agents_root(), "raven", "sync.mh")
+
+    internal has_text(file: string, text: string): bool ->
+        fs.exists(file) && fs.read(file).contains(text)
 }

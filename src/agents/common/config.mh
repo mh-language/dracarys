@@ -1,68 +1,86 @@
-// Config: typed declaration of an agent's environment variables and their
-// validation at startup.
+// Config: the typed declaration of an agent's environment variables and their validation at
+// startup. The constraints behind it:
 //
-// - problems(declaration, raw) is the rule: it takes the values read and returns
-//   "<NAME>: <problem>" for each variable with a problem, without reading the environment.
-// - require_valid(declaration) reads each variable with env() and calls fail once,
-//   with every problem. It runs in each agent's validate.mh and in the
-//   on session_start of the loops.
-// - A credential is read with env(name, sensitive: true), so the runtime masks its
-//   value in every later output and in checkpoints, whatever its name and length
-//   (MHL 3.1.0). Since MHL 3.2.0 the runtime never masks a blank value, which
-//   counts as missing here. A value of 1 to 5 characters is still masked wherever
-//   its text appears, so a short credential garbles the later output.
-// - An empty variable (or one with only spaces) counts as missing: env() cannot
-//   tell the two apart (F00-T03).
-// - No message cites the received value.
-// - The values only live in tool local variables, which do not go to the
-//   checkpoint (F00-T04). Nothing here writes to a workflow var, const or mem.
-// - A URL with credentials embedded before the host is refused with its own
-//   problem, which does not cite the value (F04-T02).
-import {Clock} from "clock.mh"
+// - A credential is read with env(name, sensitive: true), so the runtime masks its value in
+//   every later output and in checkpoints, whatever its name and length (MHL 3.1.0). Since
+//   MHL 3.2.0 the runtime never masks a blank value, which counts as missing here. A value of
+//   1 to 5 characters is still masked wherever its text appears, so a short credential
+//   garbles the later output.
+// - An empty variable (or one with only spaces) counts as missing: env() cannot tell the two
+//   apart (F00-T03).
+// - No message cites the value read, which may be a misplaced secret.
+// - The values only live in tool local variables, which do not go to the checkpoint
+//   (F00-T04). Nothing here writes to a workflow var, const or mem.
+// - A URL with credentials embedded before the host is refused with its own problem, which
+//   does not cite the value either (F04-T02).
 
-export enum VariableKind { Text, Integer, Duration, Boolean, Choice, List, TimeOfDay, TimeZone, Url, Pattern }
+/// The kind of a declared variable, which chooses the rule of its value.
+export enum VariableKind { Text, Integer, Duration, List, Url, Pattern }
 
-/// An environment variable declared by an agent. An empty default means no
-/// default. min applies to Integer; values, to Choice, List (accepted items;
-/// empty accepts any item), Url (accepted schemes) and Pattern (the regular
-/// expression, RE2, matched as a whole); description, to Pattern (the format in
-/// words, which goes into the message).
-export type Variable = { name: string, kind: VariableKind, required: bool, default: string, sensitive: bool, min?: number, values?: string[], description?: string }
+/// An environment variable declared by an agent. An empty default means no default. min
+/// applies to Integer; values, to List (accepted items; empty accepts any item), Url (accepted
+/// schemes) and Pattern (the regular expression, RE2, matched as a whole); description, to
+/// Pattern (the format in words, which goes into the message).
+export type Variable = {
+    name: string
+    kind: VariableKind
+    required: bool
+    default: string
+    sensitive: bool
+    min?: number
+    values?: string[]
+    description?: string
+}
 
+/// Declares an agent's environment variables, validates them at startup and reads them at the
+/// point of use. No message cites a value read.
 export tool Config {
-    // Constructors. Every variable starts as required; optional(v, default) relaxes it.
-    text(name: string): Variable -> {name: name, kind: VariableKind.Text, required: true, default: "", sensitive: false}
+    const MISSING = "missing"
+    const EMBEDDED_CREDENTIALS = "credentials embedded in the URL are not accepted"
+    const DURATION_FORMAT =
+        "<n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)"
 
-    integer(name: string, min: number): Variable -> {name: name, kind: VariableKind.Integer, required: true, default: "", sensitive: false, min: min}
+    // Without leading zeros, which json.parse rejects.
+    const INTEGER_PATTERN = "-?(0|[1-9][0-9]{0,14})"
 
-    duration(name: string): Variable -> {name: name, kind: VariableKind.Duration, required: true, default: "", sensitive: false}
+    // The form that the timeout of cmd.*, http.* and time.sleep accepts.
+    const DURATION_PATTERN = "[1-9][0-9]{0,8}(ms|s|m|h)"
 
-    boolean(name: string): Variable -> {name: name, kind: VariableKind.Boolean, required: true, default: "", sensitive: false}
+    /// A required text variable. Every constructor starts as required; optional relaxes it.
+    text(name: string): Variable -> self.required_variable(name, VariableKind.Text)
 
-    choice(name: string, values: string[]): Variable -> {name: name, kind: VariableKind.Choice, required: true, default: "", sensitive: false, values: values}
+    integer(name: string, min: number): Variable ->
+        self.required_variable(name, VariableKind.Integer) with { min: min }
 
-    // Comma-separated list. values restricts the items; [] accepts any item.
-    list(name: string, values: string[]): Variable -> {name: name, kind: VariableKind.List, required: true, default: "", sensitive: false, values: values}
+    duration(name: string): Variable -> self.required_variable(name, VariableKind.Duration)
 
-    time_of_day(name: string): Variable -> {name: name, kind: VariableKind.TimeOfDay, required: true, default: "", sensitive: false}
+    /// A comma-separated list. values restricts the items; [] accepts any item.
+    list(name: string, values: string[]): Variable ->
+        self.required_variable(name, VariableKind.List) with { values: values }
 
-    time_zone(name: string): Variable -> {name: name, kind: VariableKind.TimeZone, required: true, default: "", sensitive: false}
+    /// A URL with one of the accepted schemes, for example ["http", "https"].
+    url(name: string, schemes: string[]): Variable ->
+        self.required_variable(name, VariableKind.Url) with { values: schemes }
 
-    // URL with one of the accepted schemes, for example ["http", "https"].
-    url(name: string, schemes: string[]): Variable -> {name: name, kind: VariableKind.Url, required: true, default: "", sensitive: false, values: schemes}
+    /// Text that matches the regular expression (RE2) as a whole. description states the
+    /// format in words and goes into the message; the value read never does.
+    pattern(name: string, regex: string, description: string): Variable ->
+        self.required_variable(name, VariableKind.Pattern) with {
+            values: [regex]
+            description: description
+        }
 
-    // Text that matches the regular expression (RE2) as a whole. description
-    // states the format in words and goes into the message; never the received value.
-    pattern(name: string, regex: string, description: string): Variable -> {name: name, kind: VariableKind.Pattern, required: true, default: "", sensitive: false, values: [regex], description: description}
+    /// A credential: sensitive text, read with env(name, sensitive: true) (env_value).
+    credential(name: string): Variable ->
+        self.required_variable(name, VariableKind.Text) with { sensitive: true }
 
-    // Credential: sensitive text. require_valid and read pass sensitive: true to
-    // env() (env_value), which masks the value explicitly.
-    credential(name: string): Variable -> {name: name, kind: VariableKind.Text, required: true, default: "", sensitive: true}
+    /// The variable is no longer required; a default of "" means no default.
+    optional(variable: Variable, default: string): Variable ->
+        variable with { required: false, default: default }
 
-    // The variable is no longer required; a default of "" means no default.
-    optional(variable: Variable, default: string): Variable -> variable with { required: false, default: default }
-
-    // Reads each variable with env() and fails only once with every problem.
+    /// Reads each variable with env() and fails only once, with every problem. Runs in the
+    /// Raven's startup validation (raven/validate.mh) and in the on session_start of its sync
+    /// loop (raven/lib/sync-loop.mh).
     require_valid(declaration: Variable[]): bool {
         var raw = {}
 
@@ -70,121 +88,55 @@ export tool Config {
             raw[variable.name] = self.env_value(variable)
         }
 
-        var found = self.problems(declaration, raw)
+        var problems = self.problems(declaration, raw)
 
-        if (!found.is_empty()) {
-            fail("invalid configuration at startup: ${found.join("; ")}")
+        if (!problems.is_empty()) {
+            fail("invalid configuration at startup: ${problems.join("; ")}")
         }
 
         return true
     }
 
-    // Pure rule: "<NAME>: <problem>" for each variable with a problem, in
-    // declaration order. raw maps a name to the text read.
+    /// The pure rule: "<NAME>: <problem>" for each variable with a problem, in declaration
+    /// order. raw maps a name to the text read; the environment is never read here.
     problems(declaration: Variable[], raw: any): string[] {
-        var found = []
+        var problems = []
 
         for (var variable in declaration) {
             var problem = self.problem(variable, self.raw_value(raw, variable.name))
 
             if (!problem.is_empty()) {
-                found = found.append("${variable.name}: ${problem}")
+                problems = problems.append("${variable.name}: ${problem}")
             }
         }
 
-        return found
+        return problems
     }
 
-    // The problem of a variable, or "". Without a value, the default applies and is validated too.
+    /// The problem of a variable, or "". Without a value, the default applies and is
+    /// validated too.
     problem(variable: Variable, raw: string): string {
         var value = raw.trim()
 
         if (value.is_empty() && variable.required) {
-            return "missing"
+            return MISSING
         }
 
-        if (value.is_empty()) {
-            value = variable.default
-        }
-
-        if (value.is_empty() || self.is_valid(variable, value)) {
-            return ""
-        }
-
-        if (variable.kind == VariableKind.Url && self.has_embedded_credentials(value)) {
-            return "credentials embedded in the URL are not accepted"
-        }
-
-        return self.expected(variable)
+        return self.value_problem(variable, if (value.is_empty()) variable.default else value)
     }
 
     is_valid(variable: Variable, value: string): bool -> match variable.kind {
-        VariableKind.Text -> true
-        VariableKind.Integer -> self.is_valid_integer(value, variable?.min ?? 0)
-        VariableKind.Duration -> self.is_valid_duration(value)
-        VariableKind.Boolean -> value == "true" || value == "false"
-        VariableKind.Choice -> (variable?.values ?? []).contains(value)
-        VariableKind.List -> self.is_valid_list(value, variable?.values ?? [])
-        VariableKind.TimeOfDay -> value.matches("([01][0-9]|2[0-3]):[0-5][0-9]")
-        VariableKind.TimeZone -> Clock.is_valid_time_zone(value)
-        VariableKind.Url -> self.is_valid_url(value, variable?.values ?? [])
-        VariableKind.Pattern -> self.matches_pattern(value, variable?.values ?? [])
+        VariableKind.Text     -> true
+        VariableKind.Integer  -> self.is_valid_integer(value, variable?.min ?? 0)
+        VariableKind.Duration -> value.matches(DURATION_PATTERN)
+        VariableKind.List     -> self.is_valid_list(value, variable?.values ?? [])
+        VariableKind.Url      -> self.is_valid_url(value, variable?.values ?? [])
+        VariableKind.Pattern  -> self.is_valid_pattern(value, variable?.values ?? [])
     }
 
-    // The expected format, built only from the declaration's data.
-    expected(variable: Variable): string -> match variable.kind {
-        VariableKind.Text -> "expected format: text"
-        VariableKind.Integer -> "expected format: integer greater than or equal to ${variable?.min ?? 0}"
-        VariableKind.Duration -> "expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)"
-        VariableKind.Boolean -> "expected format: true or false"
-        VariableKind.Choice -> "expected format: one of ${(variable?.values ?? []).join(", ")}"
-        VariableKind.List -> self.expected_list(variable?.values ?? [])
-        VariableKind.TimeOfDay -> "expected format: HH:MM, from 00:00 to 23:59"
-        VariableKind.TimeZone -> "expected format: existing IANA time zone (for example, America/Sao_Paulo)"
-        VariableKind.Url -> "expected format: URL ${(variable?.values ?? []).map((scheme) -> "${scheme}://").join(" or ")}"
-        VariableKind.Pattern -> "expected format: ${variable?.description ?? "text"}"
-    }
-
-    expected_list(values: string[]): string {
-        if (values.is_empty()) {
-            return "expected format: comma-separated list with no empty items"
-        }
-
-        return "expected format: comma-separated list with items among ${values.join(", ")}"
-    }
-
-    // Integer without leading zeros (json.parse rejects them), at least min.
-    is_valid_integer(value: string, min: number): bool {
-        if (!value.matches("-?(0|[1-9][0-9]{0,14})")) {
-            return false
-        }
-
-        return json.parse(value) >= min
-    }
-
-    // The form accepted by the timeout: of cmd.*, http.* and time.sleep.
-    is_valid_duration(value: string): bool -> value.matches("[1-9][0-9]{0,8}(ms|s|m|h)")
-
-    is_valid_list(value: string, values: string[]): bool {
-        var items = value.split(",").map((item) -> item.trim())
-
-        if (items.any((item) -> item.is_empty())) {
-            return false
-        }
-
-        return values.is_empty() || items.all((item) -> values.contains(item))
-    }
-
-    // Without a declared expression, nothing is accepted: the declaration is incomplete.
-    matches_pattern(value: string, expressions: string[]): bool -> !expressions.is_empty() && value.matches(expressions[0])
-
-    // A URL with user or password before the host is refused: the token would go
-    // into the argv of git and into its messages (recommendation of the Phase 01 audit).
-    is_valid_url(value: string, schemes: string[]): bool -> !self.has_embedded_credentials(value) && schemes.any((scheme) -> self.url_has_scheme(value, scheme))
-
-    // True when the authority of the URL (between "://" and the first "/", "?" or
-    // "#") has an "@": https://user:token@host/… or https://user@host/…. An "@" in
-    // the path does not count, and file:/// has no authority.
+    /// True when the authority of the URL (between "://" and the first "/", "?" or "#") has an
+    /// "@": https://user:token@host/… or https://user@host/…. An "@" in the path does not
+    /// count, and file:/// has no authority.
     has_embedded_credentials(value: string): bool {
         var cut = value.split("://")
 
@@ -198,25 +150,10 @@ export tool Config {
         return authority.contains("@")
     }
 
-    // file:// takes an absolute path; the other schemes, a host.
-    url_has_scheme(value: string, scheme: string): bool {
-        if (scheme == "file") {
-            return value.matches("file:///[^ ]+")
-        }
-
-        return value.starts_with("${scheme}://") && value.substring(scheme.size() + 3, value.size()).matches("[^ /?#]+([/?#][^ ]*)?")
-    }
-
-    raw_value(raw: any, name: string): string {
-        var value = raw.get(name, "") ?? ""
-
-        return "${value}"
-    }
-
-    // Read at the point of use: the variable's value, trimmed, or the default.
-    // The name must be declared.
+    /// Reads at the point of use: the variable's value, trimmed, or its default. The name
+    /// must be declared.
     read(declaration: Variable[], name: string): string {
-        var variable = declaration.find((item) -> item.name == name)
+        var variable = declaration.find((declared) -> declared.name == name)
 
         if (variable == null) {
             fail("undeclared variable: ${name}")
@@ -227,35 +164,93 @@ export tool Config {
         return if (value.is_empty()) variable.default else value
     }
 
-    // The variable's text in the environment. A sensitive one is read with
-    // sensitive: true, which marks a non-blank value for masking (MHL 3.2.0).
-    env_value(variable: Variable): string -> if (variable.sensitive) env(variable.name, sensitive: true) else env(variable.name)
+    /// The variable's text in the environment. A sensitive one is read with sensitive: true,
+    /// which marks a non-blank value for masking (MHL 3.2.0).
+    env_value(variable: Variable): string ->
+        if (variable.sensitive) env(variable.name, sensitive: true) else env(variable.name)
 
     names(declaration: Variable[]): string[] -> declaration.map((variable) -> variable.name)
 
-    // Conversions of already validated texts.
+    /// Converts an already validated integer.
     to_integer(text: string): number -> json.parse(text.trim())
 
-    to_boolean(text: string): bool -> text.trim() == "true"
+    /// Converts an already validated list.
+    to_list(text: string): string[] ->
+        text
+            .split(",")
+            .map((item) -> item.trim())
+            .filter((item) -> !item.is_empty())
 
-    to_list(text: string): string[] -> text.split(",").map((item) -> item.trim()).filter((item) -> !item.is_empty())
+    internal required_variable(name: string, kind: VariableKind): Variable ->
+        {name: name, kind: kind, required: true, default: "", sensitive: false}
 
-    // Seconds of a validated duration: 500ms becomes 0.5 (GNU timeout does not accept ms).
-    to_seconds(duration: string): number {
-        var text = duration.trim()
-
-        if (text.ends_with("ms")) {
-            return json.parse(text.substring(0, text.size() - 2)) / 1000
+    internal value_problem(variable: Variable, value: string): string {
+        if (value.is_empty() || self.is_valid(variable, value)) {
+            return ""
         }
 
-        var amount = json.parse(text.substring(0, text.size() - 1))
-        var unit = text.substring(text.size() - 1, text.size())
-
-        return match unit {
-            "s" -> amount
-            "m" -> amount * 60
-            "h" -> amount * 3600
-            _ -> fail("invalid duration")
+        if (variable.kind == VariableKind.Url && self.has_embedded_credentials(value)) {
+            return EMBEDDED_CREDENTIALS
         }
+
+        return "expected format: ${self.format_description(variable)}"
     }
+
+    // Built only from the declaration's data, never from the value read.
+    internal format_description(variable: Variable): string -> match variable.kind {
+        VariableKind.Text     -> "text"
+        VariableKind.Integer  -> "integer greater than or equal to ${variable?.min ?? 0}"
+        VariableKind.Duration -> DURATION_FORMAT
+        VariableKind.List     -> self.list_format(variable?.values ?? [])
+        VariableKind.Url      -> self.url_format(variable?.values ?? [])
+        VariableKind.Pattern  -> variable?.description ?? "text"
+    }
+
+    internal list_format(values: string[]): string {
+        if (values.is_empty()) {
+            return "comma-separated list with no empty items"
+        }
+
+        return "comma-separated list with items among ${values.join(", ")}"
+    }
+
+    internal url_format(schemes: string[]): string ->
+        "URL ${schemes.map((scheme) -> "${scheme}://").join(" or ")}"
+
+    internal is_valid_integer(value: string, min: number): bool ->
+        value.matches(INTEGER_PATTERN) && json.parse(value) >= min
+
+    internal is_valid_list(value: string, values: string[]): bool {
+        var items = value.split(",").map((item) -> item.trim())
+
+        if (items.any((item) -> item.is_empty())) {
+            return false
+        }
+
+        return values.is_empty() || items.all((item) -> values.contains(item))
+    }
+
+    // Without a declared expression nothing is accepted: the declaration is incomplete.
+    internal is_valid_pattern(value: string, expressions: string[]): bool ->
+        !expressions.is_empty() && value.matches(expressions[0])
+
+    // A user or password before the host would carry the token into the argv of git and into
+    // its messages (recommendation of the Phase 01 audit).
+    internal is_valid_url(value: string, schemes: string[]): bool ->
+        !self.has_embedded_credentials(value) &&
+            schemes.any((scheme) -> self.has_scheme(value, scheme))
+
+    // file:// takes an absolute path; the other schemes, a host.
+    internal has_scheme(value: string, scheme: string): bool {
+        if (scheme == "file") {
+            return value.matches("file:///[^ ]+")
+        }
+
+        var prefix = "${scheme}://"
+
+        return value.starts_with(prefix) &&
+            value.substring(prefix.size(), value.size()).matches("[^ /?#]+([/?#][^ ]*)?")
+    }
+
+    internal raw_value(raw: any, name: string): string -> "${raw.get(name, "") ?? ""}"
 }

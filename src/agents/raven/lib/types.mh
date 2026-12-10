@@ -1,0 +1,39 @@
+/// What a sync run needs. dir is the local copy and url its remote. credential is the
+/// NAME of the variable that holds the token, or "" without one, as with a local file://
+/// remote. Each git command's timeout comes from the variable named in timeout_variable
+/// and, when that is "", from timeout.
+export type SyncConfig = {
+    dir: string
+    url: string
+    branch: string
+    max_attempts: number
+    retry_failures: string[]
+    credential: string
+    timeout_variable: string
+    timeout?: string
+}
+
+/// One attempt. operation is where it ended: the one that failed, or the last one that
+/// ran. operations lists the git operations it ran, in order.
+export type SyncAttempt = {
+    ok: bool
+    operation: string
+    commit_sha: string
+    error: string
+    operations: string[]
+}
+
+/// A sync run, as recorded in sync_run. available is the version available after the run,
+/// or null when there is none; operations lists every git operation of every attempt.
+/// failed_operation and error keep the last failed attempt, also on a run that succeeded
+/// after a retry.
+export type SyncOutcome = {
+    run: number
+    status: string
+    commit_sha: string
+    failed_operation: string
+    error: string
+    attempts: number
+    available?: string
+    operations: string[]
+}

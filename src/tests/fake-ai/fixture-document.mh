@@ -1,72 +1,66 @@
-// Test support: reads doc/fixtures-de-teste.md, the source of the fixture, so
-// the tests of fake-cli.mh and of test-monorepo/build.mh compare against the
-// document instead of against a second copy of its text.
+// Test support: reads doc/fixtures-de-teste.md, the source of the fixture, so that the
+// tests of fixture-patch.mh and of test-monorepo/build.mh compare against the document
+// instead of against a second copy of its text.
 //
-// MHL relative paths start from the working directory. The repository root is
-// the first directory above it (itself included) that holds the document, so
-// the tests run from the root or from any folder below it.
+// MHL relative paths start from the working directory. The repository root is the first
+// directory above it (itself included) that holds the document, so the tests run from the
+// root or from any folder below it.
 
+/// The fixture document and the versions of Selectors.cs that it holds.
 export tool FixtureDocument {
-    // Absolute path of the repository root.
+    const DOCUMENT = "doc/fixtures-de-teste.md"
+    // How many levels above the working directory the search for the document goes.
+    const LEVELS = [0, 1, 2, 3, 4, 5, 6, 7]
+
+    /// The absolute path of the repository root.
     repository_root(): string {
-        var root = self.ancestors(os.cwd()).find((path) -> fs.exists(fs.join(path, "doc", "fixtures-de-teste.md")))
+        var root = self.ancestors(os.cwd()).find((path) -> fs.exists(fs.join(path, DOCUMENT)))
 
         if (root == null) {
-            fail("doc/fixtures-de-teste.md not found above ${os.cwd()}: run the tests inside the repository")
+            fail("${DOCUMENT} not found above ${os.cwd()}: run the tests inside the repository")
         }
 
         return root
     }
 
-    // path and its parents, nearest first, up to the filesystem root.
-    ancestors(path: string): string[] {
-        var levels = [0, 1, 2, 3, 4, 5, 6, 7]
+    /// path and its parents, nearest first, up to the filesystem root.
+    ancestors(path: string): string[] -> LEVELS.map((level) -> self.ancestor(path, level)).unique()
 
-        return levels.map((level) -> levels[..level].reduce((current, n) -> fs.join(current, ".."), path)).unique()
-    }
-
-    text(): string -> fs.read(fs.join(self.repository_root(), "doc", "fixtures-de-teste.md"))
-
-    // The ```diff block of the document, ending in a newline.
+    /// The ```diff block of the document, ending in a newline.
     diff(): string {
         var blocks = self.blocks("diff")
 
         if (blocks.size() != 1) {
-            fail("doc/fixtures-de-teste.md: expected one diff block, found ${blocks.size()}")
+            fail("${DOCUMENT}: expected one diff block, found ${blocks.size()}")
         }
 
         return blocks[0]
     }
 
-    // Version A of Selectors.cs: the ```csharp block with the Selectors class.
+    /// Version A of Selectors.cs: the ```csharp block with the Selectors class.
     selectors_a(): string {
         var block = self.blocks("csharp").find((text) -> text.contains("class Selectors"))
 
         if (block == null) {
-            fail("doc/fixtures-de-teste.md: Selectors.cs of version A not found")
+            fail("${DOCUMENT}: Selectors.cs of version A not found")
         }
 
         return block
     }
 
-    // Version B of Selectors.cs, derived from the document alone: version A with
-    // the removed line of the diff replaced by the added one.
+    /// Version B of Selectors.cs, derived from the document alone: version A with the
+    /// removed line of the diff replaced by the added one.
     selectors_b(): string {
         var lines = self.diff().split("\n")
         var removed = lines.find((line) -> line.starts_with("-") && !line.starts_with("---"))
         var added = lines.find((line) -> line.starts_with("+") && !line.starts_with("+++"))
+        var version_a_line = removed.substring(1, removed.size())
+        var version_b_line = added.substring(1, added.size())
 
-        return self.selectors_a().replace(removed.substring(1, removed.size()), added.substring(1, added.size()))
+        return self.selectors_a().replace(version_a_line, version_b_line)
     }
 
-    // The fenced blocks of a language, each ending in a newline.
-    blocks(language: string): string[] {
-        var parts = self.text().split("```${language}\n")
-
-        return parts[1..].map((part) -> "${part.split("\n```")[0]}\n")
-    }
-
-    // Writes version A of Selectors.cs under root, as a copy of A would hold it.
+    /// Writes version A of Selectors.cs under root, as a copy of A would hold it.
     write_version_a(root: string): string {
         var path = fs.join(root, "automations", "extract-orders", "Selectors.cs")
 
@@ -74,4 +68,16 @@ export tool FixtureDocument {
 
         return path
     }
+
+    internal text(): string -> fs.read(fs.join(self.repository_root(), DOCUMENT))
+
+    // The fenced blocks of a language, each ending in a newline.
+    internal blocks(language: string): string[] ->
+        self.text()
+            .split("```${language}\n")[1..]
+            .map((part) -> "${part.split("\n```")[0]}\n")
+
+    // path with ".." joined levels times.
+    internal ancestor(path: string, levels: number): string ->
+        LEVELS[..levels].reduce((current, level) -> fs.join(current, ".."), path)
 }

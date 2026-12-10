@@ -10,14 +10,14 @@ namespace Dracarys.Fakes.Tests;
 /// </summary>
 public sealed class AutomationContractTests
 {
-    static readonly string[] ManifestFields = ["id", "kind", "profile", "project", "arguments", "result"];
-    static readonly string[] ProfileFields = ["os", "os_version", "architecture", "runtime", "sdk", "build_tool", "requires_desktop", "dependencies"];
+    static readonly string[] ManifestFields = ["id", "kind", "profile", "project"];
+    static readonly string[] ProfileFields = ["os", "architecture", "runtime", "build_tool", "requires_desktop"];
     static readonly string[] Automations = ["extract-orders", "extract-orders-audit", "extract-orders-winforms"];
 
     static JsonObject ReadJson(string path) => (JsonObject)JsonNode.Parse(File.ReadAllText(path))!;
 
     [Fact]
-    public void The_contract_documents_the_manifest_the_profile_the_invocation_the_result_and_the_exit_code()
+    public void The_contract_documents_the_index_the_manifest_and_the_profile()
     {
         var contract = File.ReadAllText(Path.Combine(Sources.TestMonorepo, "AUTOMATION-CONTRACT.md"));
 
@@ -28,11 +28,8 @@ public sealed class AutomationContractTests
 
         foreach (var text in new[]
         {
-            "automations/<id>/dracarys.json", "profiles/<profile>.json", "`console`", "`winforms`",
-            "--dracarys-parameters <parameters.json> --dracarys-result <result.json>",
-            "`summary`", "`data`", "`failure`", "{ \"code\": \"<CODE>\", \"message\": \"<text>\" }",
-            "`0` on success", "`DRACARYS_TARGET_URL`",
-            "`ELEMENT_NOT_FOUND` | 2", "`APPLICATION_UNAVAILABLE` | 3", "`TARGET_TIMEOUT` | 4",
+            "dracarys.json", "automation/<id>/dracarys.json", "profiles/<profile>.json", "`console`", "`winforms`",
+            "`automations`", "`profiles`", "`^[A-Za-z0-9][A-Za-z0-9._-]*$`",
         })
         {
             Assert.Contains(text, contract);
@@ -61,33 +58,26 @@ public sealed class AutomationContractTests
         Assert.Equal(kind, manifest.Text("kind"));
         Assert.Equal(profile, manifest.Text("profile"));
         Assert.Equal(project, manifest.Text("project"));
-        Assert.Equal("file", manifest.Text("result"));
-        Assert.Equal(
-            ["--dracarys-parameters", "{parameters}", "--dracarys-result", "{result}"],
-            manifest["arguments"]!.AsArray().Select(item => item!.GetValue<string>()));
         Assert.True(File.Exists(Path.Combine(folder, project)), project);
         Assert.True(File.Exists(Path.Combine(Sources.Profiles, $"{profile}.json")), profile);
     }
 
     [Theory]
-    [InlineData("linux-dotnet8-x64", "linux", "x64", "Microsoft.NETCore.App 8.0", "8.0.100", false)]
-    [InlineData("linux-dotnet8-arm64", "linux", "arm64", "Microsoft.NETCore.App 8.0", "8.0.100", false)]
-    [InlineData("windows-dotnet8-x64", "windows", "x64", "Microsoft.NETCore.App 8.0", "8.0.100", false)]
-    [InlineData("windows-dotnet-framework-48-x86", "windows", "x86", ".NETFramework 4.8", "8.0.100", true)]
-    [InlineData("linux-dotnet10-x64", "linux", "x64", "Microsoft.NETCore.App 10.0", "10.0.100", false)]
-    public void Each_test_profile_has_exactly_the_contract_fields(string id, string os, string architecture, string runtime, string sdk, bool desktop)
+    [InlineData("linux-dotnet8-x64", "linux", "x64", "Microsoft.NETCore.App 8.0", false)]
+    [InlineData("linux-dotnet8-arm64", "linux", "arm64", "Microsoft.NETCore.App 8.0", false)]
+    [InlineData("windows-dotnet8-x64", "windows", "x64", "Microsoft.NETCore.App 8.0", false)]
+    [InlineData("windows-dotnet-framework-48-x86", "windows", "x86", ".NETFramework 4.8", true)]
+    [InlineData("linux-dotnet10-x64", "linux", "x64", "Microsoft.NETCore.App 10.0", false)]
+    public void Each_test_profile_has_exactly_the_contract_fields(string id, string os, string architecture, string runtime, bool desktop)
     {
         var profile = ReadJson(Path.Combine(Sources.Profiles, $"{id}.json"));
 
         Assert.Equal(ProfileFields.Order(StringComparer.Ordinal), profile.Select(pair => pair.Key).Order(StringComparer.Ordinal));
         Assert.Equal(os, profile.Text("os"));
-        Assert.Equal("any", profile.Text("os_version"));
         Assert.Equal(architecture, profile.Text("architecture"));
         Assert.Equal(runtime, profile.Text("runtime"));
-        Assert.Equal(sdk, profile.Text("sdk"));
         Assert.Equal("dotnet", profile.Text("build_tool"));
         Assert.Equal(desktop, profile["requires_desktop"]!.GetValue<bool>());
-        Assert.Empty(profile["dependencies"]!.AsArray());
     }
 
     [Fact]

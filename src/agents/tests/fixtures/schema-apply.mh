@@ -1,43 +1,49 @@
-// Fixture of the schemas process test (F01-CA05). Opens the database of the
-// agent of DRACARYS_TEST_AGENT (Drogon, Raven, Gendry or Samwell) through its
-// <AGENT>_DB variable, checks that it is empty, applies the schema twice
-// and writes to stdout a line "objects: <json>" with the tables and the
-// indexes of sqlite_master. One fresh process per agent, so that the database
-// starts empty and its path comes from the real <AGENT>_DB.
-import {Db, Agent} from "../../common/db.mh"
-import {TestSupport} from "../support.mh"
+// Fixture of the schemas process test (F01-CA05). One fresh process per agent, so that
+// the database starts empty and its path comes from the real <AGENT>_DB.
+import {Agent, Db} from "../../common/db.mh"
+import {Schemas} from "../schemas.mh"
 
 tool SchemaFixture {
+    /// The agent of DRACARYS_TEST_AGENT. The Raven is the only agent with a schema.
     agent(): Agent -> Agent.parse(env("DRACARYS_TEST_AGENT"))
 
-    file(agent: Agent): string -> fs.join(TestSupport.agents_root(), "${agent}".to_lower(), "schema.sql")
-
+    /// Opens the agent's database through its <AGENT>_DB variable, checks that it is
+    /// empty, applies the schema twice and returns the objects of the database.
     apply_twice(agent: Agent): any[] {
-        var file = self.file(agent)
-
         Db.open(agent)
+        self.require_empty()
 
-        if (!Db.objects().is_empty()) {
-            fail("the database was not empty")
-        }
-
-        Db.apply_schema(file)
-
-        var first = Db.objects()
-
-        Db.apply_schema(file)
-
-        var second = Db.objects()
+        var first = self.applied(agent)
+        var second = self.applied(agent)
 
         if (first != second) {
-            fail("the second application changed the database objects")
+            var change = "from ${json.stringify(first)} to ${json.stringify(second)}"
+
+            fail("schema-apply: the second application changed the objects ${change}")
         }
 
         return second
     }
+
+    internal require_empty(): bool {
+        var objects = Db.objects()
+
+        if (!objects.is_empty()) {
+            fail("schema-apply: the database was not empty: ${json.stringify(objects)}")
+        }
+
+        return true
+    }
+
+    internal applied(agent: Agent): any[] {
+        Db.apply_schema(Schemas.file(agent))
+
+        return Db.objects()
+    }
 }
 
-/// Applies the agent's schema twice to an empty database and lists the objects.
+/// Applies the agent's schema twice to an empty database and prints the tables and the
+/// indexes of sqlite_master as one line, "objects: <json>".
 workflow SchemaApply {
     step Apply {
         var objects = SchemaFixture.apply_twice(SchemaFixture.agent())

@@ -1,60 +1,56 @@
-// Variables common to the four agents, the domain formats that the agents'
-// declarations repeat (absolute path, instance identifier, GitHub
-// repository) and the list of credential names that child processes do not
-// inherit. Each <agent>/validate.mh joins these to its own. The reference
-// is src/agents/VARIABLES.md (F01-T09).
+// The reference of each variable is src/agents/VARIABLES.md (F01-T09).
 import {Config, Variable} from "config.mh"
 
+/// The variables common to the agents, the domain formats that the declarations repeat
+/// (absolute path, GitHub repository) and the single list of the credentials that child
+/// processes never inherit. RavenConfig (raven/lib/raven-config.mh) joins these to its own.
 export tool CommonVariables {
+    const ABSOLUTE_PATH_PATTERN = "(/|[A-Za-z]:[\\\\/]).*"
+    const ABSOLUTE_PATH_FORMAT = "absolute path (for example, /var/lib/dracarys or C:\\Dracarys)"
+    const REPOSITORY_PATTERN = "[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+"
+    const CREDENTIAL_SUFFIX = "_TOKEN"
+    const DEFAULT_GITHUB_API_URL = "https://api.github.com"
+
+    // Shell.try_run removes these from the environment of every child, except those named in
+    // ShellOptions.env_keep: the Raven's own and the generic GitHub ones a host may carry.
+    // A new credential enters here.
+    const CREDENTIAL_NAMES = [
+        "RAVEN_GITHUB_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN"
+    ]
+
     declaration(): Variable[] -> [
-        self.identifier("DRACARYS_INSTANCE_ID"),
         self.absolute_path("DRACARYS_DATA_DIR"),
         Config.url("DRACARYS_MONOREPO_URL", ["https", "http", "file"]),
         self.repository("DRACARYS_MONOREPO"),
-        Config.optional(Config.url("GITHUB_API_URL", ["https", "http"]), "https://api.github.com")
+        Config.optional(Config.url("GITHUB_API_URL", ["https", "http"]), DEFAULT_GITHUB_API_URL)
     ]
 
-    // Absolute path on Linux, on macOS (/…) or on Windows (C:\… or C:/…).
-    // A relative one would depend on each service's working directory.
-    absolute_path(name: string): Variable -> Config.pattern(name, "(/|[A-Za-z]:[\\\\/]).*", "absolute path (for example, /var/lib/dracarys or C:\\Dracarys)")
+    /// An absolute path on Linux and macOS (/…) or on Windows (C:\… or C:/…). Never a relative
+    /// one, which would depend on the working directory of each service.
+    absolute_path(name: string): Variable ->
+        Config.pattern(name, ABSOLUTE_PATH_PATTERN, ABSOLUTE_PATH_FORMAT)
 
-    // Instance identifier: it goes into the content of the ref reservations and into the logs.
-    identifier(name: string): Variable -> Config.pattern(name, "[A-Za-z0-9][A-Za-z0-9._-]{0,62}", "1 to 63 letters, digits, dots, hyphens or underscores, starting with a letter or digit")
+    /// A GitHub repository in the owner/repo format.
+    repository(name: string): Variable -> Config.pattern(name, REPOSITORY_PATTERN, "owner/repo")
 
-    // GitHub repository in the owner/repo format.
-    repository(name: string): Variable -> Config.pattern(name, "[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+", "owner/repo")
+    /// The pattern of a GitHub repository, owner/repo, matched against the whole text: the
+    /// one rule of the variables and of the GitHub client.
+    repository_pattern(): string -> REPOSITORY_PATTERN
 
-    // Credential variable whose name Dracarys defines. Config reads it with
-    // env(name, sensitive: true), which masks the value explicitly. The _TOKEN
-    // suffix stays as the naming rule and as a second net: the runtime also masks,
-    // on its own, a name with TOKEN and a value of 6 or more characters.
+    /// A credential variable whose name Dracarys defines. Config reads it with
+    /// env(name, sensitive: true), which masks the value.
     credential(name: string): Variable {
-        if (!name.ends_with("_TOKEN")) {
-            fail("credential without the _TOKEN suffix: ${name}")
+        // The suffix is the naming rule and a second net: the runtime also masks, on its own,
+        // a name with TOKEN and a value of 6 or more characters.
+        if (!name.ends_with(CREDENTIAL_SUFFIX)) {
+            fail("credential without the ${CREDENTIAL_SUFFIX} suffix: ${name}")
         }
 
         return Config.credential(name)
     }
 
-    // The only list of the credentials that a child process does not inherit:
-    // the agents' own, the token of mhl serve, the AI providers' and the generic
-    // GitHub ones that a host may carry. Shell.try_run removes them from the
-    // child's environment, except those named in ShellOptions.env_keep. A new
-    // credential enters here.
-    credential_names(): string[] -> [
-        "DROGON_GITHUB_TOKEN",
-        "DROGON_RAVEN_TOKEN",
-        "RAVEN_GITHUB_TOKEN",
-        "GENDRY_GITHUB_TOKEN",
-        "GENDRY_RAVEN_TOKEN",
-        "SAMWELL_GITHUB_TOKEN",
-        "SAMWELL_RAVEN_TOKEN",
-        "MHL_SERVE_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "CODEX_API_KEY",
-        "COPILOT_GITHUB_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_TOKEN"
-    ]
+    /// The only list of the credentials that a child process does not inherit.
+    credential_names(): string[] -> CREDENTIAL_NAMES
 }

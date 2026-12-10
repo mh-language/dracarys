@@ -1,13 +1,13 @@
-// Tests of the pure rule of raven/validate.mh (F01-T08, F01-T10). The process
-// (mhl run with env -i) is in tests/startup.test.mh.
-import {RavenConfig} from "../validate.mh"
+// Tests of the RavenConfig tool, raven/lib/raven-config.mh (F01-T08, F01-T10). The
+// validation as a process (mhl run raven/validate.mh with env -i) is in
+// tests/startup.test.mh.
 import {Config} from "../../common/config.mh"
+import {RavenConfig} from "../lib/raven-config.mh"
 import {TestConfigs} from "../../tests/configs.mh"
 
-test validate_raven {
+test raven_config {
     describe declares_the_f01_t08_variables_in_order {
         are_equal(Config.names(RavenConfig.declaration()), [
-            "DRACARYS_INSTANCE_ID",
             "DRACARYS_DATA_DIR",
             "DRACARYS_MONOREPO_URL",
             "DRACARYS_MONOREPO",
@@ -15,7 +15,6 @@ test validate_raven {
             "RAVEN_DB",
             "RAVEN_BRANCH",
             "RAVEN_INTERVAL",
-            "RAVEN_TIME_ZONE",
             "RAVEN_MAX_ATTEMPTS",
             "RAVEN_ATTEMPT_TIMEOUT",
             "RAVEN_RETRY_FAILURES",
@@ -33,7 +32,7 @@ test validate_raven {
         var expected = TestConfigs.required(declaration).map((name) -> "${name}: missing")
 
         are_equal(RavenConfig.problems({}), expected)
-        are_equal(expected.size(), 10)
+        are_equal(expected.size(), 9)
     }
 
     describe each_required_one_missing_or_empty_is_reported_alone {
@@ -46,11 +45,12 @@ test validate_raven {
 
     describe missing_optional_ones_use_the_default {
         var declaration = RavenConfig.declaration()
-        var defaults = declaration.filter((variable) -> !variable.required).map((variable) -> "${variable.name}=${variable.default}")
+        var defaults = declaration
+            .filter((variable) -> !variable.required)
+            .map((variable) -> "${variable.name}=${variable.default}")
 
         are_equal(defaults, [
             "GITHUB_API_URL=https://api.github.com",
-            "RAVEN_TIME_ZONE=",
             "RAVEN_RETRY_FAILURES=GIT_TRANSIENT"
         ])
         are_equal(TestConfigs.divergent_optional(declaration, TestConfigs.raven()), [])
@@ -61,29 +61,35 @@ test validate_raven {
         var valid = TestConfigs.raven()
         var duration = "expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)"
         var cases = [
-            {name: "RAVEN_DB", value: "./raven.db", problem: "expected format: absolute path (for example, /var/lib/dracarys or C:\\Dracarys)"},
+            {
+                name: "RAVEN_DB"
+                value: "./raven.db"
+                problem: "expected format: absolute path (for example, /var/lib/dracarys or C:\\Dracarys)"
+            },
             {name: "RAVEN_INTERVAL", value: "5 minutes", problem: duration},
-            {name: "RAVEN_TIME_ZONE", value: "Brazil/Sao_Paulo", problem: "expected format: existing IANA time zone (for example, America/Sao_Paulo)"},
-            {name: "RAVEN_MAX_ATTEMPTS", value: "-1", problem: "expected format: integer greater than or equal to 1"},
+            {
+                name: "RAVEN_MAX_ATTEMPTS"
+                value: "-1"
+                problem: "expected format: integer greater than or equal to 1"
+            },
             {name: "RAVEN_ATTEMPT_TIMEOUT", value: "abc", problem: duration},
-            {name: "RAVEN_RETRY_FAILURES", value: "GIT_TRANSIENT,TIMEOUT", problem: "expected format: comma-separated list with items among GIT_TRANSIENT, GIT_PERMANENT"}
+            {
+                name: "RAVEN_RETRY_FAILURES"
+                value: "GIT_TRANSIENT,TIMEOUT"
+                problem: "expected format: comma-separated list with items among GIT_TRANSIENT, GIT_PERMANENT"
+            }
         ]
-        var divergent = cases.filter((item) -> TestConfigs.problems_with(declaration, valid, item.name, item.value) != ["${item.name}: ${item.problem}"])
 
-        are_equal(divergent, [])
-    }
-
-    describe reserved_time_zone_is_only_validated_when_defined {
-        var without_time_zone = TestConfigs.without(TestConfigs.raven(), "RAVEN_TIME_ZONE")
-
-        are_equal(RavenConfig.problems(without_time_zone), [])
-        are_equal(RavenConfig.problems(TestConfigs.with_value(without_time_zone, "RAVEN_TIME_ZONE", "UTC")), [])
+        are_equal(TestConfigs.divergent_formats(declaration, valid, cases), [])
     }
 
     describe credentials_are_sensitive_and_end_in_token {
         var declaration = RavenConfig.declaration()
+        var sensitive = declaration
+            .filter((variable) -> variable.sensitive)
+            .map((variable) -> variable.name)
 
         are_equal(TestConfigs.divergent_credentials(declaration), [])
-        are_equal(declaration.filter((variable) -> variable.sensitive).map((variable) -> variable.name), ["RAVEN_GITHUB_TOKEN"])
+        are_equal(sensitive, ["RAVEN_GITHUB_TOKEN"])
     }
 }

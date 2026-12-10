@@ -1,16 +1,20 @@
-// Tests of common/github.mh (F07-T01, F08-T07): the pure rules of the GitHub
-// client and its failures without a server. The calls to a real REST API
-// (create, list by label and state, labels, comments, 401 and 404) run against
-// the FakeGitHub in the E2E, src/tests/e2e/issues.test.mh, through
-// tests/fixtures/github-issues.mh; the pull request calls (branch ref, open
-// pull requests of a head, creation and its 422) run there through the
-// OpenPullRequest skill of the Raven (F08-T08, F08-T09). The responses below
-// have the shape of the FakeGitHub's (RestApi.Pulls.cs, RestApi.cs).
-import {GitHub, GitHubRepository, GitHubResponse} from "../github.mh"
+// Tests of common/github.mh (F08-T07): the pure rules of the GitHub client and its failures
+// without a server. The responses below have the shape of the FakeGitHub's
+// (RestApi.Pulls.cs, RestApi.cs).
+import {GitHub, GitHubCall, GitHubRepository, GitHubResponse} from "../github.mh"
 
 tool GitHubFixture {
-    // A repository whose token variable is not set in the test process.
-    repo(): GitHubRepository -> {api_url: "http://127.0.0.1:9/", repository: "owner-k9q2/repo-k9q2", credential: "DRACARYS_TEST_ABSENT_K9Q2_TOKEN", timeout: "2s"}
+    const SHA = "0123456789abcdef0123456789abcdef01234567"
+    const BASE_SHA = "fedcba9876543210fedcba9876543210fedcba98"
+    const FAKE_GITHUB = "http://fake-github:8080"
+
+    /// A repository whose token variable is not set in the test process.
+    repo(): GitHubRepository -> {
+        api_url: "http://127.0.0.1:9/"
+        repository: "owner-k9q2/repo-k9q2"
+        credential: "DRACARYS_TEST_ABSENT_K9Q2_TOKEN"
+        timeout: "2s"
+    }
 
     response(status: number, body: string): GitHubResponse {
         var parsed = null
@@ -24,7 +28,10 @@ tool GitHubFixture {
         return {status: status, body: body, json: parsed, error: ""}
     }
 
-    // The message of a failure of check, or "" when it passes.
+    /// A transport failure, as exchange returns it.
+    transport_failure(error: string): GitHubResponse -> {status: 0, body: "", json: null, error: error}
+
+    /// The message of a failure of check, or "" when it passes.
     check_error(method: string, path: string, response: GitHubResponse): string {
         try {
             GitHub.check(method, path, response)
@@ -35,193 +42,159 @@ tool GitHubFixture {
         }
     }
 
-    issue_json(): any -> {
-        number: 7,
-        html_url: "https://github.invalid/owner-k9q2/repo-k9q2/issues/7",
-        title: "extract-orders fails with ELEMENT_NOT_FOUND",
-        body: "## Failure data",
-        state: "open",
-        labels: [{id: 1, name: "dracarys:fix"}, {id: 2, name: "triage"}]
-    }
+    /// The message of a failure of check for a response with the status and the body.
+    check_status(method: string, path: string, status: number, body: string): string ->
+        self.check_error(method, path, self.response(status, body))
 
-    sha(): string -> "0123456789abcdef0123456789abcdef01234567"
+    sha(): string -> SHA
 
-    // A pull request as the FakeGitHub shows it (PullView).
+    /// A pull request as the FakeGitHub shows it (PullView).
     pull_json(number: number, branch: string, base: string, state: string): any -> {
-        id: 9000 + number,
-        number: number,
-        state: state,
-        title: "Fix #42: Accept both selectors",
-        body: "Fixes #42.",
-        draft: false,
-        merged: false,
-        user: {login: "raven", type: "User"},
-        head: {label: "owner-k9q2:${branch}", ref: branch, sha: self.sha()},
-        base: {label: "owner-k9q2:${base}", ref: base, sha: "fedcba9876543210fedcba9876543210fedcba98"},
-        url: "http://fake-github:8080/repos/owner-k9q2/repo-k9q2/pulls/${number}",
-        html_url: "http://fake-github:8080/owner-k9q2/repo-k9q2/pull/${number}"
+        id: 9000 + number
+        number: number
+        state: state
+        title: "Fix #42: Accept both selectors"
+        body: "Fixes #42."
+        draft: false
+        merged: false
+        user: {login: "raven", type: "User"}
+        head: {label: "owner-k9q2:${branch}", ref: branch, sha: SHA}
+        base: {label: "owner-k9q2:${base}", ref: base, sha: BASE_SHA}
+        url: "${FAKE_GITHUB}/repos/owner-k9q2/repo-k9q2/pulls/${number}"
+        html_url: "${FAKE_GITHUB}/owner-k9q2/repo-k9q2/pull/${number}"
     }
 
-    // The 422 of the FakeGitHub (and of GitHub) for an open pull request of the same head and base.
-    already_exists(): GitHubResponse -> self.response(422, "{\"message\":\"Validation Failed\",\"documentation_url\":\"https://docs.github.com/rest\",\"status\":\"422\",\"errors\":[{\"resource\":\"PullRequest\",\"code\":\"custom\",\"message\":\"A pull request already exists for owner-k9q2:fix/42-extract-orders.\"}]}")
+    /// The 422 of the FakeGitHub (and of GitHub) for an open pull request of the same head and
+    /// base.
+    duplicate_pull_response(): GitHubResponse -> self.response(
+        422,
+        "{\"message\":\"Validation Failed\",\"documentation_url\":\"https://docs.github.com/rest\"," +
+        "\"status\":\"422\",\"errors\":[{\"resource\":\"PullRequest\",\"code\":\"custom\"," +
+        "\"message\":\"A pull request already exists for owner-k9q2:fix/42-extract-orders.\"}]}"
+    )
+
+    /// A 422 "Validation Failed" with one error, given as JSON text.
+    validation_failed(error: string): GitHubResponse ->
+        self.response(422, "{\"message\":\"Validation Failed\",\"errors\":[${error}]}")
+
+    /// Whether a response with the status and an empty body succeeds.
+    is_success_status(status: number): bool -> GitHub.is_success(self.response(status, ""))
+
+    /// Whether a call built with one invalid branch is refused for that branch.
+    refuses_branch(call: string): bool {
+        try {
+            self.call_with_invalid_branch(call)
+
+            return false
+        } catch (e) {
+            return "${e}".contains("cannot go in a path")
+        }
+    }
+
+    call_with_invalid_branch(call: string): GitHubCall -> match call {
+        "ref"         -> GitHub.branch_ref_call("fix/../main")
+        "pulls_head"  -> GitHub.open_pulls_call("owner-k9q2/repo-k9q2", "a b", "main")
+        "pulls_base"  -> GitHub.open_pulls_call("owner-k9q2/repo-k9q2", "fix/42-x", "ma?in")
+        "create_head" -> GitHub.create_pull_call("t", "-x", "main", "b")
+        "create_base" -> GitHub.create_pull_call("t", "fix/42-x", "main.lock", "b")
+        _             -> fail("unknown call ${call}")
+    }
 }
 
 test github {
     describe the_url_joins_the_api_and_the_repository {
         var repo = GitHubFixture.repo() with { api_url: " https://api.github.invalid/// " }
+        var pulls_url = "https://api.github.invalid/repos/owner-k9q2/repo-k9q2/pulls"
 
-        are_equal(GitHub.url(repo, "/issues"), "https://api.github.invalid/repos/owner-k9q2/repo-k9q2/issues")
-        are_equal(GitHub.path(repo, "/issues/7/comments"), "/repos/owner-k9q2/repo-k9q2/issues/7/comments")
+        are_equal(GitHub.url(repo, "/pulls"), pulls_url)
+        are_equal(GitHub.path(repo, "/pulls/7"), "/repos/owner-k9q2/repo-k9q2/pulls/7")
     }
 
     describe a_repository_outside_owner_repo_and_an_empty_api_are_refused {
         var messages = []
+        var empty = ""
 
         for (var name in ["owner", "owner/repo/extra", "../repo", "owner/", "/repo", "owner/re po"]) {
             try {
-                GitHub.url(GitHubFixture.repo() with { repository: name }, "/issues")
+                GitHub.url(GitHubFixture.repo() with { repository: name }, "/pulls")
                 messages = messages.append("accepted ${name}")
             } catch (e) {
                 messages = messages.append("${e}".contains("GitHub: the repository must be owner/repo"))
             }
         }
 
-        are_equal(messages, [true, true, true, true, true, true])
-
-        var empty = ""
-
         try {
-            GitHub.url(GitHubFixture.repo() with { api_url: " / " }, "/issues")
+            GitHub.url(GitHubFixture.repo() with { api_url: " / " }, "/pulls")
         } catch (e) {
             empty = "${e}"
         }
 
+        are_equal(messages, [true, true, true, true, true, true])
         is_true(empty.contains("GitHub: the API URL is empty"))
     }
 
-    describe the_list_query_carries_state_labels_and_page {
-        are_equal(GitHub.list_query("open", ["dracarys:fix", "triage"], 2), {state: "open", per_page: "100", page: "2", labels: "dracarys:fix,triage"})
-        are_equal(GitHub.list_query("all", [], 1), {state: "all", per_page: "100", page: "1"})
-        are_equal([GitHub.per_page(), GitHub.max_pages()], [100, 50])
-    }
-
-    describe a_list_with_an_unknown_state_is_refused_before_any_call {
-        var message = ""
-
-        try {
-            GitHub.list_issues(GitHubFixture.repo(), "merged", ["dracarys:fix"])
-        } catch (e) {
-            message = "${e}"
-        }
-
-        is_true(message.contains("GitHub: the state of an issue list must be open, closed or all"))
-    }
-
-    describe issue_numbers_and_labels_are_checked_before_they_go_in_a_path {
-        are_equal(GitHub.number_segment(42), "42")
-        are_equal(GitHub.label_segment("dracarys:fix"), "dracarys:fix")
-
-        var refused = []
-
-        for (var number in [0, -1, 1.5]) {
-            try {
-                GitHub.number_segment(number)
-            } catch (e) {
-                refused = refused.append("${e}".contains("an issue number must be a positive integer"))
-            }
-        }
-
-        for (var label in ["a b", "a/b", "", "a?b"]) {
-            try {
-                GitHub.label_segment(label)
-            } catch (e) {
-                refused = refused.append("${e}".contains("cannot go in a path"))
-            }
-        }
-
-        are_equal(refused, [true, true, true, true, true, true, true])
-    }
-
-    describe an_issue_is_read_with_its_label_names {
-        var issue = GitHub.issue_of(GitHubFixture.issue_json())
-
-        are_equal(issue, {number: 7, html_url: "https://github.invalid/owner-k9q2/repo-k9q2/issues/7", title: "extract-orders fails with ELEMENT_NOT_FOUND", body: "## Failure data", state: "open", labels: ["dracarys:fix", "triage"]})
-        are_equal(GitHub.issue_of({number: 8, body: null}).body, "")
-        are_equal(GitHub.label_names(["a", {name: "b"}, {name: ""}, {}]), ["a", "b"])
-
-        var message = ""
-
-        try {
-            GitHub.issue_of({message: "Not Found"})
-        } catch (e) {
-            message = "${e}"
-        }
-
-        is_true(message.contains("GitHub: the response is not an issue"))
-    }
-
-    describe pull_requests_are_told_apart_from_issues {
-        is_true(GitHub.is_pull_request({number: 3, pull_request: {url: "u"}}))
-        is_false(GitHub.is_pull_request(GitHubFixture.issue_json()))
-        is_false(GitHub.is_pull_request("text"))
-    }
-
-    describe a_comment_is_read_with_its_author {
-        are_equal(GitHub.comment_of({id: 11, body: "b", user: {login: "dracarys-drogon"}}), {id: 11, body: "b", user: "dracarys-drogon"})
-        are_equal(GitHub.comment_of({id: 12}), {id: 12, body: "", user: ""})
-    }
-
     describe a_2xx_passes_and_another_status_fails_with_the_code_and_the_message {
-        are_equal(GitHubFixture.check_error("POST", "/repos/o/r/issues", GitHubFixture.response(201, "{}")), "")
-        are_equal(GitHubFixture.check_error("GET", "/repos/o/r/issues", GitHubFixture.response(200, "[]")), "")
+        var pulls = "/repos/o/r/pulls"
+        var missing_title = "{\"resource\":\"PullRequest\",\"field\":\"title\",\"code\":\"missing_field\"}"
+        var missing_title_response = GitHubFixture.validation_failed(missing_title)
+        var created = GitHubFixture.check_status("POST", pulls, 201, "{}")
+        var listed = GitHubFixture.check_status("GET", pulls, 200, "[]")
+        var not_found_body = "{\"message\":\"Not Found\"}"
+        var not_found = GitHubFixture.check_status("GET", "${pulls}/9", 404, not_found_body)
+        var invalid = GitHubFixture.check_error("POST", pulls, missing_title_response)
+        var plain = GitHubFixture.check_status("GET", pulls, 503, "service unavailable")
+        var empty = GitHubFixture.check_status("GET", pulls, 500, "")
+        var redirect = GitHubFixture.check_status("GET", pulls, 301, "")
+        var invalid_message = "GitHub POST /repos/o/r/pulls: HTTP 422: " +
+            "Validation Failed (title missing_field)"
 
-        var not_found = GitHubFixture.check_error("GET", "/repos/o/r/issues/9", GitHubFixture.response(404, "{\"message\":\"Not Found\"}"))
-        var invalid = GitHubFixture.check_error("POST", "/repos/o/r/issues", GitHubFixture.response(422, "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"Issue\",\"field\":\"title\",\"code\":\"missing_field\"}]}"))
-        var plain = GitHubFixture.check_error("GET", "/repos/o/r/issues", GitHubFixture.response(503, "service unavailable"))
-        var empty = GitHubFixture.check_error("GET", "/repos/o/r/issues", GitHubFixture.response(500, ""))
-        var redirect = GitHubFixture.check_error("GET", "/repos/o/r/issues", GitHubFixture.response(301, ""))
-
-        is_true(not_found.contains("GitHub GET /repos/o/r/issues/9: HTTP 404: Not Found"))
-        is_true(invalid.contains("GitHub POST /repos/o/r/issues: HTTP 422: Validation Failed (title missing_field)"))
-        is_true(plain.contains("GitHub GET /repos/o/r/issues: HTTP 503: service unavailable"))
+        are_equal(created, "")
+        are_equal(listed, "")
+        is_true(not_found.contains("GitHub GET /repos/o/r/pulls/9: HTTP 404: Not Found"))
+        is_true(invalid.contains(invalid_message))
+        is_true(plain.contains("GitHub GET /repos/o/r/pulls: HTTP 503: service unavailable"))
         is_true(empty.contains("HTTP 500: no message"))
         is_true(redirect.contains("HTTP 301"))
     }
 
     describe a_transport_failure_fails_with_the_method_and_the_path {
-        var response = {status: 0, body: "", json: null, error: "dial tcp 127.0.0.1:9: connection refused"}
+        var response = GitHubFixture.transport_failure("dial tcp 127.0.0.1:9: connection refused")
+        var message = GitHubFixture.check_error("GET", "/repos/o/r/pulls", response)
 
-        is_true(GitHubFixture.check_error("GET", "/repos/o/r/issues", response).contains("GitHub GET /repos/o/r/issues: dial tcp 127.0.0.1:9: connection refused"))
+        is_true(message.contains("GitHub GET /repos/o/r/pulls: dial tcp 127.0.0.1:9: connection refused"))
     }
 
-    // The exchange returns a transport failure as a value, without the token.
     describe an_unreachable_api_comes_back_as_an_error_without_the_token {
         var token = "tok_k9q2_github_never_shown"
-        var response = GitHub.exchange("GET", "http://127.0.0.1:9/repos/o/r/issues", token, "2s", {state: "open"}, null)
+        var api = "http://127.0.0.1:9/repos/o/r"
+        var response = GitHub.exchange("GET", "${api}/pulls", token, "2s", {state: "open"}, null)
+        var posted = GitHub.exchange("POST", "${api}/pulls", token, "2s", {}, {title: "t"})
+        var patched = GitHub.exchange("PATCH", "${api}/pulls/7", token, "2s", {}, {body: "b"})
 
         are_equal(response.status, 0)
         is_false(response.error.is_empty())
         is_false(response.error.contains(token))
-
-        var posted = GitHub.exchange("POST", "http://127.0.0.1:9/repos/o/r/issues", token, "2s", {}, {title: "t"})
-
         is_false(posted.error.is_empty())
         is_false(posted.error.contains(token))
+        is_false(patched.error.is_empty())
+        is_false(patched.error.contains(token))
     }
 
     describe an_unsupported_method_is_refused {
-        var response = GitHub.exchange("TRACE", "http://127.0.0.1:9/x", "t", "2s", {}, null)
+        var refusals = ["TRACE", "PUT", "DELETE"]
+            .map((method) -> GitHub.exchange(method, "http://127.0.0.1:9/x", "t", "2s", {}, null).error)
+            .map((message) -> message.contains("GitHub: unsupported method"))
 
-        is_true(response.error.contains("GitHub: unsupported method TRACE"))
+        are_equal(refusals, [true, true, true])
     }
 
-    // The token is read at the point of use: a missing one stops the call
-    // before any request, citing the variable.
+    // The token is read at the point of use, so a missing one stops the call before any
+    // request.
     describe a_missing_token_fails_citing_the_variable {
         var messages = []
 
         try {
-            GitHub.create_issue(GitHubFixture.repo(), "t", "b", ["dracarys:fix"])
+            GitHub.call(GitHubFixture.repo(), "POST", "/pulls", {}, {title: "t"})
         } catch (e) {
             messages = messages.append("${e}")
         }
@@ -238,21 +211,22 @@ test github {
     }
 
     describe the_headers_name_the_api_version {
-        are_equal(GitHub.headers(), {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "dracarys"})
+        are_equal(GitHub.headers(), {
+            "Accept": "application/vnd.github+json"
+            "X-GitHub-Api-Version": "2022-11-28"
+            "User-Agent": "dracarys"
+        })
     }
 
-    // --- Pull requests and branch refs (F08-T07) ---------------------------------
+    // Pull requests and branch refs (F08-T07).
 
-    // F09-T03: the list of the pull requests by state and head, for Samwell.
     describe the_pull_request_list_query_carries_state_head_and_page {
-        are_equal(GitHub.pulls_query("owner-k9q2/repo-k9q2", "open", "", 1), {state: "open", per_page: "100", page: "1"})
-        are_equal(GitHub.pulls_query("owner-k9q2/repo-k9q2", "closed", "migration/legacy-invoices/0123456789ab", 3), {state: "closed", per_page: "100", page: "3", head: "owner-k9q2:migration/legacy-invoices/0123456789ab"})
-        are_equal(GitHub.pulls_query("owner-k9q2/repo-k9q2", "all", "main", 2).head, "owner-k9q2:main")
-
+        var repository = "owner-k9q2/repo-k9q2"
+        var branch = "migration/legacy-invoices/0123456789ab"
         var messages = []
 
         try {
-            GitHub.pulls_query("owner-k9q2/repo-k9q2", "open", "a b", 1)
+            GitHub.pulls_query(repository, "open", "a b", 1)
         } catch (e) {
             messages = messages.append("${e}".contains("GitHub: branch \"a b\" cannot go in a path"))
         }
@@ -263,10 +237,24 @@ test github {
             messages = messages.append("${e}".contains("GitHub: the repository must be owner/repo"))
         }
 
+        are_equal(GitHub.pulls_query(repository, "open", "", 1), {
+            state: "open"
+            per_page: "100"
+            page: "1"
+        })
+        are_equal(GitHub.pulls_query(repository, "closed", branch, 3), {
+            state: "closed"
+            per_page: "100"
+            page: "3"
+            head: "owner-k9q2:${branch}"
+        })
+        are_equal(GitHub.pulls_query(repository, "all", "main", 2).head, "owner-k9q2:main")
+        are_equal([GitHub.per_page(), GitHub.max_pages()], [100, 50])
         are_equal(messages, [true, true])
     }
 
     describe a_pull_request_list_with_an_unknown_state_is_refused_before_any_call {
+        var rule = "GitHub: the state of a pull request list must be open, closed or all"
         var messages = []
 
         for (var state in ["merged", "", "OPEN"]) {
@@ -274,14 +262,13 @@ test github {
                 GitHub.list_pulls(GitHubFixture.repo(), state, "")
                 messages = messages.append("listed ${state}")
             } catch (e) {
-                messages = messages.append("${e}".contains("GitHub: the state of a pull request list must be open, closed or all"))
+                messages = messages.append("${e}".contains(rule))
             }
         }
 
         are_equal(messages, [true, true, true])
     }
 
-    // The token is read at the point of use, before any request.
     describe a_pull_request_list_reads_the_token_before_the_call {
         var messages = []
 
@@ -297,39 +284,51 @@ test github {
 
     // GitHub's list gives merged_at and no merged; a pull request gives both.
     describe merged_comes_from_merged_or_from_merged_at {
-        var closed = GitHubFixture.pull_json(101, "migration/legacy-invoices/0123456789ab", "main", "closed")
+        var branch = "migration/legacy-invoices/0123456789ab"
+        var closed = GitHubFixture.pull_json(101, branch, "main", "closed")
+        var merged_at = "2026-12-08T10:00:00Z"
 
         is_false(GitHub.pull_of(closed).merged)
         is_true(GitHub.pull_of(closed with { merged: true }).merged)
-        is_true(GitHub.pull_of(closed with { merged: null, merged_at: "2026-12-08T10:00:00Z" }).merged)
+        is_true(GitHub.pull_of(closed with { merged: null, merged_at: merged_at }).merged)
         is_false(GitHub.pull_of(closed with { merged: null, merged_at: null }).merged)
         is_false(GitHub.pull_of(closed with { merged: "true", merged_at: "" }).merged)
-        are_equal([GitHub.merged_of({}), GitHub.merged_of({merged_at: "2026-12-08T10:00:00Z"}), GitHub.merged_of({merged: false})], [false, true, false])
+        are_equal([
+            GitHub.is_merged({}),
+            GitHub.is_merged({merged_at: merged_at}),
+            GitHub.is_merged({merged: false})
+        ], [false, true, false])
     }
 
     describe the_ref_of_a_branch_is_one_get_by_its_full_name {
-        are_equal(GitHub.branch_ref_call("fix/42-extract-orders"), {method: "GET", path: "/git/ref/heads/fix/42-extract-orders", query: {}, body: null})
-        are_equal(GitHub.url(GitHubFixture.repo(), GitHub.branch_ref_call("main").path), "http://127.0.0.1:9/repos/owner-k9q2/repo-k9q2/git/ref/heads/main")
+        var main = GitHub.branch_ref_call("main")
+        var main_url = "http://127.0.0.1:9/repos/owner-k9q2/repo-k9q2/git/ref/heads/main"
+
+        are_equal(GitHub.branch_ref_call("fix/42-extract-orders"), {
+            method: "GET"
+            path: "/git/ref/heads/fix/42-extract-orders"
+            query: {}
+            body: null
+        })
+        are_equal(GitHub.url(GitHubFixture.repo(), main.path), main_url)
     }
 
     describe the_open_pull_requests_of_a_head_are_searched_by_owner_branch_and_base {
         are_equal(GitHub.open_pulls_call("owner-k9q2/repo-k9q2", "fix/42-extract-orders", "main"), {
-            method: "GET",
-            path: "/pulls",
-            query: {state: "open", head: "owner-k9q2:fix/42-extract-orders", base: "main", per_page: "100"},
+            method: "GET"
+            path: "/pulls"
+            query: {
+                state: "open"
+                head: "owner-k9q2:fix/42-extract-orders"
+                base: "main"
+                per_page: "100"
+            }
             body: null
         })
         are_equal(GitHub.owner("fixtures/automations"), "fixtures")
     }
 
     describe a_pull_request_is_created_from_a_branch_of_the_repository {
-        are_equal(GitHub.create_pull_call("Fix #42", "fix/42-extract-orders", "main", "Fixes #42."), {
-            method: "POST",
-            path: "/pulls",
-            query: {},
-            body: {title: "Fix #42", head: "fix/42-extract-orders", base: "main", body: "Fixes #42."}
-        })
-
         var message = ""
 
         try {
@@ -338,64 +337,46 @@ test github {
             message = "${e}"
         }
 
+        are_equal(GitHub.create_pull_call("Fix #42", "fix/42-extract-orders", "main", "Fixes #42."), {
+            method: "POST"
+            path: "/pulls"
+            query: {}
+            body: {title: "Fix #42", head: "fix/42-extract-orders", base: "main", body: "Fixes #42."}
+        })
         is_true(message.contains("GitHub: a pull request needs a title"))
     }
 
     describe branch_names_follow_git_rules_before_they_go_in_a_path {
-        for (var name in ["main", "fix/42-extract-orders", "migration/extract-orders/0123456789ab", "release_1.2", "a/b/c"]) {
-            is_true(GitHub.is_branch(name))
-        }
-
-        var refused = []
-
-        for (var name in ["", "fix/../main", "fix//a", "/main", "main/", "a b", "a?b", "a#b", "a%2Fb", "-main", ".hidden", "fix/.x", "main.", "main.lock", "a:b", "a~1", "a^", "ma*in", "fix\\42"]) {
-            refused = refused.append(GitHub.is_branch(name))
-        }
-
-        are_equal(refused.size(), 19)
-        is_false(refused.contains(true))
-
-        // Up to 255 characters.
+        var accepted = [
+            "main",
+            "fix/42-extract-orders",
+            "migration/extract-orders/0123456789ab",
+            "release_1.2",
+            "a/b/c"
+        ]
+        var refused = [
+            "", "fix/../main", "fix//a", "/main", "main/", "a b", "a?b", "a#b", "a%2Fb", "-main",
+            ".hidden", "fix/.x", "main.", "main.lock", "a:b", "a~1", "a^", "ma*in", "fix\\42"
+        ]
+        var calls = ["ref", "pulls_head", "pulls_base", "create_head", "create_base"]
         var long = "a"
 
+        // Up to 255 characters.
         while (long.size() < 255) {
             long = "${long}a"
         }
 
-        is_true(GitHub.is_branch(long))
-        is_false(GitHub.is_branch("${long}a"))
-
-        var messages = []
-
-        for (var call in ["ref", "pulls_head", "pulls_base", "create_head", "create_base"]) {
-            try {
-                if (call == "ref") {
-                    GitHub.branch_ref_call("fix/../main")
-                }
-
-                if (call == "pulls_head") {
-                    GitHub.open_pulls_call("owner-k9q2/repo-k9q2", "a b", "main")
-                }
-
-                if (call == "pulls_base") {
-                    GitHub.open_pulls_call("owner-k9q2/repo-k9q2", "fix/42-x", "ma?in")
-                }
-
-                if (call == "create_head") {
-                    GitHub.create_pull_call("t", "-x", "main", "b")
-                }
-
-                if (call == "create_base") {
-                    GitHub.create_pull_call("t", "fix/42-x", "main.lock", "b")
-                }
-
-                messages = messages.append("accepted ${call}")
-            } catch (e) {
-                messages = messages.append("${e}".contains("cannot go in a path"))
-            }
+        for (var name in accepted) {
+            is_true(GitHub.is_branch(name))
         }
 
-        are_equal(messages, [true, true, true, true, true])
+        are_equal(refused.size(), 19)
+        is_false(refused.map((name) -> GitHub.is_branch(name)).contains(true))
+        is_true(GitHub.is_branch(long))
+        is_false(GitHub.is_branch("${long}a"))
+        are_equal(calls.map((call) -> GitHubFixture.refuses_branch(call)), [
+            true, true, true, true, true
+        ])
     }
 
     describe the_owner_of_an_invalid_repository_is_refused {
@@ -411,13 +392,12 @@ test github {
     }
 
     describe the_commit_of_a_ref_is_read_from_its_object {
-        var ref = {ref: "refs/heads/fix/42-extract-orders", node_id: "x", url: "u", object: {sha: GitHubFixture.sha(), type: "commit", url: "u"}}
-
-        are_equal(GitHub.ref_sha(ref), GitHubFixture.sha())
-
+        var object = {sha: GitHubFixture.sha(), type: "commit", url: "u"}
+        var ref = {ref: "refs/heads/fix/42-extract-orders", node_id: "x", url: "u", object: object}
+        var not_refs = [{message: "Not Found"}, {object: {}}, {object: {sha: ""}}, [ref], "text", null]
         var refused = []
 
-        for (var json in [{message: "Not Found"}, {object: {}}, {object: {sha: ""}}, [ref], "text", null]) {
+        for (var json in not_refs) {
             try {
                 GitHub.ref_sha(json)
                 refused = refused.append(false)
@@ -426,27 +406,16 @@ test github {
             }
         }
 
+        are_equal(GitHub.ref_sha(ref), GitHubFixture.sha())
         are_equal(refused, [true, true, true, true, true, true])
     }
 
     describe a_pull_request_is_read_with_its_head_and_base {
-        are_equal(GitHub.pull_of(GitHubFixture.pull_json(100, "fix/42-extract-orders", "main", "open")), {
-            number: 100,
-            html_url: "http://fake-github:8080/owner-k9q2/repo-k9q2/pull/100",
-            state: "open",
-            title: "Fix #42: Accept both selectors",
-            body: "Fixes #42.",
-            head: "fix/42-extract-orders",
-            head_label: "owner-k9q2:fix/42-extract-orders",
-            head_sha: GitHubFixture.sha(),
-            base: "main",
-            user: "raven",
-            merged: false
-        })
-        are_equal(GitHub.pull_of({number: 5, body: null, head: "x"}), {number: 5, html_url: "", state: "", title: "", body: "", head: "", head_label: "", head_sha: "", base: "", user: "", merged: false})
-        are_equal(GitHub.pulls_of([GitHubFixture.pull_json(100, "a", "main", "open"), GitHubFixture.pull_json(101, "b", "main", "closed")]).map((pull) -> [pull.number, pull.head, pull.state]), [[100, "a", "open"], [101, "b", "closed"]])
-        are_equal(GitHub.pulls_of([]), [])
-
+        var open = GitHubFixture.pull_json(100, "fix/42-extract-orders", "main", "open")
+        var pulls = [
+            GitHubFixture.pull_json(100, "a", "main", "open"),
+            GitHubFixture.pull_json(101, "b", "main", "closed")
+        ]
         var messages = []
 
         try {
@@ -461,43 +430,120 @@ test github {
             messages = messages.append("${e}")
         }
 
+        are_equal(GitHub.pull_of(open), {
+            number: 100
+            html_url: "http://fake-github:8080/owner-k9q2/repo-k9q2/pull/100"
+            state: "open"
+            title: "Fix #42: Accept both selectors"
+            body: "Fixes #42."
+            head: "fix/42-extract-orders"
+            head_label: "owner-k9q2:fix/42-extract-orders"
+            head_sha: GitHubFixture.sha()
+            base: "main"
+            user: "raven"
+            merged: false
+        })
+        are_equal(GitHub.pull_of({number: 5, body: null, head: "x"}), {
+            number: 5
+            html_url: ""
+            state: ""
+            title: ""
+            body: ""
+            head: ""
+            head_label: ""
+            head_sha: ""
+            base: ""
+            user: ""
+            merged: false
+        })
+        are_equal(GitHub.pulls_of(pulls).map((pull) -> [pull.number, pull.head, pull.state]), [
+            [100, "a", "open"],
+            [101, "b", "closed"]
+        ])
+        are_equal(GitHub.pulls_of([]), [])
         are_equal(messages.size(), 2)
         is_true(messages[0].contains("GitHub: the response is not a pull request"))
         is_true(messages[1].contains("GitHub: the response is not a list of pull requests"))
     }
 
     describe the_422_of_an_existing_pull_request_is_told_apart_from_other_422 {
-        is_true(GitHub.already_exists(GitHubFixture.already_exists()))
-        is_true(GitHub.already_exists(GitHubFixture.response(422, "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"PullRequest\",\"code\":\"custom\",\"message\":\"A Pull Request already exists for o:b.\"}]}")))
-        is_false(GitHub.already_exists(GitHubFixture.response(422, "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"PullRequest\",\"code\":\"custom\",\"message\":\"No commits between main and fix/42-extract-orders\"}]}")))
-        is_false(GitHub.already_exists(GitHubFixture.response(422, "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"PullRequest\",\"code\":\"invalid\",\"field\":\"head\"}]}")))
-        is_false(GitHub.already_exists(GitHubFixture.response(409, "{\"message\":\"A pull request already exists for o:b.\"}")))
-        is_false(GitHub.already_exists({status: 0, body: "", json: null, error: "A pull request already exists"}))
+        var custom = "\"resource\":\"PullRequest\",\"code\":\"custom\""
+        var other_case = GitHubFixture.validation_failed(
+            "{${custom},\"message\":\"A Pull Request already exists for o:b.\"}"
+        )
+        var no_commits = GitHubFixture.validation_failed(
+            "{${custom},\"message\":\"No commits between main and fix/42-extract-orders\"}"
+        )
+        var invalid_head = GitHubFixture.validation_failed(
+            "{\"resource\":\"PullRequest\",\"code\":\"invalid\",\"field\":\"head\"}"
+        )
+        var conflict_body = "{\"message\":\"A pull request already exists for o:b.\"}"
+        var conflict = GitHubFixture.response(409, conflict_body)
+        var transport = GitHubFixture.transport_failure("A pull request already exists")
+
+        is_true(GitHub.is_duplicate_pull(GitHubFixture.duplicate_pull_response()))
+        is_true(GitHub.is_duplicate_pull(other_case))
+        is_false(GitHub.is_duplicate_pull(no_commits))
+        is_false(GitHub.is_duplicate_pull(invalid_head))
+        is_false(GitHub.is_duplicate_pull(conflict))
+        is_false(GitHub.is_duplicate_pull(transport))
     }
 
     describe only_the_transport_408_429_5xx_and_the_rate_limit_are_transient {
-        var transport = {status: 0, body: "", json: null, error: "dial tcp 127.0.0.1:9: connection refused"}
-        var transient = [transport, GitHubFixture.response(408, ""), GitHubFixture.response(429, ""), GitHubFixture.response(500, ""), GitHubFixture.response(502, "bad gateway"), GitHubFixture.response(503, ""), GitHubFixture.response(403, "{\"message\":\"API rate limit exceeded for 10.0.0.1.\"}"), GitHubFixture.response(403, "{\"message\":\"You have exceeded a secondary rate limit.\"}")]
-        var lasting = [GitHubFixture.response(200, "{}"), GitHubFixture.response(201, "{}"), GitHubFixture.response(401, "{\"message\":\"Bad credentials\"}"), GitHubFixture.response(403, "{\"message\":\"Resource not accessible by personal access token\"}"), GitHubFixture.response(404, "{\"message\":\"Not Found\"}"), GitHubFixture.already_exists(), GitHubFixture.response(400, "")]
+        var transient = [
+            GitHubFixture.transport_failure("dial tcp 127.0.0.1:9: connection refused"),
+            GitHubFixture.response(408, ""),
+            GitHubFixture.response(429, ""),
+            GitHubFixture.response(500, ""),
+            GitHubFixture.response(502, "bad gateway"),
+            GitHubFixture.response(503, ""),
+            GitHubFixture.response(403, "{\"message\":\"API rate limit exceeded for 10.0.0.1.\"}"),
+            GitHubFixture.response(403, "{\"message\":\"You have exceeded a secondary rate limit.\"}")
+        ]
+        var lasting = [
+            GitHubFixture.response(200, "{}"),
+            GitHubFixture.response(201, "{}"),
+            GitHubFixture.response(401, "{\"message\":\"Bad credentials\"}"),
+            GitHubFixture.response(403, "{\"message\":\"Resource not accessible by personal access token\"}"),
+            GitHubFixture.response(404, "{\"message\":\"Not Found\"}"),
+            GitHubFixture.duplicate_pull_response(),
+            GitHubFixture.response(400, "")
+        ]
 
-        are_equal(transient.map((response) -> GitHub.is_transient(response)), [true, true, true, true, true, true, true, true])
-        are_equal(lasting.map((response) -> GitHub.is_transient(response)), [false, false, false, false, false, false, false])
+        var transient_results = transient.map((response) -> GitHub.is_transient(response))
+        var lasting_results = lasting.map((response) -> GitHub.is_transient(response))
+
+        are_equal(transient_results, [true, true, true, true, true, true, true, true])
+        are_equal(lasting_results, [false, false, false, false, false, false, false])
     }
 
     describe only_a_2xx_without_a_transport_failure_succeeds {
-        are_equal([200, 201, 299].map((status) -> GitHub.succeeded(GitHubFixture.response(status, ""))), [true, true, true])
-        are_equal([0, 199, 301, 404, 422, 500].map((status) -> GitHub.succeeded(GitHubFixture.response(status, ""))), [false, false, false, false, false, false])
-        is_false(GitHub.succeeded({status: 200, body: "", json: null, error: "reset"}))
+        var successes = [200, 201, 299]
+            .map((status) -> GitHubFixture.is_success_status(status))
+        var failures = [0, 199, 301, 404, 422, 500]
+            .map((status) -> GitHubFixture.is_success_status(status))
+
+        are_equal(successes, [true, true, true])
+        are_equal(failures, [false, false, false, false, false, false])
+        is_false(GitHub.is_success({status: 200, body: "", json: null, error: "reset"}))
     }
 
     describe the_outcome_text_carries_the_status_and_the_message_or_the_transport_error {
-        are_equal(GitHub.outcome_text(GitHubFixture.already_exists()), "HTTP 422: Validation Failed (custom A pull request already exists for owner-k9q2:fix/42-extract-orders.)")
-        are_equal(GitHub.outcome_text({status: 0, body: "", json: null, error: "dial tcp: refused"}), "dial tcp: refused")
+        var existing = "HTTP 422: Validation Failed " +
+            "(custom A pull request already exists for owner-k9q2:fix/42-extract-orders.)"
+        var refused = GitHubFixture.transport_failure("dial tcp: refused")
+
+        are_equal(GitHub.outcome_text(GitHubFixture.duplicate_pull_response()), existing)
+        are_equal(GitHub.outcome_text(refused), "dial tcp: refused")
     }
 
-    // perform returns the response of any status and a transport failure as a
-    // value, never the token; the token is still read at the point of use.
+    // perform returns the response of any status and a transport failure as a value, never
+    // the token; the token is still read at the point of use.
     describe perform_returns_the_response_and_reads_the_token_at_the_point_of_use {
+        var token = "tok_k9q2_github_never_shown"
+        var url = GitHub.url(GitHubFixture.repo(), "/pulls")
+        var query = GitHub.open_pulls_call("owner-k9q2/repo-k9q2", "fix/42-x", "main").query
+        var response = GitHub.exchange("GET", url, token, "2s", query, null)
         var message = ""
 
         try {
@@ -507,10 +553,6 @@ test github {
         }
 
         is_true(message.contains("DRACARYS_TEST_ABSENT_K9Q2_TOKEN: missing"))
-
-        var token = "tok_k9q2_github_never_shown"
-        var response = GitHub.exchange("GET", GitHub.url(GitHubFixture.repo(), "/pulls"), token, "2s", GitHub.open_pulls_call("owner-k9q2/repo-k9q2", "fix/42-x", "main").query, null)
-
         are_equal(response.status, 0)
         is_true(GitHub.is_transient(response))
         is_false(response.error.contains(token))

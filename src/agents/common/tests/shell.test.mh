@@ -1,7 +1,34 @@
 // Tests of common/shell.mh (F01-T03, F01-T10, F01-CA06).
-import {Shell} from "../shell.mh"
+import {Shell, ShellOptions} from "../shell.mh"
 import {CommonVariables} from "../variables.mh"
 import {TestSupport} from "../../tests/support.mh"
+
+tool ShellCase {
+    /// A fixture of tests/fixtures, by file name.
+    fixture(file: string): string -> fs.join(TestSupport.agents_root(), "tests", "fixtures", file)
+
+    /// The message of the failure of Shell.must_run, or "" when the command succeeds.
+    must_run_failure(argv: string[], options: ShellOptions): string {
+        try {
+            Shell.must_run(argv, options)
+
+            return ""
+        } catch (e) {
+            return "${e}"
+        }
+    }
+
+    /// The message of the failure of Shell.try_run, which throws only on a wrong call.
+    try_run_failure(argv: string[], options: ShellOptions): string {
+        try {
+            Shell.try_run(argv, options)
+
+            return ""
+        } catch (e) {
+            return "${e}"
+        }
+    }
+}
 
 test shell {
     describe must_run_returns_the_output {
@@ -13,13 +40,7 @@ test shell {
     }
 
     describe must_run_fails_with_the_command_and_the_stderr_when_the_exit_is_3 {
-        var message = ""
-
-        try {
-            Shell.must_run(["sh", "-c", "echo nope >&2; exit 3"], {})
-        } catch (e) {
-            message = "${e}"
-        }
+        var message = ShellCase.must_run_failure(["sh", "-c", "echo nope >&2; exit 3"], {})
 
         is_true(message.contains("command failed (exit 3)"))
         is_true(message.contains("sh -c echo nope >&2; exit 3"))
@@ -27,13 +48,7 @@ test shell {
     }
 
     describe must_run_uses_the_stdout_when_the_stderr_is_empty {
-        var message = ""
-
-        try {
-            Shell.must_run(["sh", "-c", "echo error-on-stdout; exit 1"], {})
-        } catch (e) {
-            message = "${e}"
-        }
+        var message = ShellCase.must_run_failure(["sh", "-c", "echo error-on-stdout; exit 1"], {})
 
         is_true(message.contains("error-on-stdout"))
     }
@@ -68,28 +83,33 @@ test shell {
     }
 
     describe from_result_maps_timed_out_to_timeout {
-        are_equal(Shell.from_result({stdout: "partial", stderr: "", exit_code: -1, timed_out: true}, "5s"), {stdout: "", stderr: "timeout of 5s exceeded", exit_code: -1, failure: "TIMEOUT"})
-        are_equal(Shell.from_result({stdout: "out", stderr: "err", exit_code: 3, timed_out: false}, "5s"), {stdout: "out", stderr: "err", exit_code: 3, failure: ""})
-        are_equal(Shell.from_result({stdout: "out", stderr: "", exit_code: 0}, "5s"), {stdout: "out", stderr: "", exit_code: 0, failure: ""})
+        var killed = {stdout: "partial", stderr: "", exit_code: -1, timed_out: true}
+        var finished = {stdout: "out", stderr: "err", exit_code: 3, timed_out: false}
+        var timed_out = Shell.from_result(killed, "5s")
+        var exited = Shell.from_result(finished, "5s")
+        var succeeded = Shell.from_result({stdout: "out", stderr: "", exit_code: 0}, "5s")
+
+        are_equal(timed_out, {
+            stdout: ""
+            stderr: "timeout of 5s exceeded"
+            exit_code: -1
+            failure: "TIMEOUT"
+        })
+        are_equal(exited, {stdout: "out", stderr: "err", exit_code: 3, failure: ""})
+        are_equal(succeeded, {stdout: "out", stderr: "", exit_code: 0, failure: ""})
     }
 
     describe must_run_throws_on_timeout {
-        var message = ""
-
-        try {
-            Shell.must_run(["sleep", "5"], {timeout: "1s"})
-        } catch (e) {
-            message = "${e}"
-        }
+        var message = ShellCase.must_run_failure(["sleep", "5"], {timeout: "1s"})
 
         are_equal(message, "command failed (timeout of 1s exceeded): sleep 5")
     }
 
     describe timeout_from_env_ends_near_1s {
-        var root = TestSupport.agents_root()
         var state = TestSupport.temp_dir("shell-process")
+        var fixture = ShellCase.fixture("shell-timeout.mh")
         var start = time.now()
-        var result = TestSupport.run_mhl(fs.join(root, "tests", "fixtures", "shell-timeout.mh"), ["DRACARYS_TEST_TIMEOUT=1s"], state)
+        var result = TestSupport.run_mhl(fixture, ["DRACARYS_TEST_TIMEOUT=1s"], state)
         var elapsed = time.diff(time.now(), start)
 
         are_equal(result.exit_code, 1)
@@ -100,11 +120,6 @@ test shell {
     }
 
     describe timeout_without_the_variable_uses_the_default_and_without_default_fails {
-        are_equal(Shell.resolve_timeout("X_TIMEOUT", "2s", "5s"), "2s")
-        are_equal(Shell.resolve_timeout("X_TIMEOUT", " 2s ", "5s"), "2s")
-        are_equal(Shell.resolve_timeout("X_TIMEOUT", "", "5s"), "5s")
-        are_equal(Shell.resolve_timeout("", "", ""), "60s")
-
         var message = ""
 
         try {
@@ -113,34 +128,32 @@ test shell {
             message = "${e}"
         }
 
+        are_equal(Shell.resolve_timeout("X_TIMEOUT", "2s", "5s"), "2s")
+        are_equal(Shell.resolve_timeout("X_TIMEOUT", " 2s ", "5s"), "2s")
+        are_equal(Shell.resolve_timeout("X_TIMEOUT", "", "5s"), "5s")
+        are_equal(Shell.resolve_timeout("", "", ""), "60s")
         is_true(message.contains("X_TIMEOUT: missing"))
     }
 
     describe timeout_reads_the_named_variable {
-        are_equal(Shell.timeout_from({timeout_variable: "DRACARYS_TEST_UNDEFINED_VARIABLE", timeout: "7s"}), "7s")
+        var options = {timeout_variable: "DRACARYS_TEST_UNDEFINED_VARIABLE", timeout: "7s"}
+
+        are_equal(Shell.timeout_from(options), "7s")
         are_equal(Shell.timeout_from({}), "60s")
     }
 
     describe missing_executable_becomes_its_own_code {
         var result = Shell.try_run(["dracarys-missing-executable"], {})
+        var path = Shell.try_run(["/does/not/exist/dracarys-executable"], {})
 
         are_equal(result.exit_code, -2)
         are_equal(result.failure, "EXECUTABLE_NOT_FOUND")
         are_equal(result.stderr, "executable not found: dracarys-missing-executable")
-
-        var path = Shell.try_run(["/does/not/exist/dracarys-executable"], {})
-
         are_equal(path.failure, "EXECUTABLE_NOT_FOUND")
     }
 
     describe must_run_throws_with_missing_executable {
-        var message = ""
-
-        try {
-            Shell.must_run(["dracarys-missing-executable", "a"], {})
-        } catch (e) {
-            message = "${e}"
-        }
+        var message = ShellCase.must_run_failure(["dracarys-missing-executable", "a"], {})
 
         is_true(message.contains("executable not found: dracarys-missing-executable"))
     }
@@ -166,23 +179,18 @@ test shell {
     }
 
     describe sensitive_omits_the_arguments_from_the_message {
-        var message = ""
-
-        try {
-            Shell.must_run(["sh", "-c", "exit 2", "reserved-argument"], {sensitive: true})
-        } catch (e) {
-            message = "${e}"
-        }
+        var argv = ["sh", "-c", "exit 2", "reserved-argument"]
+        var message = ShellCase.must_run_failure(argv, {sensitive: true})
 
         is_true(message.contains("sh (arguments omitted)"))
         is_false(message.contains("reserved-argument"))
     }
 
     describe children_do_not_receive_the_credentials_unless_kept {
-        var root = TestSupport.agents_root()
         var state = TestSupport.temp_dir("shell-env")
-        var fixture = fs.join(root, "tests", "fixtures", "shell-env.mh")
-        var result = TestSupport.run_mhl_with_env(fixture, {"DROGON_GITHUB_TOKEN": "fixture-secret-1", "GH_TOKEN": "fixture-secret-2"}, state)
+        var environment = {"RAVEN_GITHUB_TOKEN": "fixture-secret-1", "GH_TOKEN": "fixture-secret-2"}
+        var fixture = ShellCase.fixture("shell-env.mh")
+        var result = TestSupport.run_mhl_with_env(fixture, environment, state)
         var lines = result.stdout.split("\n")
         var home = env("HOME")
 
@@ -196,57 +204,40 @@ test shell {
 
     describe removed_credentials_is_the_list_minus_env_keep {
         var all = CommonVariables.credential_names()
+        var all_but_raven = all.filter((name) -> name != "RAVEN_GITHUB_TOKEN")
 
         are_equal(Shell.removed_credentials([]), all)
-        are_equal(Shell.removed_credentials(["RAVEN_GITHUB_TOKEN"]), all.filter((name) -> name != "RAVEN_GITHUB_TOKEN"))
+        are_equal(Shell.removed_credentials(["RAVEN_GITHUB_TOKEN"]), all_but_raven)
         are_equal(Shell.removed_credentials(all), [])
         includes(all, "GITHUB_TOKEN")
         includes(all, "GH_TOKEN")
     }
 
     describe env_keep_outside_the_list_fails {
-        var message = ""
+        var options = {env_keep: ["HOME", "RAVEN_GITHUB_TOKEN", "X_GITHUB_PAT"]}
+        var expected = "env_keep: not a credential of CommonVariables.credential_names: HOME, X_GITHUB_PAT"
+        var message = ShellCase.try_run_failure(["true"], options)
 
-        try {
-            Shell.try_run(["true"], {env_keep: ["HOME", "DROGON_GITHUB_TOKEN", "X_GITHUB_PAT"]})
-        } catch (e) {
-            message = "${e}"
-        }
-
-        is_true(message.contains("env_keep: not a credential of CommonVariables.credential_names: HOME, X_GITHUB_PAT"))
+        is_true(message.contains(expected))
     }
 
     describe env_sets_variables_in_the_child_with_or_without_a_cwd {
         var print = ["sh", "-c", "printf '%s|%s' \"$DRACARYS_SHELL_PROBE\" \"$HOME\""]
+        var home = env("HOME")
+        var without_cwd = Shell.must_run(print, {env: {DRACARYS_SHELL_PROBE: "set by env"}})
+        var with_cwd = Shell.must_run(print, {cwd: "/", env: {DRACARYS_SHELL_PROBE: "with cwd"}})
 
-        are_equal(Shell.must_run(print, {env: {DRACARYS_SHELL_PROBE: "set by env"}}).stdout, "set by env|${env("HOME")}")
-        are_equal(Shell.must_run(print, {cwd: "/", env: {DRACARYS_SHELL_PROBE: "with cwd"}}).stdout, "with cwd|${env("HOME")}")
-        are_equal(Shell.must_run(print, {}).stdout, "|${env("HOME")}")
+        are_equal(without_cwd.stdout, "set by env|${home}")
+        are_equal(with_cwd.stdout, "with cwd|${home}")
+        are_equal(Shell.must_run(print, {}).stdout, "|${home}")
         are_equal(Shell.child_variables({}), {})
     }
 
     describe env_refuses_a_credential_an_invalid_name_and_a_non_text_value {
-        var credential = ""
-        var name = ""
-        var value = ""
-
-        try {
-            Shell.try_run(["true"], {env: {DRACARYS_SHELL_PROBE: "x", GITHUB_TOKEN: "env-value-never-cited"}})
-        } catch (e) {
-            credential = "${e}"
-        }
-
-        try {
-            Shell.try_run(["true"], {env: {"BAD-NAME": "x"}})
-        } catch (e) {
-            name = "${e}"
-        }
-
-        try {
-            Shell.try_run(["true"], {env: {DRACARYS_SHELL_PROBE: 1}})
-        } catch (e) {
-            value = "${e}"
-        }
+        var with_credential = {DRACARYS_SHELL_PROBE: "x", GITHUB_TOKEN: "env-value-never-cited"}
+        var credential = ShellCase.try_run_failure(["true"], {env: with_credential})
+        var name = ShellCase.try_run_failure(["true"], {env: {"BAD-NAME": "x"}})
+        var value = ShellCase.try_run_failure(["true"], {env: {DRACARYS_SHELL_PROBE: 1}})
 
         is_true(credential.contains("env: a credential reaches a child only through env_keep: GITHUB_TOKEN"))
         is_false(credential.contains("env-value-never-cited"))
@@ -276,14 +267,6 @@ test shell {
             less_than_or_equal(excerpt.size(), limit)
             is_true(excerpt.starts_with("…"))
         }
-    }
-
-    describe output_excerpt_stays_at_64_kib {
-        var large = Shell.must_run(["sh", "-c", "head -c 200000 /dev/zero | tr '\\0' a"], {}).stdout
-
-        are_equal(large.size(), 200000)
-        are_equal(Shell.excerpt(large).size(), 65536)
-        are_equal(Shell.excerpt("small"), "small")
     }
 
     describe summary_limits_the_message {

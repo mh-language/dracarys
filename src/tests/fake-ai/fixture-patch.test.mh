@@ -1,8 +1,8 @@
-// Tests of fixture-patch.mh: the MHL copy of the fixture diff
-// must be the diff of doc/fixtures-de-teste.md, and it must turn version A of
-// Selectors.cs from the document into version B.
-import {FixturePatch} from "fixture-patch.mh"
+// Tests of fixture-patch.mh: the MHL copy of the fixture diff must be the diff of
+// doc/fixtures-de-teste.md, and it must turn version A of Selectors.cs from the document
+// into version B.
 import {FixtureDocument} from "fixture-document.mh"
+import {FixturePatch} from "fixture-patch.mh"
 import {TestSupport} from "../../agents/tests/support.mh"
 
 test fixture_patch {
@@ -11,9 +11,12 @@ test fixture_patch {
     }
 
     describe the_patch_changes_only_the_file_it_names {
-        var headers = FixturePatch.text().split("\n").filter((line) -> line.starts_with("diff --git "))
+        var file = FixturePatch.file()
+        var headers = FixturePatch.text()
+            .split("\n")
+            .filter((line) -> line.starts_with("diff --git "))
 
-        are_equal(headers, ["diff --git a/${FixturePatch.file()} b/${FixturePatch.file()}"])
+        are_equal(headers, ["diff --git a/${file} b/${file}"])
     }
 
     describe version_b_of_the_document_accepts_both_selectors {
@@ -28,10 +31,11 @@ test fixture_patch {
         var root = TestSupport.temp_dir("fixture-patch")
         var file = FixtureDocument.write_version_a(root)
         var patch = fs.join(root, "..", "fixture-patch.patch")
+        var argv = ["env", "GIT_CEILING_DIRECTORIES=${fs.join(root, "..")}", "git", "apply", patch]
 
         FixturePatch.write(patch)
 
-        var result = cmd.exec(["env", "GIT_CEILING_DIRECTORIES=${fs.join(root, "..")}", "git", "apply", patch], cwd: root, timeout: 30s)
+        var result = cmd.exec(argv, cwd: root, timeout: 30s)
 
         are_equal(result.exit_code, 0)
         are_equal(fs.read(file), FixtureDocument.selectors_b())
@@ -40,7 +44,7 @@ test fixture_patch {
         TestSupport.discard("fixture-patch")
     }
 
-    describe the_summary_is_the_one_of_the_fake_provider {
+    describe the_summary_is_the_message_of_commit_b {
         are_equal(FixturePatch.summary(), "Accept both selectors")
     }
 

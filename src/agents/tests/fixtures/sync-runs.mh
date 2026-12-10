@@ -1,11 +1,10 @@
-// Fixture of the Three-Eyed Raven's process tests and of the E2E (F04-T05,
-// F04-T06): opens the Raven's database through RAVEN_DB and prints its sync_run
-// rows as one line, "runs: <json>". A separate process reads the real file,
-// while the process of mhl test stays on its test databases.
-import {Db, Agent} from "../../common/db.mh"
-import {SyncRuns} from "../../raven/lib/sync-tools.mh"
+// Fixture of the Three-Eyed Raven's process tests and of the E2E (F04-T05, F04-T06). A
+// separate process reads the real database file, while the process of mhl test stays on
+// its test databases.
+import {Agent, Db} from "../../common/db.mh"
+import {SyncRuns} from "../../raven/lib/sync-runs.mh"
 
-/// Prints the sync runs recorded in the database of RAVEN_DB.
+/// Prints the sync_run rows of the database of RAVEN_DB as one line, "runs: <json>".
 workflow SyncRunsDump {
     step Print {
         Db.open(Agent.Raven)

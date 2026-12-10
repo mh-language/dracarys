@@ -18,7 +18,7 @@ O número da fase. O spec está em `specs/fase-XX-*/spec.md`.
 
    Um critério sem evidência reproduzível conta como **não atendido**.
 4. **Coerência:** toda tarefa marcada `[x]` tem uma linha de evidência no registro do `progresso.md`. Aponte as divergências.
-5. **Desvios:** verifique se a fase respeita as regras do `AGENTS.md`: linguagem por camada, MHL 3.5.1, credenciais fora de `var`, entradas e argv, cada agente no próprio SQLite e só o Raven abrindo PRs.
+5. **Desvios:** verifique se a fase respeita as regras do `AGENTS.md`: linguagem por camada, MHL 3.5.1, credenciais fora de `var`, entradas, argv e logs, e toda mudança no monorepo por pull request.
 
 ## Conclusão
 Todos os critérios da fase foram examinados, e cada um tem um veredito com evidência.

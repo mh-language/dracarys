@@ -1,0 +1,98 @@
+// Tests of the SyncRuns tool, raven/lib/sync-runs.mh (F04-T03, F04-T04), on the Raven's
+// test database (Schemas.recreate).
+import {Agent} from "../../common/db.mh"
+import {Sync} from "../lib/sync.mh"
+import {SyncRuns} from "../lib/sync-runs.mh"
+import {Schemas} from "../../tests/schemas.mh"
+
+tool SyncRunsFixture {
+    /// The row of sync_run with that id.
+    row(run: number): any -> SyncRuns.all().find((row) -> row.id == run)
+}
+
+test sync_runs {
+    describe each_attempt_is_recorded_and_a_closed_run_is_not_rewritten {
+        Schemas.recreate(Agent.Raven)
+
+        var commit_sha = "27cfe5cd9df527957b193a885fb3b71758b70d49"
+        var run = SyncRuns.start("main")
+
+        are_equal(SyncRuns.record_attempt(run, 1), 1)
+        are_equal(SyncRuns.record_failed_attempt(run, "fetch", "GIT_TRANSIENT: first"), 1)
+        are_equal(SyncRunsFixture.row(run).status, "in_progress")
+        are_equal(SyncRunsFixture.row(run).attempts, 1)
+        are_equal(SyncRuns.record_attempt(run, 2), 1)
+
+        var outcome = Sync.new_outcome(run) with {
+            status: "succeeded"
+            commit_sha: commit_sha
+            attempts: 2
+        }
+        var late_failure = outcome with { failed_operation: "pull", error: "late" }
+
+        are_equal(SyncRuns.record_success(outcome), 1)
+        are_equal(SyncRuns.record_failure(late_failure), 0)
+        are_equal(SyncRuns.record_attempt(run, 3), 0)
+
+        var row = SyncRunsFixture.row(run)
+
+        are_equal(
+            {
+                status: row.status
+                attempts: row.attempts
+                commit_sha: row.commit_sha
+                failed_operation: row.failed_operation
+                error: row.error
+            },
+            {
+                status: "succeeded"
+                attempts: 2
+                commit_sha: commit_sha
+                failed_operation: "fetch"
+                error: "GIT_TRANSIENT: first"
+            }
+        )
+    }
+
+    describe recover_closes_the_runs_left_in_progress {
+        Schemas.recreate(Agent.Raven)
+
+        var fresh = SyncRuns.start("main")
+        var retried = SyncRuns.start("main")
+        var finished = SyncRuns.start("main")
+        var succeeded = Sync.new_outcome(finished) with {
+            commit_sha: "27cfe5cd9df527957b193a885fb3b71758b70d49"
+            attempts: 1
+        }
+
+        SyncRuns.record_attempt(retried, 2)
+        SyncRuns.record_failed_attempt(retried, "fetch", "GIT_TRANSIENT: first")
+        SyncRuns.record_success(succeeded)
+
+        are_equal(SyncRuns.recover(), 2)
+        are_equal(SyncRuns.recover(), 0)
+
+        var rows = SyncRuns.all().map((row) -> {
+            status: row.status
+            failed_operation: row.failed_operation
+            error: row.error
+            closed: row.ended_at != null
+        })
+
+        are_equal(rows, [
+            {
+                status: "failed"
+                failed_operation: "unknown"
+                error: "interrupted: the process ended before the run finished"
+                closed: true
+            },
+            {
+                status: "failed"
+                failed_operation: "fetch"
+                error: "interrupted: the process ended before the run finished (last failed attempt: GIT_TRANSIENT: first)"
+                closed: true
+            },
+            {status: "succeeded", failed_operation: null, error: null, closed: true}
+        ])
+    }
+}

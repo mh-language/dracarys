@@ -1,0 +1,95 @@
+import {Db, Sqlite} from "../../common/db.mh"
+import {SyncOutcome} from "types.mh"
+
+/// The sync_run table of raven/schema.sql (F04-T03), one row per sync run. An update
+/// matches only a run still in progress, so a closed run is never rewritten.
+export tool SyncRuns {
+    // The values of sync_run.status, and the failed_operation of a run that failed before
+    // its first git operation.
+    const IN_PROGRESS = "in_progress"
+    const SUCCEEDED = "succeeded"
+    const FAILED = "failed"
+    const UNKNOWN_OPERATION = "unknown"
+
+    const INTERRUPTED = "interrupted: the process ended before the run finished"
+    const OPEN_RUN = "id = ?1 AND status = '${IN_PROGRESS}'"
+
+    /// Records the start of a run on branch. Returns its id.
+    start(branch: string): number ->
+        Sqlite.query(
+            "INSERT INTO sync_run (started_at, branch) VALUES (?1, ?2) RETURNING id",
+            Db.now(),
+            branch
+        )[0].id
+
+    /// Records the number of the attempt that is starting.
+    record_attempt(run: number, attempts: number): number ->
+        Sqlite.exec("UPDATE sync_run SET attempts = ?2 WHERE ${OPEN_RUN}", run, attempts)
+
+    /// Records the operation and the error of an attempt that failed. The run goes on.
+    record_failed_attempt(run: number, operation: string, error: string): number ->
+        Sqlite.exec(
+            "UPDATE sync_run SET failed_operation = ?2, error = ?3 WHERE ${OPEN_RUN}",
+            run,
+            operation,
+            error
+        )
+
+    /// Closes the run as succeeded, with the available commit.
+    record_success(outcome: SyncOutcome): number ->
+        Sqlite.exec(
+            """
+            UPDATE sync_run
+            SET status = '${SUCCEEDED}', ended_at = ?2, commit_sha = ?3, attempts = ?4
+            WHERE ${OPEN_RUN}
+            """,
+            outcome.run,
+            Db.now(),
+            outcome.commit_sha,
+            outcome.attempts
+        )
+
+    /// Closes the run as failed, with the operation and the error.
+    record_failure(outcome: SyncOutcome): number ->
+        Sqlite.exec(
+            """
+            UPDATE sync_run
+            SET status = '${FAILED}', ended_at = ?2, failed_operation = ?3, error = ?4,
+                attempts = ?5
+            WHERE ${OPEN_RUN}
+            """,
+            outcome.run,
+            Db.now(),
+            outcome.failed_operation,
+            outcome.error,
+            outcome.attempts
+        )
+
+    /// Closes as failed every run left in progress, at startup, and returns how many. Such
+    /// a run belongs to a process that ended in the middle of it, and the next run starts
+    /// over, so there is nothing to resume.
+    recover(): number ->
+        Sqlite.exec(
+            """
+            UPDATE sync_run
+            SET status = '${FAILED}',
+                ended_at = ?1,
+                failed_operation = coalesce(failed_operation, '${UNKNOWN_OPERATION}'),
+                error = ?2 || coalesce(' (last failed attempt: ' || error || ')', '')
+            WHERE status = '${IN_PROGRESS}'
+            """,
+            Db.now(),
+            INTERRUPTED
+        )
+
+    /// Every row, in the order of the runs.
+    all(): any[] ->
+        Sqlite.query(
+            """
+            SELECT id, started_at, ended_at, status, branch, commit_sha, failed_operation,
+                error, attempts
+            FROM sync_run
+            ORDER BY id
+            """
+        )
+}

@@ -1,0 +1,191 @@
+// Tests of common/monorepo.mh (F05-T01): the state of the Raven's copy of the monorepo, the
+// guard that keeps a copy whose .git is not its own from being read, and the available
+// version that follows refs/dracarys/available.
+import {Monorepo} from "../monorepo.mh"
+import {Git} from "../git.mh"
+import {Shell} from "../shell.mh"
+import {TestSupport} from "../../tests/support.mh"
+
+// The copies whose .git is not their own live inside an OUTER repository of the test (never the
+// project's), in .mhl/test-tmp/monorepo-own. The outer repository has refs/dracarys/available,
+// so a read that climbed to it would return its commit instead of null.
+tool CopyCase {
+    // An identity, and no signing or hooks from the host's configuration.
+    const IDENTITY = [
+        "-c", "user.name=dracarys-test",
+        "-c", "user.email=test@localhost",
+        "-c", "commit.gpgsign=false",
+        "-c", "core.hooksPath=/dev/null"
+    ]
+
+    /// git to build the test repositories, also under Git's guard.
+    git(args: string[], cwd: string): string {
+        var options = Git.shell_options({dir: cwd}, cwd)
+
+        return Shell.must_run(["git", ...IDENTITY, ...args], options).stdout.trim()
+    }
+
+    /// A repository with one empty commit, created in parent/name. Returns its path.
+    repository(parent: string, name: string): string {
+        var path = fs.join(parent, name)
+
+        self.git(["init", "--quiet", "-b", "main", name], parent)
+        self.git(["commit", "--quiet", "--allow-empty", "-m", name], path)
+
+        return path
+    }
+
+    /// A symbolic link at path to target.
+    link(target: string, path: string): bool {
+        Shell.must_run(["ln", "-s", target, path], {timeout: "10s"})
+
+        return true
+    }
+
+    /// What a read could change in the outer repository: its config, refs and HEAD.
+    snapshot(outer: string): any -> {
+        config: fs.read(fs.join(outer, ".git", "config"))
+        refs: self.git(["for-each-ref", "--format=%(refname) %(objectname)"], outer)
+        head: self.git(["rev-parse", "HEAD"], outer)
+    }
+
+    /// Writes the files in data/monorepo, commits them and moves refs/dracarys/available to the
+    /// commit. Returns its SHA.
+    commit(data: string, files: any, message: string): string {
+        var copy = fs.join(data, "monorepo")
+
+        for (var path in files.keys()) {
+            fs.write(fs.join(copy, path), files.get(path, ""))
+        }
+
+        self.git(["add", "--all"], copy)
+        self.git(["commit", "--quiet", "--allow-empty", "-m", message], copy)
+
+        var sha = self.git(["rev-parse", "HEAD"], copy)
+
+        self.git(["update-ref", Monorepo.available_ref(), sha], copy)
+
+        return sha
+    }
+}
+
+test monorepo {
+    describe the_copy_goes_from_missing_to_valid_and_its_version_follows_the_available_ref {
+        var data = TestSupport.temp_dir("monorepo-copy")
+        var copy = Monorepo.copy_dir(data)
+
+        are_equal(copy, fs.join(data, "monorepo"))
+        are_equal(Monorepo.copy_state(copy), "missing")
+        is_null(Monorepo.available_version(copy))
+
+        dir.create(copy)
+
+        are_equal(Monorepo.copy_state(copy), "corrupt")
+
+        CopyCase.git(["init", "--quiet", "-b", "main"], copy)
+
+        are_equal(Monorepo.copy_state(copy), "valid")
+        is_null(Monorepo.available_version(copy))
+
+        var sha = CopyCase.commit(data, {"README.md": "x\n"}, "A")
+
+        are_equal(Monorepo.available_version(copy), sha)
+        are_equal(Monorepo.available_ref(), "refs/dracarys/available")
+
+        TestSupport.discard("monorepo-copy")
+    }
+
+    describe a_copy_whose_git_directory_is_not_its_own_is_corrupt_and_never_read {
+        var root = TestSupport.temp_dir("monorepo-own")
+        var outer = CopyCase.repository(root, "outer")
+        var outer_head = CopyCase.git(["rev-parse", "HEAD"], outer)
+
+        CopyCase.git(["config", "remote.origin.url", "https://outer.invalid/outer.git"], outer)
+        CopyCase.git(["update-ref", Monorepo.available_ref(), outer_head], outer)
+
+        var before = CopyCase.snapshot(outer)
+        var copy = CopyCase.repository(outer, "monorepo")
+
+        are_equal(Monorepo.copy_state(copy), "valid")
+        is_null(Monorepo.available_version(copy))
+
+        // HEAD missing: without the guard, git would take the outer repository.
+        fs.delete(fs.join(copy, ".git", "HEAD"))
+
+        are_equal(Monorepo.copy_state(copy), "corrupt")
+        is_null(Monorepo.available_version(copy))
+
+        var empty = fs.join(outer, "empty")
+
+        dir.create(fs.join(empty, ".git"))
+
+        are_equal(Monorepo.copy_state(empty), "corrupt")
+
+        // A .git file and a .git link that point to the outer git directory.
+        var pointer = fs.join(outer, "pointer")
+        var linked = fs.join(root, "linked")
+
+        dir.create(pointer)
+        fs.write(fs.join(pointer, ".git"), "gitdir: ${fs.join(outer, ".git")}\n")
+        dir.create(linked)
+        CopyCase.link(fs.join(outer, ".git"), fs.join(linked, ".git"))
+
+        are_equal(Monorepo.copy_state(pointer), "corrupt")
+        is_null(Monorepo.available_version(pointer))
+        are_equal(Monorepo.copy_state(linked), "corrupt")
+        is_null(Monorepo.available_version(linked))
+
+        // The broken copy reached through a link of its own: the ceiling stays at the parent of
+        // the link and git finds the outer repository, which the rule refuses (the copy is not
+        // the top of that work tree).
+        var alias = fs.join(root, "alias")
+
+        CopyCase.link(copy, alias)
+
+        are_equal(Monorepo.copy_state(alias), "corrupt")
+        is_null(Monorepo.available_version(alias))
+
+        // The link alone does not make a copy corrupt.
+        var real = CopyCase.repository(root, "real")
+        var real_alias = fs.join(root, "real-alias")
+
+        CopyCase.link(real, real_alias)
+
+        are_equal(Monorepo.copy_state(real_alias), "valid")
+        are_equal(CopyCase.snapshot(outer), before)
+
+        TestSupport.discard("monorepo-own")
+    }
+
+    describe the_state_of_a_copy_comes_from_git_and_fails_when_git_cannot_run {
+        var top = "\n/data/monorepo\n/data/monorepo/.git\n"
+        var windows_top = "\nC:/data/monorepo\nC:/data/monorepo/.git\n"
+        var not_a_repository =
+            "fatal: not a git repository (or any of the parent directories): .git"
+        var found = {stdout: top, stderr: "", exit_code: 0, failure: ""}
+        var not_found = {stdout: "", stderr: not_a_repository, exit_code: 128, failure: ""}
+        var timed_out = {
+            stdout: ""
+            stderr: "timeout of 60s exceeded"
+            exit_code: -1
+            failure: "TIMEOUT"
+        }
+        var message = ""
+
+        try {
+            Monorepo.repository_state(timed_out)
+        } catch (e) {
+            message = "${e}"
+        }
+
+        is_true(Monorepo.is_own_repository(top))
+        is_true(Monorepo.is_own_repository(windows_top))
+        is_false(Monorepo.is_own_repository("monorepo/\n/data\n/data/.git\n"))
+        is_false(Monorepo.is_own_repository("\n/data/monorepo\n/data/outer/.git\n"))
+        is_false(Monorepo.is_own_repository("\n\n/.git\n"))
+        is_false(Monorepo.is_own_repository(""))
+        are_equal(Monorepo.repository_state(found), "valid")
+        are_equal(Monorepo.repository_state(not_found), "corrupt")
+        are_equal(message, "GIT_TRANSIENT: git rev-parse failed (timeout of 60s exceeded)")
+    }
+}

@@ -1,53 +1,58 @@
-// E2E scenarios of the Three-Eyed Raven's sync (F04-T06, F04-E04): MO-01, MO-02,
-// MO-04 (fetch and pull), MO-05 and MO-06 of doc/cenarios-de-teste.md, with the
-// FakeGitHub of compose.test.yml and the fault injection of the fixture
-// (doc/fixtures-de-teste.md, "Respostas simuladas do Git"). Run from the
-// repository root:
+// E2E scenarios of the Three-Eyed Raven's sync (F04-T06, F04-E04): MO-01, MO-02, MO-04
+// (fetch and pull), MO-05 and MO-06 of doc/cenarios-de-teste.md, with the FakeGitHub of
+// compose.test.yml and the fault injection of the fixture (doc/fixtures-de-teste.md,
+// "Respostas simuladas do Git"). Run from the repository root:
 //
 //     docker compose -f src/tests/e2e/compose.test.yml up -d --build fake-github
 //     mhl test src/tests/e2e/sync.test.mh
 //
-// - The Raven runs on the host, with `mhl run src/agents/raven/sync.mh` and one
-//   cycle (DRACARYS_MAX_CYCLES=1), because the Dracarys image arrives in Phase 05.
-//   Each run has --env-file /dev/null, its own --state-dir, RAVEN_MAX_ATTEMPTS=2
-//   and RAVEN_RETRY_FAILURES=GIT_TRANSIENT (fixture: monitor.max_attempts and
+// - The Raven runs on the host, with `mhl run src/agents/raven/sync.mh` and one cycle
+//   (DRACARYS_MAX_CYCLES=1), because the Dracarys image arrives in Phase 05. Each run has
+//   --env-file /dev/null, its own --state-dir, RAVEN_MAX_ATTEMPTS=2 and
+//   RAVEN_RETRY_FAILURES=GIT_TRANSIENT (fixture: monitor.max_attempts and
 //   test_policy.monitor.retry), with the FakeGitHub's token-raven.
 // - Each scenario has its own bare repository, fixtures/sync-mo-<id>, built by
-//   test-monorepo/build.mh in FAKE_GITHUB_REPOS_DIR (src/tests/e2e/repos by
-//   default), which the FakeGitHub serves from /srv/git. The remote on B is the
-//   main of the bare repository moved to the SHA of B in fixture.json.
-// - A fault on git-upload-pack hits the reference discovery that starts each git
-//   command, so each unit of count is one git command that fails with 503
-//   (GIT_TRANSIENT). skip lets the next commands through first; only the
-//   requests with credentials count, because git first probes without them.
-import {TestSupport} from "../../agents/tests/support.mh"
-import {SyncSupport} from "../../agents/tests/sync-support.mh"
+//   test-monorepo/build.mh in FAKE_GITHUB_REPOS_DIR (src/tests/e2e/repos by default),
+//   which the FakeGitHub serves from /srv/git. The remote on B is the main of the bare
+//   repository moved to the SHA of B in fixture.json.
+// - A fault on git-upload-pack hits the reference discovery that starts each git command,
+//   so each unit of count is one git command that fails with 503 (GIT_TRANSIENT). skip
+//   lets the next commands through first; only the requests with credentials count,
+//   because git first probes without them.
 import {Shell} from "../../agents/common/shell.mh"
+import {SyncSupport} from "../../agents/tests/sync-support.mh"
+import {TestSupport} from "../../agents/tests/support.mh"
 
 tool SyncE2e {
-    base_url(): string -> "http://127.0.0.1:${env("FAKE_GITHUB_PORT", "18080")}"
+    const DEFAULT_PORT = "18080"
+    // The FakeGitHub's token for the Raven.
+    const TOKEN = "token-raven"
+    const START_HINT = "docker compose -f src/tests/e2e/compose.test.yml up -d --build fake-github"
 
+    /// The URL of the FakeGitHub.
+    base_url(): string -> "http://127.0.0.1:${env("FAKE_GITHUB_PORT", DEFAULT_PORT)}"
+
+    /// The root of the repository.
     repo_root(): string -> fs.join(TestSupport.agents_root(), "..", "..")
 
+    /// The folder of the repositories the FakeGitHub serves.
     repos_dir(): string {
         var configured = env("FAKE_GITHUB_REPOS_DIR").trim()
 
-        return if (configured.is_empty()) fs.join(self.repo_root(), "src", "tests", "e2e", "repos") else configured
+        if (configured.is_empty()) {
+            return fs.join(self.repo_root(), "src", "tests", "e2e", "repos")
+        }
+
+        return configured
     }
 
+    /// The path of the scenario's bare repository.
     bare(name: string): string -> fs.join(self.repos_dir(), "fixtures", "${name}.git")
 
+    /// The URL of the scenario's repository on the FakeGitHub.
     url(name: string): string -> "${self.base_url()}/fixtures/${name}.git"
 
-    is_up(): bool {
-        try {
-            return http.get(url: "${self.base_url()}/_control/state", timeout: 5s).ok
-        } catch (e) {
-            return false
-        }
-    }
-
-    // Waits up to 30 s for the FakeGitHub and forgets the faults of earlier tests.
+    /// Waits up to 30 s for the FakeGitHub and forgets the faults of earlier tests.
     require_fake(): bool {
         var tries = 0
 
@@ -57,12 +62,13 @@ tool SyncE2e {
         }
 
         if (!self.is_up()) {
-            fail("FakeGitHub not reachable at ${self.base_url()}: docker compose -f src/tests/e2e/compose.test.yml up -d --build fake-github")
+            fail("FakeGitHub not reachable at ${self.base_url()}: ${START_HINT}")
         }
 
         return self.reset()
     }
 
+    /// Forgets the faults and the state of the FakeGitHub.
     reset(): bool {
         var response = http.post(url: "${self.base_url()}/_control/reset", timeout: 10s)
 
@@ -73,8 +79,13 @@ tool SyncE2e {
         return true
     }
 
-    fault(body: any): bool {
-        var response = http.post(url: "${self.base_url()}/_control/faults", body: body, timeout: 10s)
+    /// Injects a fault, as in doc/fixtures-de-teste.md.
+    inject_fault(fault: any): bool {
+        var response = http.post(
+            url: "${self.base_url()}/_control/faults",
+            body: fault,
+            timeout: 10s
+        )
 
         if (response.status != 201) {
             fail("POST /_control/faults: HTTP ${response.status}")
@@ -83,27 +94,15 @@ tool SyncE2e {
         return true
     }
 
-    faults(): any[] -> http.get(url: "${self.base_url()}/_control/faults", timeout: 10s, raise_for_status: true).json.faults
+    /// The faults still pending.
+    faults(): any[] ->
+        http.get(
+            url: "${self.base_url()}/_control/faults",
+            timeout: 10s,
+            raise_for_status: true
+        ).json.faults
 
-    // Builds fixtures/<name> with test-monorepo/build.mh. Returns fixture.json.
-    build(name: string, state: string): any {
-        var root = self.repo_root()
-        var builder = fs.join(root, "src", "tests", "test-monorepo", "build.mh")
-        var target = self.bare(name)
-
-        Shell.must_run([os.executable(), "run", builder, "--input", "target=${target}", "--env-file", "/dev/null", "--state-dir", state], {cwd: root, timeout: "120s"})
-
-        return json.parse(fs.read(fs.join(target, "fixture.json")))
-    }
-
-    // The remote's main goes to sha (the B of fixture.json).
-    move_main(name: string, sha: string): bool {
-        SyncSupport.git(["--git-dir", self.bare(name), "update-ref", "refs/heads/main", sha], self.repo_root())
-
-        return true
-    }
-
-    // A scenario: its directories and its repository, built.
+    /// A scenario: its directories and its repository, built.
     scenario(name: string): any {
         var root = TestSupport.temp_dir("e2e-${name}")
 
@@ -111,41 +110,68 @@ tool SyncE2e {
 
         var fixture = self.build(name, fs.join(root, "build-state"))
 
-        return {name: name, root: root, data: fs.join(root, "data"), copy: fs.join(root, "data", "monorepo"), db: fs.join(root, "db", "raven.db"), a: fixture.a.sha, b: fixture.b.sha, n: 0}
-    }
-
-    // One cycle of the Raven against the scenario's repository.
-    sync(s: any, label: string): any {
-        var environment = SyncSupport.environment(s.data, s.db, self.url(s.name)) with {
-            DRACARYS_MONOREPO: "fixtures/${s.name}",
-            GITHUB_API_URL: self.base_url(),
-            RAVEN_ATTEMPT_TIMEOUT: "30s",
-            RAVEN_GITHUB_TOKEN: "token-raven"
+        return {
+            name: name
+            root: root
+            data: fs.join(root, "data")
+            copy: fs.join(root, "data", "monorepo")
+            db: fs.join(root, "db", "raven.db")
+            a: fixture.a.sha
+            b: fixture.b.sha
         }
-        var state = fs.join(s.root, "state-${label}")
-        var result = SyncSupport.run_loop(environment, state)
-        var runs = SyncSupport.runs(s.db, fs.join(s.root, "dump-${label}"))
-        var leaks = TestSupport.occurrences(["token-raven"], {stdout: result.stdout, stderr: result.stderr, runs: json.stringify(runs)}, state)
-
-        return {exit_code: result.exit_code, stdout: result.stdout, stderr: result.stderr, runs: runs, last: runs[runs.size() - 1], leaks: leaks}
     }
 
-    // The local copy with A available, as left by a first successful sync.
-    with_copy_at_a(s: any): any {
-        var first = self.sync(s, "prepare")
+    /// Moves the remote's main to sha (the B of fixture.json).
+    move_main(name: string, sha: string): bool {
+        var args = ["--git-dir", self.bare(name), "update-ref", "refs/heads/main", sha]
 
-        if (first.last.status != "succeeded" || SyncSupport.rev(s.copy, "refs/dracarys/available") != s.a) {
-            fail("the first sync did not leave A available: ${first.stdout}")
+        SyncSupport.git(args, self.repo_root())
+
+        return true
+    }
+
+    /// Runs one cycle of the Raven against the scenario's repository. Returns
+    /// {exit_code, stdout, stderr, runs, last, leaks}.
+    sync(scenario: any, label: string): any {
+        var state = fs.join(scenario.root, "state-${label}")
+        var result = SyncSupport.run_loop(self.environment(scenario), state)
+        var runs = SyncSupport.runs(scenario.db, fs.join(scenario.root, "dump-${label}"))
+        var texts = {stdout: result.stdout, stderr: result.stderr, runs: json.stringify(runs)}
+
+        return {
+            exit_code: result.exit_code
+            stdout: result.stdout
+            stderr: result.stderr
+            runs: runs
+            last: runs[runs.size() - 1]
+            leaks: TestSupport.occurrences([TOKEN], texts, state)
+        }
+    }
+
+    /// Leaves the local copy with A available, as a first successful sync does.
+    prepare_copy_at_a(scenario: any): any {
+        var first = self.sync(scenario, "prepare")
+
+        var available = SyncSupport.rev(scenario.copy, "refs/dracarys/available")
+
+        if (first.last.status != "succeeded" || available != scenario.a) {
+            fail("the first sync did not leave A (${scenario.a}) available: ${first.stdout}")
         }
 
         return first
     }
 
-    // The fields of a sync_run row that the scenarios check.
-    summary(row: any): any -> {status: row.status, commit_sha: row.commit_sha, failed_operation: row.failed_operation, attempts: row.attempts}
+    /// The fields of a sync_run row that the scenarios check.
+    summary(row: any): any -> {
+        status: row.status
+        commit_sha: row.commit_sha
+        failed_operation: row.failed_operation
+        attempts: row.attempts
+    }
 
-    discard(s: any): bool {
-        var bare = self.bare(s.name)
+    /// Deletes the scenario's repository and directories, and resets the FakeGitHub.
+    discard(scenario: any): bool {
+        var bare = self.bare(scenario.name)
 
         if (dir.exists(bare)) {
             dir.clear(bare)
@@ -154,141 +180,205 @@ tool SyncE2e {
 
         self.reset()
 
-        return TestSupport.discard("e2e-${s.name}")
+        return TestSupport.discard("e2e-${scenario.name}")
     }
+
+    internal is_up(): bool {
+        try {
+            return http.get(url: "${self.base_url()}/_control/state", timeout: 5s).ok
+        } catch (e) {
+            return false
+        }
+    }
+
+    // Builds fixtures/<name> with test-monorepo/build.mh. Returns its fixture.json.
+    internal build(name: string, state: string): any {
+        var root = self.repo_root()
+        var builder = fs.join(root, "src", "tests", "test-monorepo", "build.mh")
+        var target = self.bare(name)
+        var argv = [
+            os.executable(),
+            "run",
+            builder,
+            "--input",
+            "target=${target}",
+            "--env-file",
+            "/dev/null",
+            "--state-dir",
+            state
+        ]
+
+        Shell.must_run(argv, {cwd: root, timeout: "120s"})
+
+        return json.parse(fs.read(fs.join(target, "fixture.json")))
+    }
+
+    internal environment(scenario: any): any ->
+        SyncSupport.environment(scenario.data, scenario.db, self.url(scenario.name)) with {
+            DRACARYS_MONOREPO: "fixtures/${scenario.name}"
+            GITHUB_API_URL: self.base_url()
+            RAVEN_ATTEMPT_TIMEOUT: "30s"
+            RAVEN_GITHUB_TOKEN: TOKEN
+        }
 }
 
 test sync_e2e {
     describe mo_01_first_sync_clones_a_and_makes_it_available {
         SyncE2e.require_fake()
 
-        var s = SyncE2e.scenario("sync-mo-01")
-        var run = SyncE2e.sync(s, "1")
+        var scenario = SyncE2e.scenario("sync-mo-01")
+        var run = SyncE2e.sync(scenario, "1")
+        var a = scenario.a
 
         are_equal(run.exit_code, 0)
-        are_equal(SyncSupport.rev(s.copy, "HEAD"), s.a)
-        are_equal(SyncSupport.rev(s.copy, "refs/dracarys/available"), s.a)
-        are_equal(SyncE2e.summary(run.last), {status: "succeeded", commit_sha: s.a, failed_operation: null, attempts: 1})
-        is_true(run.stdout.contains("sync run 1: succeeded after 1 attempt(s) (clone); available: ${s.a}"))
+        are_equal(SyncSupport.rev(scenario.copy, "HEAD"), a)
+        are_equal(SyncSupport.rev(scenario.copy, "refs/dracarys/available"), a)
+        are_equal(
+            SyncE2e.summary(run.last),
+            {status: "succeeded", commit_sha: a, failed_operation: null, attempts: 1}
+        )
+        is_true(run.stdout.contains("sync run 1: succeeded after 1 attempt(s) (clone); available: ${a}"))
         are_equal(run.leaks, [])
-        is_false(fs.read(fs.join(s.copy, ".git", "config")).contains("token-raven"))
+        is_false(fs.read(fs.join(scenario.copy, ".git", "config")).contains("token-raven"))
 
-        SyncE2e.discard(s)
+        SyncE2e.discard(scenario)
     }
 
     describe mo_02_unchanged_remote_keeps_a_without_a_pull {
         SyncE2e.require_fake()
 
-        var s = SyncE2e.scenario("sync-mo-02")
+        var scenario = SyncE2e.scenario("sync-mo-02")
+        var a = scenario.a
 
-        SyncE2e.with_copy_at_a(s)
+        SyncE2e.prepare_copy_at_a(scenario)
 
         // The fetch uses the skip; a pull would be the next git command and fail.
-        SyncE2e.fault({target: "git-upload-pack", count: 1, skip: 1})
+        SyncE2e.inject_fault({target: "git-upload-pack", count: 1, skip: 1})
 
-        var run = SyncE2e.sync(s, "2")
+        var run = SyncE2e.sync(scenario, "2")
 
         are_equal(run.exit_code, 0)
-        are_equal(SyncE2e.summary(run.last), {status: "succeeded", commit_sha: s.a, failed_operation: null, attempts: 1})
-        are_equal(SyncSupport.rev(s.copy, "refs/dracarys/available"), s.a)
-        is_true(run.stdout.contains("sync run 2: succeeded after 1 attempt(s) (fetch); available: ${s.a}"))
-        are_equal(SyncE2e.faults(), [{target: "git-upload-pack", remaining: 1, status: 503, delay_ms: null, skip: 0}])
+        are_equal(
+            SyncE2e.summary(run.last),
+            {status: "succeeded", commit_sha: a, failed_operation: null, attempts: 1}
+        )
+        are_equal(SyncSupport.rev(scenario.copy, "refs/dracarys/available"), a)
+        is_true(run.stdout.contains("sync run 2: succeeded after 1 attempt(s) (fetch); available: ${a}"))
+        are_equal(
+            SyncE2e.faults(),
+            [{target: "git-upload-pack", remaining: 1, status: 503, delay_ms: null, skip: 0}]
+        )
         are_equal(run.leaks, [])
 
-        SyncE2e.discard(s)
+        SyncE2e.discard(scenario)
     }
 
     describe mo_04_fetch_failing_twice_keeps_a_and_records_the_error {
         SyncE2e.require_fake()
 
-        var s = SyncE2e.scenario("sync-mo-04-fetch")
+        var scenario = SyncE2e.scenario("sync-mo-04-fetch")
+        var a = scenario.a
 
-        SyncE2e.with_copy_at_a(s)
-        SyncE2e.move_main(s.name, s.b)
-        SyncE2e.fault({target: "git-upload-pack", count: 2})
+        SyncE2e.prepare_copy_at_a(scenario)
+        SyncE2e.move_main(scenario.name, scenario.b)
+        SyncE2e.inject_fault({target: "git-upload-pack", count: 2})
 
-        var run = SyncE2e.sync(s, "2")
+        var run = SyncE2e.sync(scenario, "2")
 
         are_equal(run.exit_code, 0)
-        are_equal(SyncE2e.summary(run.last), {status: "failed", commit_sha: null, failed_operation: "fetch", attempts: 2})
+        are_equal(
+            SyncE2e.summary(run.last),
+            {status: "failed", commit_sha: null, failed_operation: "fetch", attempts: 2}
+        )
         is_true(run.last.error.starts_with("GIT_TRANSIENT: git fetch failed"))
         is_true(run.last.error.contains("503"))
         is_false(run.last.error.contains("monorepo unavailable"))
-        is_true(run.stdout.contains("sync run 2: failed at fetch after 2 attempt(s) (fetch, fetch); available: ${s.a}"))
-        are_equal(SyncSupport.rev(s.copy, "HEAD"), s.a)
-        are_equal(SyncSupport.rev(s.copy, "refs/dracarys/available"), s.a)
+        is_true(run.stdout.contains("sync run 2: failed at fetch after 2 attempt(s) (fetch, fetch); available: ${a}"))
+        are_equal(SyncSupport.rev(scenario.copy, "HEAD"), a)
+        are_equal(SyncSupport.rev(scenario.copy, "refs/dracarys/available"), a)
         are_equal(SyncE2e.faults(), [])
         are_equal(run.leaks, [])
 
-        SyncE2e.discard(s)
+        SyncE2e.discard(scenario)
     }
 
     describe mo_04_pull_failing_twice_after_the_fetch_found_b_keeps_a {
         SyncE2e.require_fake()
 
-        var s = SyncE2e.scenario("sync-mo-04-pull")
+        var scenario = SyncE2e.scenario("sync-mo-04-pull")
+        var a = scenario.a
 
-        SyncE2e.with_copy_at_a(s)
-        SyncE2e.move_main(s.name, s.b)
-        SyncE2e.fault({target: "git-upload-pack", count: 2, skip: 1})
+        SyncE2e.prepare_copy_at_a(scenario)
+        SyncE2e.move_main(scenario.name, scenario.b)
+        SyncE2e.inject_fault({target: "git-upload-pack", count: 2, skip: 1})
 
-        var run = SyncE2e.sync(s, "2")
+        var run = SyncE2e.sync(scenario, "2")
 
         are_equal(run.exit_code, 0)
-        are_equal(SyncE2e.summary(run.last), {status: "failed", commit_sha: null, failed_operation: "pull", attempts: 2})
+        are_equal(
+            SyncE2e.summary(run.last),
+            {status: "failed", commit_sha: null, failed_operation: "pull", attempts: 2}
+        )
         is_true(run.last.error.starts_with("GIT_TRANSIENT: git pull failed"))
-        is_true(run.stdout.contains("sync run 2: failed at pull after 2 attempt(s) (fetch, pull, pull); available: ${s.a}"))
-        are_equal(SyncSupport.rev(s.copy, "refs/remotes/origin/main"), s.b)
-        are_equal(SyncSupport.rev(s.copy, "HEAD"), s.a)
-        are_equal(SyncSupport.rev(s.copy, "refs/dracarys/available"), s.a)
+        is_true(run.stdout.contains("sync run 2: failed at pull after 2 attempt(s) (fetch, pull, pull); available: ${a}"))
+        are_equal(SyncSupport.rev(scenario.copy, "refs/remotes/origin/main"), scenario.b)
+        are_equal(SyncSupport.rev(scenario.copy, "HEAD"), a)
+        are_equal(SyncSupport.rev(scenario.copy, "refs/dracarys/available"), a)
         are_equal(SyncE2e.faults(), [])
         are_equal(run.leaks, [])
 
-        SyncE2e.discard(s)
+        SyncE2e.discard(scenario)
     }
 
     describe mo_05_clone_failing_twice_leaves_the_monorepo_unavailable {
         SyncE2e.require_fake()
 
-        var s = SyncE2e.scenario("sync-mo-05")
+        var scenario = SyncE2e.scenario("sync-mo-05")
 
-        SyncE2e.fault({target: "git-upload-pack", count: 2})
+        SyncE2e.inject_fault({target: "git-upload-pack", count: 2})
 
-        var run = SyncE2e.sync(s, "1")
+        var run = SyncE2e.sync(scenario, "1")
 
         are_equal(run.exit_code, 0)
-        are_equal(SyncE2e.summary(run.last), {status: "failed", commit_sha: null, failed_operation: "clone", attempts: 2})
+        are_equal(
+            SyncE2e.summary(run.last),
+            {status: "failed", commit_sha: null, failed_operation: "clone", attempts: 2}
+        )
         is_true(run.last.error.starts_with("monorepo unavailable for execution: GIT_TRANSIENT: git clone failed"))
         is_true(run.stdout.contains("sync run 1: failed at clone after 2 attempt(s) (clone, clone); available: none"))
-        is_false(fs.exists(s.copy))
-        are_equal(SyncSupport.rev(s.copy, "refs/dracarys/available"), "")
+        is_false(fs.exists(scenario.copy))
+        are_equal(SyncSupport.rev(scenario.copy, "refs/dracarys/available"), "")
         are_equal(SyncE2e.faults(), [])
         are_equal(run.leaks, [])
 
-        SyncE2e.discard(s)
+        SyncE2e.discard(scenario)
     }
 
     describe mo_06_first_fetch_fails_and_the_second_attempt_makes_b_available {
         SyncE2e.require_fake()
 
-        var s = SyncE2e.scenario("sync-mo-06")
+        var scenario = SyncE2e.scenario("sync-mo-06")
+        var b = scenario.b
 
-        SyncE2e.with_copy_at_a(s)
-        SyncE2e.move_main(s.name, s.b)
-        SyncE2e.fault({target: "git-upload-pack", count: 1})
+        SyncE2e.prepare_copy_at_a(scenario)
+        SyncE2e.move_main(scenario.name, b)
+        SyncE2e.inject_fault({target: "git-upload-pack", count: 1})
 
-        var run = SyncE2e.sync(s, "2")
+        var run = SyncE2e.sync(scenario, "2")
 
         are_equal(run.exit_code, 0)
-        are_equal(SyncE2e.summary(run.last), {status: "succeeded", commit_sha: s.b, failed_operation: "fetch", attempts: 2})
+        are_equal(
+            SyncE2e.summary(run.last),
+            {status: "succeeded", commit_sha: b, failed_operation: "fetch", attempts: 2}
+        )
         is_true(run.last.error.starts_with("GIT_TRANSIENT: git fetch failed"))
-        is_true(run.stdout.contains("sync run 2: succeeded after 2 attempt(s) (fetch, fetch, pull); available: ${s.b}"))
+        is_true(run.stdout.contains("sync run 2: succeeded after 2 attempt(s) (fetch, fetch, pull); available: ${b}"))
         is_true(run.stdout.contains("loop \"RavenSync\" ran 1 iteration(s), stopped: break"))
-        are_equal(SyncSupport.rev(s.copy, "HEAD"), s.b)
-        are_equal(SyncSupport.rev(s.copy, "refs/dracarys/available"), s.b)
+        are_equal(SyncSupport.rev(scenario.copy, "HEAD"), b)
+        are_equal(SyncSupport.rev(scenario.copy, "refs/dracarys/available"), b)
         are_equal(SyncE2e.faults(), [])
         are_equal(run.leaks, [])
 
-        SyncE2e.discard(s)
+        SyncE2e.discard(scenario)
     }
 }

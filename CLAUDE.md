@@ -2,13 +2,11 @@
 
 ## Claude Code
 
-- **Skills MHL**, em `.claude/skills/`. Carregue `mhl-language` antes de escrever, revisar ou depurar qualquer `.mh`. Depois, a skill do assunto:
+- **Skills MHL**, em `.claude/skills/`. Carregue `mhl-language` e `mhl-style` antes de escrever, revisar ou depurar qualquer `.mh`. Depois, a skill do assunto:
   - `mhl-workflows`: steps, loops, `goto`, `parallel`;
   - `mhl-tools`: `cmd`, `git`, `http`, extensões, `env()`;
-  - `mhl-serving`: `mhl serve a2a`;
-  - `mhl-testing`: `test` e `describe`;
-  - `mhl-agents`: `agent` e `prompt`, CLIs de IA.
+  - `mhl-testing`: `test` e `describe`.
 - **Subagentes**, em `.claude/agents/`:
-  - `implementador-mhl` para tarefas de `src/agents/`;
-  - `implementador-dotnet` para tarefas de `src/api/` e `src/tests/` em C#;
+  - `implementador-mhl` para tarefas MHL, marcadas `(MHL)` no spec;
+  - `implementador-dotnet` para tarefas C#, marcadas `(C#)` no spec;
   - `revisor-de-fase` antes de marcar uma fase como `concluída`. Ele faz uma leitura independente dos critérios de aceite.

@@ -1,8 +1,7 @@
-// Fixture of the Shell process test (F01-CA06): the timeout comes from the variable
-// DRACARYS_TEST_TIMEOUT, and the command sleeps for 5 s.
+// Fixture of the Shell process test (F01-CA06).
 import {Shell} from "../../common/shell.mh"
 
-/// Sleeps for 5 s with the timeout read from DRACARYS_TEST_TIMEOUT.
+/// Sleeps for 5 s, with the timeout read from DRACARYS_TEST_TIMEOUT.
 workflow ShellTimeout {
     step Sleep {
         Shell.must_run(["sleep", "5"], {timeout_variable: "DRACARYS_TEST_TIMEOUT"})

@@ -1,0 +1,906 @@
+// Tests of common/automation-contract.mh (F13-T02): the rules of the minimal contract (the
+// index dracarys.json at the root, the manifest automation/<id>/dracarys.json and the profile
+// profiles/<id>.json) and the formatter that writes the three files. The expected files are
+// those of "Automações da classificação" and "Perfis esperados" in doc/fixtures-de-teste.md.
+import {AutomationContract} from "../automation-contract.mh"
+import {TestSupport} from "../../tests/support.mh"
+
+// Values of the contract for the tests.
+tool ContractCase {
+    /// legacy-console's manifest, from the fixtures.
+    manifest(): any -> FixtureFiles.manifests()[0].value
+
+    /// legacy-console's profile, from the fixtures.
+    profile(): any -> FixtureFiles.profiles()[0].value
+
+    /// The value without one of its fields.
+    without(value: any, field: string): any {
+        var copy = {}
+
+        for (var key in value.keys()) {
+            if (key != field) {
+                copy[key] = value.get(key)
+            }
+        }
+
+        return copy
+    }
+
+    /// An index with the path of the layout for each automation id and each profile id.
+    index(automations: string[], profiles: string[]): any {
+        var index = {automations: {}, profiles: {}}
+
+        for (var id in automations) {
+            index["automations"][id] = AutomationContract.manifest_path(id)
+        }
+
+        for (var id in profiles) {
+            index["profiles"][id] = AutomationContract.profile_path(id)
+        }
+
+        return index
+    }
+
+    /// The message of the failure of the formatter of the file (index, manifest or profile) for
+    /// the value, or "" when it writes the file.
+    format_failure(file: string, value: any): string {
+        try {
+            self.format(file, value)
+
+            return ""
+        } catch (e) {
+            return "${e}"
+        }
+    }
+
+    /// The test monorepo of the project, in src/tests/test-monorepo.
+    test_monorepo(): string -> fs.join(TestSupport.agents_root(), "..", "tests", "test-monorepo")
+
+    internal format(file: string, value: any): string -> match file {
+        "index"    -> AutomationContract.format_index(value)
+        "manifest" -> AutomationContract.format_manifest(value)
+        "profile"  -> AutomationContract.format_profile(value)
+        _          -> fail("unknown contract file: ${file}")
+    }
+}
+
+// The files of "Automações da classificação" and "Perfis esperados" in doc/fixtures-de-teste.md:
+// the value of each file and the exact text that the formatter writes for it. The """ strings
+// keep their lines as written, so they start at column 0, and lose the final line break, which
+// file() puts back.
+tool FixtureFiles {
+    /// The manifests of the automations that the rules classify, and the one that classified
+    /// already has.
+    manifests(): any[] -> [
+        {
+            value: {
+                id: "legacy-console"
+                kind: "console"
+                profile: "windows-net48-x86-msbuild"
+                project: "LegacyConsole.csproj"
+            }
+            text: self.legacy_console()
+        },
+        {
+            value: {
+                id: "legacy-winforms"
+                kind: "winforms"
+                profile: "windows-net472-x86-msbuild-desktop"
+                project: "LegacyWinForms.csproj"
+            }
+            text: self.legacy_winforms()
+        },
+        {
+            value: {
+                id: "legacy-release-x64"
+                kind: "console"
+                profile: "windows-net461-x64-msbuild"
+                project: "LegacyRelease.csproj"
+            }
+            text: self.legacy_release_x64()
+        },
+        {
+            value: {
+                id: "sdk-console"
+                kind: "console"
+                profile: "linux-net8.0-x64-dotnet"
+                project: "SdkConsole.csproj"
+            }
+            text: self.sdk_console()
+        },
+        {
+            value: {
+                id: "sdk-console-twin"
+                kind: "console"
+                profile: "linux-net8.0-x64-dotnet"
+                project: "App/App.csproj"
+            }
+            text: self.sdk_console_twin()
+        },
+        {
+            value: {
+                id: "sdk-winforms"
+                kind: "winforms"
+                profile: "windows-net8.0-x64-dotnet-desktop"
+                project: "SdkWinForms.csproj"
+            }
+            text: self.sdk_winforms()
+        },
+        {
+            value: {
+                id: "classified"
+                kind: "console"
+                profile: "windows-net48-x86-msbuild"
+                project: "Classified.csproj"
+            }
+            text: self.classified()
+        }
+    ]
+
+    /// The expected profiles, by id.
+    profiles(): any[] -> [
+        {
+            id: "windows-net48-x86-msbuild"
+            value: {
+                os: "windows"
+                architecture: "x86"
+                runtime: ".NETFramework 4.8"
+                build_tool: "msbuild"
+                requires_desktop: false
+            }
+            text: self.windows_net48_x86_msbuild()
+        },
+        {
+            id: "windows-net472-x86-msbuild-desktop"
+            value: {
+                os: "windows"
+                architecture: "x86"
+                runtime: ".NETFramework 4.7.2"
+                build_tool: "msbuild"
+                requires_desktop: true
+            }
+            text: self.windows_net472_x86_msbuild_desktop()
+        },
+        {
+            id: "windows-net461-x64-msbuild"
+            value: {
+                os: "windows"
+                architecture: "x64"
+                runtime: ".NETFramework 4.6.1"
+                build_tool: "msbuild"
+                requires_desktop: false
+            }
+            text: self.windows_net461_x64_msbuild()
+        },
+        {
+            id: "linux-net8.0-x64-dotnet"
+            value: {
+                os: "linux"
+                architecture: "x64"
+                runtime: "Microsoft.NETCore.App 8.0"
+                build_tool: "dotnet"
+                requires_desktop: false
+            }
+            text: self.linux_net80_x64_dotnet()
+        },
+        {
+            id: "windows-net8.0-x64-dotnet-desktop"
+            value: {
+                os: "windows"
+                architecture: "x64"
+                runtime: "Microsoft.WindowsDesktop.App 8.0"
+                build_tool: "dotnet"
+                requires_desktop: true
+            }
+            text: self.windows_net80_x64_dotnet_desktop()
+        }
+    ]
+
+    /// The text with the final line break that the formatter writes.
+    file(text: string): string -> "${text}\n"
+
+    legacy_console(): string -> self.file("""
+{
+  "id": "legacy-console",
+  "kind": "console",
+  "profile": "windows-net48-x86-msbuild",
+  "project": "LegacyConsole.csproj"
+}
+""")
+
+    legacy_winforms(): string -> self.file("""
+{
+  "id": "legacy-winforms",
+  "kind": "winforms",
+  "profile": "windows-net472-x86-msbuild-desktop",
+  "project": "LegacyWinForms.csproj"
+}
+""")
+
+    legacy_release_x64(): string -> self.file("""
+{
+  "id": "legacy-release-x64",
+  "kind": "console",
+  "profile": "windows-net461-x64-msbuild",
+  "project": "LegacyRelease.csproj"
+}
+""")
+
+    sdk_console(): string -> self.file("""
+{
+  "id": "sdk-console",
+  "kind": "console",
+  "profile": "linux-net8.0-x64-dotnet",
+  "project": "SdkConsole.csproj"
+}
+""")
+
+    sdk_console_twin(): string -> self.file("""
+{
+  "id": "sdk-console-twin",
+  "kind": "console",
+  "profile": "linux-net8.0-x64-dotnet",
+  "project": "App/App.csproj"
+}
+""")
+
+    sdk_winforms(): string -> self.file("""
+{
+  "id": "sdk-winforms",
+  "kind": "winforms",
+  "profile": "windows-net8.0-x64-dotnet-desktop",
+  "project": "SdkWinForms.csproj"
+}
+""")
+
+    classified(): string -> self.file("""
+{
+  "id": "classified",
+  "kind": "console",
+  "profile": "windows-net48-x86-msbuild",
+  "project": "Classified.csproj"
+}
+""")
+
+    windows_net48_x86_msbuild(): string -> self.file("""
+{
+  "os": "windows",
+  "architecture": "x86",
+  "runtime": ".NETFramework 4.8",
+  "build_tool": "msbuild",
+  "requires_desktop": false
+}
+""")
+
+    windows_net472_x86_msbuild_desktop(): string -> self.file("""
+{
+  "os": "windows",
+  "architecture": "x86",
+  "runtime": ".NETFramework 4.7.2",
+  "build_tool": "msbuild",
+  "requires_desktop": true
+}
+""")
+
+    windows_net461_x64_msbuild(): string -> self.file("""
+{
+  "os": "windows",
+  "architecture": "x64",
+  "runtime": ".NETFramework 4.6.1",
+  "build_tool": "msbuild",
+  "requires_desktop": false
+}
+""")
+
+    linux_net80_x64_dotnet(): string -> self.file("""
+{
+  "os": "linux",
+  "architecture": "x64",
+  "runtime": "Microsoft.NETCore.App 8.0",
+  "build_tool": "dotnet",
+  "requires_desktop": false
+}
+""")
+
+    windows_net80_x64_dotnet_desktop(): string -> self.file("""
+{
+  "os": "windows",
+  "architecture": "x64",
+  "runtime": "Microsoft.WindowsDesktop.App 8.0",
+  "build_tool": "dotnet",
+  "requires_desktop": true
+}
+""")
+
+    /// The index of classified, in main before the classification (CL-04, CL-05 and CL-07).
+    classified_index(): string -> self.file("""
+{
+  "automations": {
+    "classified": "automation/classified/dracarys.json"
+  },
+  "profiles": {
+    "windows-net48-x86-msbuild": "profiles/windows-net48-x86-msbuild.json"
+  }
+}
+""")
+
+    /// The index with every manifest and every profile above.
+    full_index(): string -> self.file("""
+{
+  "automations": {
+    "classified": "automation/classified/dracarys.json",
+    "legacy-console": "automation/legacy-console/dracarys.json",
+    "legacy-release-x64": "automation/legacy-release-x64/dracarys.json",
+    "legacy-winforms": "automation/legacy-winforms/dracarys.json",
+    "sdk-console": "automation/sdk-console/dracarys.json",
+    "sdk-console-twin": "automation/sdk-console-twin/dracarys.json",
+    "sdk-winforms": "automation/sdk-winforms/dracarys.json"
+  },
+  "profiles": {
+    "linux-net8.0-x64-dotnet": "profiles/linux-net8.0-x64-dotnet.json",
+    "windows-net461-x64-msbuild": "profiles/windows-net461-x64-msbuild.json",
+    "windows-net472-x86-msbuild-desktop": "profiles/windows-net472-x86-msbuild-desktop.json",
+    "windows-net48-x86-msbuild": "profiles/windows-net48-x86-msbuild.json",
+    "windows-net8.0-x64-dotnet-desktop": "profiles/windows-net8.0-x64-dotnet-desktop.json"
+  }
+}
+""")
+
+    empty_index(): string -> self.file("""
+{
+  "automations": {},
+  "profiles": {}
+}
+""")
+
+    /// An index with entries that the Raven did not write: an uppercase id, a path outside the
+    /// layout and values that are not paths.
+    kept_entries_index(): string -> self.file("""
+{
+  "automations": {
+    "B": "tools/B/dracarys.json",
+    "a": [
+      "automation/a/dracarys.json"
+    ],
+    "b": "automation/b/dracarys.json"
+  },
+  "profiles": {
+    "p": {
+      "path": "profiles/p.json"
+    }
+  }
+}
+""")
+}
+
+test automation_contract {
+    describe the_formatter_writes_each_manifest_of_the_classification_fixtures {
+        for (var file in FixtureFiles.manifests()) {
+            var text = AutomationContract.format_manifest(file.value)
+
+            are_equal(text, file.text)
+            are_equal(json.parse(text), file.value)
+            are_equal(AutomationContract.manifest_problems(file.value.id, json.parse(text)), [])
+        }
+    }
+
+    describe the_formatter_writes_each_expected_profile {
+        for (var file in FixtureFiles.profiles()) {
+            var text = AutomationContract.format_profile(file.value)
+
+            are_equal(text, file.text)
+            are_equal(json.parse(text), file.value)
+            are_equal(AutomationContract.profile_problems(json.parse(text)), [])
+        }
+    }
+
+    describe the_formatter_writes_the_index_with_its_keys_in_ordinal_order {
+        var automations = FixtureFiles.manifests().map((file) -> file.value.id)
+        var profiles = FixtureFiles.profiles().map((file) -> file.id)
+        var full = ContractCase.index(automations, profiles)
+        var classified = ContractCase.index(["classified"], ["windows-net48-x86-msbuild"])
+        var empty = ContractCase.index([], [])
+
+        are_equal(AutomationContract.format_index(full), FixtureFiles.full_index())
+        are_equal(json.parse(FixtureFiles.full_index()), full)
+        are_equal(AutomationContract.format_index(classified), FixtureFiles.classified_index())
+        are_equal(AutomationContract.format_index(empty), FixtureFiles.empty_index())
+    }
+
+    describe the_formatter_keeps_the_entries_of_the_index_as_they_are {
+        var index = {
+            automations: {
+                "b": "automation/b/dracarys.json"
+                "B": "tools/B/dracarys.json"
+                "a": ["automation/a/dracarys.json"]
+            }
+            profiles: {"p": {path: "profiles/p.json"}}
+        }
+
+        are_equal(AutomationContract.format_index(index), FixtureFiles.kept_entries_index())
+        are_equal(json.parse(FixtureFiles.kept_entries_index()), index)
+    }
+
+    describe the_formatter_refuses_a_file_outside_the_contract {
+        var manifest = ContractCase.manifest()
+        var profile = ContractCase.profile()
+        var bad_manifest = "manifest does not follow the contract: "
+        var bad_profile = "profile does not follow the contract: "
+        var bad_index = "dracarys.json does not follow the contract: "
+        var service = manifest with { kind: "service" }
+        var removed_fields = manifest with { arguments: [], result: "file" }
+        var dash_id = manifest with { id: "-legacy" }
+        var number_id = manifest with { id: 7 }
+        var no_runtime = ContractCase.without(profile, "runtime")
+        var macos = profile with { os: "macos" }
+
+        are_equal(ContractCase.format_failure("manifest", manifest), "")
+        are_equal(
+            ContractCase.format_failure("manifest", service),
+            "${bad_manifest}kind must be console or winforms"
+        )
+        are_equal(
+            ContractCase.format_failure("manifest", removed_fields),
+            "${bad_manifest}unknown field arguments; unknown field result"
+        )
+        are_equal(
+            ContractCase.format_failure("manifest", dash_id),
+            "${bad_manifest}id must match ^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        )
+        are_equal(
+            ContractCase.format_failure("manifest", number_id),
+            "${bad_manifest}id must be the name of the automation folder"
+        )
+        are_equal(ContractCase.format_failure("manifest", null), "${bad_manifest}not a JSON object")
+        are_equal(ContractCase.format_failure("profile", profile), "")
+        are_equal(
+            ContractCase.format_failure("profile", no_runtime),
+            "${bad_profile}missing field runtime"
+        )
+        are_equal(
+            ContractCase.format_failure("profile", macos),
+            "${bad_profile}os must be windows or linux"
+        )
+        are_equal(
+            ContractCase.format_failure("index", {automations: []}),
+            "${bad_index}missing field profiles"
+        )
+        are_equal(ContractCase.format_failure("index", "{}"), "${bad_index}not a JSON object")
+    }
+
+    describe the_examples_of_the_contract_document_are_what_the_formatter_writes {
+        var document = fs.read(fs.join(ContractCase.test_monorepo(), "AUTOMATION-CONTRACT.md"))
+        var examples = document
+            .split("```json\n")[1..]
+            .map((part) -> part.split("```")[0])
+
+        are_equal(examples.size(), 3)
+        are_equal(AutomationContract.format_index(json.parse(examples[0])), examples[0])
+        are_equal(examples[1], FixtureFiles.legacy_console())
+        are_equal(examples[2], FixtureFiles.windows_net48_x86_msbuild())
+    }
+
+    describe the_manifests_and_profiles_of_the_test_monorepo_follow_the_contract {
+        // The test monorepo still keeps its automations in automations/<id>/, outside the layout
+        // of the contract, so only its files are checked.
+        var root = ContractCase.test_monorepo()
+        var text = fs.read(fs.join(root, "dracarys.json"))
+        var index = json.parse(text)
+
+        are_equal(AutomationContract.index_problems(index), [])
+        are_equal(AutomationContract.format_index(index), text)
+
+        for (var id in index.automations.keys()) {
+            var manifest = fs.read(fs.join(root, index.automations.get(id)))
+
+            are_equal(AutomationContract.manifest_problems(id, json.parse(manifest)), [])
+            are_equal(AutomationContract.format_manifest(json.parse(manifest)), manifest)
+        }
+
+        for (var id in index.profiles.keys()) {
+            var path = index.profiles.get(id)
+            var profile = fs.read(fs.join(root, path))
+
+            are_equal(AutomationContract.profile_entry_problems(id, path), [])
+            are_equal(AutomationContract.profile_problems(json.parse(profile)), [])
+            are_equal(AutomationContract.format_profile(json.parse(profile)), profile)
+        }
+    }
+
+    describe an_index_must_have_exactly_automations_and_profiles_as_objects {
+        var empty = {automations: {}, profiles: {}}
+        var versioned = empty with { version: 1 }
+
+        are_equal(AutomationContract.index_file(), "dracarys.json")
+        are_equal(AutomationContract.index_fields(), ["automations", "profiles"])
+        are_equal(AutomationContract.index_problems(empty), [])
+        are_equal(AutomationContract.index_problems(null), ["not a JSON object"])
+        are_equal(AutomationContract.index_problems(["automations"]), ["not a JSON object"])
+        are_equal(AutomationContract.index_problems({automations: {}}), ["missing field profiles"])
+        are_equal(AutomationContract.index_problems({automations: []}), ["missing field profiles"])
+        are_equal(AutomationContract.index_problems(versioned), ["unknown field version"])
+        are_equal(AutomationContract.index_problems({automations: ["a"], profiles: "p"}), [
+            "automations must be an object of automation ids and manifest paths",
+            "profiles must be an object of profile ids and profile paths"
+        ])
+    }
+
+    describe index_problem_accepts_an_absent_index_and_names_the_problems_of_an_invalid_one {
+        var not_an_object = "dracarys.json: not a JSON object"
+
+        are_equal(AutomationContract.index_problem(null), "")
+        are_equal(AutomationContract.index_problem(FixtureFiles.classified_index()), "")
+        are_equal(AutomationContract.index_problem(FixtureFiles.empty_index()), "")
+        are_equal(AutomationContract.index_problem("{not json"), not_an_object)
+        are_equal(AutomationContract.index_problem("null"), not_an_object)
+        are_equal(
+            AutomationContract.index_problem("{}"),
+            "dracarys.json: missing field automations; missing field profiles"
+        )
+        are_equal(
+            AutomationContract.index_problem("{\"automations\": []}"),
+            "dracarys.json: missing field profiles"
+        )
+    }
+
+    describe the_paths_of_the_index_follow_the_layout_of_the_monorepo {
+        var manifest = "automation/legacy-console/dracarys.json"
+
+        are_equal(AutomationContract.manifest_path("legacy-console"), manifest)
+        are_equal(
+            AutomationContract.profile_path("linux-net8.0-x64-dotnet"),
+            "profiles/linux-net8.0-x64-dotnet.json"
+        )
+        are_equal(AutomationContract.manifest_folder(manifest), "automation/legacy-console")
+    }
+
+    describe an_automation_id_and_a_profile_id_follow_the_pattern_of_the_contract {
+        var valid = [
+            "legacy-console",
+            "A",
+            "0",
+            "Sdk.Console_2",
+            "sdk-console-twin",
+            "a..b",
+            "linux-net8.0-x64-dotnet"
+        ]
+        var invalid = [
+            "",
+            "-legacy",
+            ".hidden",
+            "_legacy",
+            "legacy console",
+            "a/b",
+            "a\\b",
+            "ação",
+            "a:b",
+            "legacy\n"
+        ]
+
+        for (var id in valid) {
+            is_true(AutomationContract.is_automation_id(id))
+            is_true(AutomationContract.is_profile_id(id))
+        }
+
+        for (var id in invalid) {
+            is_false(AutomationContract.is_automation_id(id))
+            is_false(AutomationContract.is_profile_id(id))
+        }
+    }
+
+    describe an_automation_entry_needs_a_valid_id_and_the_manifest_path_of_the_layout {
+        var id = "legacy-console"
+        var manifest = "automation/legacy-console/dracarys.json"
+        var sdk_console = "automation/Sdk.Console_2/dracarys.json"
+        var dash = "automation/-legacy/dracarys.json"
+        var id_problem = "the id must match ^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        var wrong_path = ["the path must be ${manifest}"]
+        var wrong_paths = [
+            "automations/legacy-console/dracarys.json",
+            "tools/legacy-console/dracarys.json",
+            "automation/other/dracarys.json",
+            "automation/legacy-console",
+            "/automation/legacy-console/dracarys.json",
+            7,
+            null
+        ]
+
+        are_equal(AutomationContract.automation_entry_problems(id, manifest), [])
+        are_equal(AutomationContract.automation_entry_problems("Sdk.Console_2", sdk_console), [])
+
+        for (var path in wrong_paths) {
+            are_equal(AutomationContract.automation_entry_problems(id, path), wrong_path)
+        }
+
+        are_equal(AutomationContract.automation_entry_problems("-legacy", dash), [id_problem])
+        are_equal(AutomationContract.automation_entry_problems("legacy console", "x"), [
+            id_problem,
+            "the path must be automation/legacy console/dracarys.json"
+        ])
+    }
+
+    describe a_profile_entry_needs_a_valid_id_and_the_profile_path_of_the_layout {
+        var id = "linux-net8.0-x64-dotnet"
+        var profile = "profiles/linux-net8.0-x64-dotnet.json"
+        var id_problem = "the id must match ^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        var wrong_path = ["the path must be ${profile}"]
+        var wrong_paths = [
+            "platform/linux-net8.0-x64-dotnet.json",
+            "profiles/linux.json",
+            "profiles/linux-net8.0-x64-dotnet",
+            3
+        ]
+        var index = {
+            automations: {}
+            profiles: {
+                "linux": "profiles/linux.json"
+                "bad id": "profiles/bad id.json"
+                "windows": "../windows.json"
+            }
+        }
+
+        are_equal(AutomationContract.profile_entry_problems(id, profile), [])
+
+        for (var path in wrong_paths) {
+            are_equal(AutomationContract.profile_entry_problems(id, path), wrong_path)
+        }
+
+        are_equal(AutomationContract.profile_entry_problems("linux dotnet", 3), [
+            id_problem,
+            "the path must be profiles/linux dotnet.json"
+        ])
+        are_equal(AutomationContract.profile_paths(index), {linux: "profiles/linux.json"})
+    }
+
+    describe each_missing_manifest_field_is_rejected {
+        var id = "legacy-console"
+        var manifest = ContractCase.manifest()
+
+        are_equal(AutomationContract.manifest_fields(), ["id", "kind", "profile", "project"])
+
+        for (var field in AutomationContract.manifest_fields()) {
+            var missing = ContractCase.without(manifest, field)
+
+            are_equal(AutomationContract.manifest_problems(id, missing), ["missing field ${field}"])
+        }
+
+        are_equal(AutomationContract.manifest_problems(id, {}), [
+            "missing field id",
+            "missing field kind",
+            "missing field profile",
+            "missing field project"
+        ])
+        are_equal(AutomationContract.manifest_problems(id, null), ["not a JSON object"])
+        are_equal(AutomationContract.manifest_problems(id, [id]), ["not a JSON object"])
+        are_equal(AutomationContract.manifest_problems(id, id), ["not a JSON object"])
+    }
+
+    describe each_unknown_manifest_field_is_rejected_the_ones_that_left_the_contract_included {
+        var id = "legacy-console"
+        var manifest = ContractCase.manifest()
+        var arguments = manifest with { arguments: ["--dracarys-parameters", "{parameters}"] }
+        var result = manifest with { result: "file" }
+        var upper_kind = manifest with { Kind: "console" }
+        var renamed_kind = ContractCase.without(manifest, "kind") with { extra: 1 }
+
+        are_equal(AutomationContract.manifest_problems(id, arguments), ["unknown field arguments"])
+        are_equal(AutomationContract.manifest_problems(id, result), ["unknown field result"])
+        are_equal(AutomationContract.manifest_problems(id, upper_kind), ["unknown field Kind"])
+        are_equal(AutomationContract.manifest_problems(id, renamed_kind), [
+            "missing field kind",
+            "unknown field extra"
+        ])
+    }
+
+    describe each_manifest_value_outside_the_contract_is_rejected {
+        var id = "legacy-console"
+        var manifest = ContractCase.manifest()
+        var wrong_id = ["id must be the name of the automation folder"]
+        var wrong_kind = ["kind must be console or winforms"]
+        var wrong_profile = ["profile must match ^[A-Za-z0-9][A-Za-z0-9._-]*$"]
+        var wrong_project = [
+            "project must be the path of a .csproj inside the automation folder, relative to it, " +
+            "with / as separator"
+        ]
+        var invalid_projects = [
+            "",
+            "/abs/A.csproj",
+            "../A.csproj",
+            "src/../A.csproj",
+            "src\\A.csproj",
+            "./A.csproj",
+            "src//A.csproj",
+            "C:/A.csproj",
+            "A.vbproj",
+            "A",
+            ".csproj",
+            "src/",
+            7,
+            null
+        ]
+        var dash_id = manifest with { id: "-legacy" }
+
+        are_equal(AutomationContract.manifest_problems(id, manifest), [])
+        are_equal(AutomationContract.manifest_problems("other", manifest), wrong_id)
+        are_equal(AutomationContract.manifest_problems("Legacy-Console", manifest), wrong_id)
+        are_equal(AutomationContract.manifest_problems(id, manifest with { id: 7 }), wrong_id)
+        are_equal(AutomationContract.manifest_problems(id, manifest with { id: null }), wrong_id)
+        are_equal(
+            AutomationContract.manifest_problems("-legacy", dash_id),
+            ["id must match ^[A-Za-z0-9][A-Za-z0-9._-]*$"]
+        )
+
+        for (var kind in ["service", "Console", "wpf", "", 1, null]) {
+            var changed = manifest with { kind: kind }
+
+            are_equal(AutomationContract.manifest_problems(id, changed), wrong_kind)
+        }
+
+        are_equal(AutomationContract.manifest_problems(id, manifest with { kind: "winforms" }), [])
+
+        for (var profile in ["", "../x", "-linux", "linux net", 3, null]) {
+            var changed = manifest with { profile: profile }
+
+            are_equal(AutomationContract.manifest_problems(id, changed), wrong_profile)
+        }
+
+        for (var project in invalid_projects) {
+            var changed = manifest with { project: project }
+
+            are_equal(AutomationContract.manifest_problems(id, changed), wrong_project)
+        }
+
+        for (var project in ["App/App.csproj", "src/Deep/Tool.csproj", "Legacy Console.csproj"]) {
+            var changed = manifest with { project: project }
+
+            are_equal(AutomationContract.manifest_problems(id, changed), [])
+        }
+
+        var all_wrong = {id: "x", kind: "service", profile: "", project: ""}
+
+        are_equal(AutomationContract.manifest_problems(id, all_wrong), [
+            wrong_id[0],
+            wrong_kind[0],
+            wrong_profile[0],
+            wrong_project[0]
+        ])
+    }
+
+    describe each_missing_profile_field_is_rejected {
+        var profile = ContractCase.profile()
+
+        are_equal(AutomationContract.profile_fields(), [
+            "os",
+            "architecture",
+            "runtime",
+            "build_tool",
+            "requires_desktop"
+        ])
+
+        for (var field in AutomationContract.profile_fields()) {
+            var missing = ContractCase.without(profile, field)
+
+            are_equal(AutomationContract.profile_problems(missing), ["missing field ${field}"])
+        }
+
+        are_equal(AutomationContract.profile_problems({}), [
+            "missing field os",
+            "missing field architecture",
+            "missing field runtime",
+            "missing field build_tool",
+            "missing field requires_desktop"
+        ])
+        are_equal(AutomationContract.profile_problems(null), ["not a JSON object"])
+        are_equal(AutomationContract.profile_problems([]), ["not a JSON object"])
+    }
+
+    describe each_unknown_profile_field_is_rejected_the_ones_that_left_the_contract_included {
+        var profile = ContractCase.profile()
+        var removed_fields = profile with { os_version: "any", sdk: "8.0.100", dependencies: [] }
+        var renamed_os = ContractCase.without(profile, "os") with { system: "windows" }
+
+        are_equal(AutomationContract.profile_problems(removed_fields), [
+            "unknown field dependencies",
+            "unknown field os_version",
+            "unknown field sdk"
+        ])
+        are_equal(AutomationContract.profile_problems(renamed_os), [
+            "missing field os",
+            "unknown field system"
+        ])
+    }
+
+    describe each_profile_value_outside_the_contract_is_rejected {
+        var profile = ContractCase.profile()
+        var wrong_os = ["os must be windows or linux"]
+        var wrong_architecture = ["architecture must be x86, x64 or arm64"]
+        var wrong_runtime = [
+            "runtime must be .NETFramework X.Y[.Z], Microsoft.NETCore.App X.Y or " +
+            "Microsoft.WindowsDesktop.App X.Y"
+        ]
+        var wrong_build_tool = ["build_tool must be msbuild or dotnet"]
+        var wrong_requires_desktop = ["requires_desktop must be a boolean"]
+        var invalid_runtimes = [
+            "",
+            "net48",
+            ".NETFramework",
+            ".NETFramework 4",
+            ".NETFramework v4.8",
+            ".NETFramework 4.7.2.1",
+            "Microsoft.NETCore.App 8",
+            "Microsoft.NETCore.App 8.0.1",
+            "Microsoft.AspNetCore.App 8.0",
+            "Microsoft.NETCore.App  8.0",
+            " .NETFramework 4.8",
+            4.8,
+            null
+        ]
+        var valid_runtimes = [
+            ".NETFramework 4.8",
+            ".NETFramework 4.7.2",
+            ".NETFramework 4.6.1",
+            "Microsoft.NETCore.App 3.1",
+            "Microsoft.NETCore.App 8.0",
+            "Microsoft.NETCore.App 10.0",
+            "Microsoft.WindowsDesktop.App 8.0"
+        ]
+
+        are_equal(AutomationContract.profile_problems(profile), [])
+
+        for (var os in ["macos", "Windows", "win", "", true, null]) {
+            are_equal(AutomationContract.profile_problems(profile with { os: os }), wrong_os)
+        }
+
+        for (var architecture in ["amd64", "AnyCPU", "ARM64", "X86", "", null]) {
+            var changed = profile with { architecture: architecture }
+
+            are_equal(AutomationContract.profile_problems(changed), wrong_architecture)
+        }
+
+        for (var runtime in invalid_runtimes) {
+            var changed = profile with { runtime: runtime }
+
+            are_equal(AutomationContract.profile_problems(changed), wrong_runtime)
+        }
+
+        for (var build_tool in ["make", "MSBuild", "dotnet build", "", null]) {
+            var changed = profile with { build_tool: build_tool }
+
+            are_equal(AutomationContract.profile_problems(changed), wrong_build_tool)
+        }
+
+        for (var requires_desktop in ["false", "true", 0, 1, null]) {
+            var changed = profile with { requires_desktop: requires_desktop }
+
+            are_equal(AutomationContract.profile_problems(changed), wrong_requires_desktop)
+        }
+
+        for (var runtime in valid_runtimes) {
+            are_equal(AutomationContract.profile_problems(profile with { runtime: runtime }), [])
+        }
+
+        var linux_arm = {
+            os: "linux"
+            architecture: "arm64"
+            runtime: "Microsoft.NETCore.App 8.0"
+            build_tool: "dotnet"
+            requires_desktop: true
+        }
+        var all_wrong = {
+            os: "macos"
+            architecture: "amd64"
+            runtime: "net8.0"
+            build_tool: "make"
+            requires_desktop: "no"
+        }
+
+        are_equal(AutomationContract.profile_problems(linux_arm), [])
+        are_equal(AutomationContract.profile_problems(all_wrong), [
+            wrong_os[0],
+            wrong_architecture[0],
+            wrong_runtime[0],
+            wrong_build_tool[0],
+            wrong_requires_desktop[0]
+        ])
+    }
+}

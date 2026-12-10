@@ -1,38 +1,12 @@
-// Startup validation of the Three-Eyed Raven (F01-T08). The workflow only validates and
-// exits: it exits with 0 when the configuration is valid and with 1, and a single message
-// on stderr with every variable with a problem, without the values, when it is
-// invalid. It runs before the sync loop and the three A2A servers.
-//
-// The declaration lives in RavenConfig for the on session_start of the loop
-// (Phase 04). The reference of the variables is src/agents/VARIABLES.md.
-import {Config, Variable} from "../common/config.mh"
-import {CommonVariables} from "../common/variables.mh"
+// Startup validation of the Three-Eyed Raven (F01-T08). The service runs it before the
+// sync loop, so that a wrong configuration stops the deploy before the loop starts.
+import {Config} from "../common/config.mh"
+import {RavenConfig} from "lib/raven-config.mh"
 
-export tool RavenConfig {
-    declaration(): Variable[] -> [
-        ...CommonVariables.declaration(),
-
-        // Sync.
-        CommonVariables.absolute_path("RAVEN_DB"),
-        Config.text("RAVEN_BRANCH"),
-        Config.duration("RAVEN_INTERVAL"),
-        // Reserved for a future schedule (F04-T07): validated only when defined.
-        Config.optional(Config.time_zone("RAVEN_TIME_ZONE"), ""),
-        Config.integer("RAVEN_MAX_ATTEMPTS", 1),
-        Config.duration("RAVEN_ATTEMPT_TIMEOUT"),
-        Config.optional(Config.list("RAVEN_RETRY_FAILURES", ["GIT_TRANSIENT", "GIT_PERMANENT"]), "GIT_TRANSIENT"),
-
-        // GitHub credential: reads the repository and opens the pull requests
-        // (Gendry's fixes and Samwell's migrations); the only one allowed to.
-        CommonVariables.credential("RAVEN_GITHUB_TOKEN")
-    ]
-
-    // Pure rule: the problems of the values read, without reading the environment.
-    problems(raw: any): string[] -> Config.problems(self.declaration(), raw)
-}
-
-/// Validates the Three-Eyed Raven's configuration at startup and exits. It does not open the
-/// database, does not touch the monorepo and never writes the values read.
+/// Validates the Three-Eyed Raven's configuration at startup and exits: with 0 when it is
+/// valid, and with 1 and a single message on stderr naming every variable with a problem
+/// when it is not. It does not open the database, does not touch the monorepo and never
+/// writes the values read.
 workflow ValidateRaven {
     step Validate {
         Config.require_valid(RavenConfig.declaration())

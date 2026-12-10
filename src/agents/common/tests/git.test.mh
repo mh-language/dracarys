@@ -1,25 +1,49 @@
-// Tests of common/git.mh (F01-T04, F01-T10, F01-CA07). They use a bare repository
-// in .mhl/test-tmp/git, deleted at the end of each case. No real remote and no
-// credential vault: the origin is a local path, and the helper is exercised
-// with `git credential fill`, which only reads.
+// Tests of common/git.mh (F01-T04, F01-T10, F01-CA07). They use a bare repository in
+// .mhl/test-tmp/git, deleted at the end of each case. No real remote and no credential vault:
+// the origin is a local path, and the helper is exercised with `git credential fill`, which
+// only reads.
 //
-// The guard (incident of 2026-12-07): .mhl/test-tmp is inside the project's work
-// tree. The ceiling cases build their own OUTER repository in
-// .mhl/test-tmp/git-ceiling, with a broken copy inside it, and check that no Git
-// operation on the copy reaches the outer repository; a missing guard would stop
-// at that outer repository, never at the project's.
+// The guard (incident of 2026-12-07): .mhl/test-tmp is inside the project's work tree. The
+// ceiling cases build their own OUTER repository in .mhl/test-tmp/git-ceiling, with a broken
+// copy inside it, and check that no Git operation on the copy reaches the outer repository; a
+// missing guard would stop at that outer repository, never at the project's.
 import {Git} from "../git.mh"
 import {Shell} from "../shell.mh"
 import {TestSupport} from "../../tests/support.mh"
 
 tool GitFixture {
-    // git with an identity and without signing or hooks, to build the test
-    // repositories. It also runs with Git's guard.
-    git(args: string[], cwd: string): string -> Shell.must_run(["git", "-c", "user.name=dracarys-test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], Git.shell_options({dir: cwd}, cwd)).stdout.trim()
+    // An identity, and no signing or hooks from the host's configuration.
+    const IDENTITY = [
+        "-c", "user.name=dracarys-test",
+        "-c", "user.email=test@localhost",
+        "-c", "commit.gpgsign=false",
+        "-c", "core.hooksPath=/dev/null"
+    ]
+    const EVERY_OPERATION = [
+        "config",
+        "sha",
+        "update_ref",
+        "fetch",
+        "pull",
+        "fetch_ref",
+        "push",
+        "remote_ref",
+        "entries",
+        "files",
+        "blob"
+    ]
+    const CHANGE_REMOTE = ["config", "remote.origin.url", "https://changed.invalid/x.git"]
 
-    // An OUTER repository of the test (never the project's), with a commit and a
-    // remote URL, holding the copy inner (a repository of its own, with a
-    // commit) and the bare repository control.git.
+    /// git to build the test repositories, also under Git's guard.
+    git(args: string[], cwd: string): string {
+        var options = Git.shell_options({dir: cwd}, cwd)
+
+        return Shell.must_run(["git", ...IDENTITY, ...args], options).stdout.trim()
+    }
+
+    /// An OUTER repository of the test (never the project's), with a commit and a remote URL,
+    /// holding the copy inner (a repository of its own, with a commit) and the bare repository
+    /// control.git.
     nested(root: string): any {
         var outer = fs.join(root, "outer")
         var inner = fs.join(outer, "inner")
@@ -34,94 +58,78 @@ tool GitFixture {
         return {outer: outer, inner: inner, control: fs.join(outer, "control.git")}
     }
 
-    // What a command could change in the outer repository: its config file, its
-    // refs, HEAD and the entries of its git directory.
+    /// What a command could change in the outer repository: its config file, its refs, HEAD
+    /// and the entries of its git directory.
     snapshot(outer: string): any {
         var git_dir = fs.join(outer, ".git")
 
-        return {config: fs.read(fs.join(git_dir, "config")), refs: self.git(["for-each-ref", "--format=%(refname) %(objectname)"], outer), head: self.git(["rev-parse", "HEAD"], outer), entries: dir.list(git_dir)}
-    }
-
-    // Runs one Git operation on the repository and returns its error message,
-    // or "succeeded". scratch is a directory for the files of archive and
-    // materialize.
-    attempt(repo: any, sha: string, operation: string, scratch: string): string {
-        var message = "succeeded"
-
-        try {
-            if (operation == "config") {
-                Git.must_run_local(repo, ["config", "remote.origin.url", "https://changed.invalid/x.git"], "config")
-            } else if (operation == "sha") {
-                Git.sha(repo, "HEAD")
-            } else if (operation == "update_ref") {
-                Git.update_ref(repo, "refs/dracarys/available", sha)
-            } else if (operation == "reset_branch") {
-                Git.reset_branch(repo, "main", sha)
-            } else if (operation == "stage_all") {
-                Git.stage_all(repo)
-            } else if (operation == "commit_staged") {
-                Git.commit_staged(repo, "Gendry", "gendry@dracarys.localhost", "changed")
-            } else if (operation == "commit_empty_tree") {
-                Git.commit_empty_tree(repo, "changed")
-            } else if (operation == "fetch") {
-                Git.fetch(repo)
-            } else if (operation == "pull") {
-                Git.pull(repo)
-            } else if (operation == "fetch_ref") {
-                Git.fetch_ref(repo, "refs/heads/main", "refs/dracarys/fetched")
-            } else if (operation == "push") {
-                Git.push(repo, "${sha}:refs/heads/changed", {})
-            } else if (operation == "remote_ref") {
-                Git.remote_ref(repo, "refs/heads/main")
-            } else if (operation == "remote_sha") {
-                Git.remote_sha(repo, "main")
-            } else if (operation == "archive") {
-                Git.archive(repo, sha, fs.join(scratch, "archive.tar"))
-            } else if (operation == "materialize") {
-                Git.materialize(repo, sha, fs.join(scratch, "materialized"))
-            } else if (operation == "entries") {
-                Git.entries(repo, sha, ["README.md"])
-            } else if (operation == "blob") {
-                Git.blob(repo, sha, "README.md")
-            } else if (operation == "commit_message") {
-                Git.commit_message(repo, sha)
-            } else if (operation == "last_change") {
-                Git.last_change(repo, sha, "README.md")
-            } else {
-                fail("unknown operation ${operation}")
-            }
-        } catch (e) {
-            message = "${e}"
+        return {
+            config: fs.read(fs.join(git_dir, "config"))
+            refs: self.git(["for-each-ref", "--format=%(refname) %(objectname)"], outer)
+            head: self.git(["rev-parse", "HEAD"], outer)
+            entries: dir.list(git_dir)
         }
-
-        return message
     }
 
-    every_operation(): string[] -> ["config", "sha", "update_ref", "reset_branch", "stage_all", "commit_staged", "commit_empty_tree", "fetch", "pull", "fetch_ref", "push", "remote_ref", "remote_sha", "archive", "materialize", "entries", "blob", "commit_message", "last_change"]
+    /// Runs one Git operation on the repository and returns its error message, or
+    /// "succeeded".
+    attempt(repo: any, sha: string, operation: string): string {
+        try {
+            self.operate(repo, sha, operation)
 
-    // The operations that did not fail as git does outside a repository, as
-    // "<operation>: <message>". Expected: [].
-    unexpected(repo: any, sha: string, operations: string[], scratch: string): string[] {
-        var outcomes = operations.map((operation) -> {operation: operation, message: self.attempt(repo, sha, operation, scratch)})
-
-        return outcomes.filter((outcome) -> !self.is_outside_a_repository(outcome.message)).map((outcome) -> "${outcome.operation}: ${outcome.message}")
+            return "succeeded"
+        } catch (e) {
+            return "${e}"
+        }
     }
 
-    // The failure of git when no repository is found: "not a git repository",
-    // "not in a git directory" (git config), or "origin" read as a path that
-    // does not appear to be a git repository (ls-remote).
-    is_outside_a_repository(message: string): bool -> message.starts_with("GIT_PERMANENT") && (message.contains("not a git repository") || message.contains("not in a git directory") || message.contains("does not appear to be a git repository"))
+    operate(repo: any, sha: string, operation: string): any -> match operation {
+        "config"     -> Git.must_run_local(repo, CHANGE_REMOTE, "config")
+        "sha"        -> Git.sha(repo, "HEAD")
+        "update_ref" -> Git.update_ref(repo, "refs/dracarys/available", sha)
+        "fetch"      -> Git.fetch(repo)
+        "pull"       -> Git.pull(repo)
+        "fetch_ref"  -> Git.fetch_ref(repo, "refs/heads/main", "refs/dracarys/fetched")
+        "push"       -> Git.push(repo, "${sha}:refs/heads/changed", {})
+        "remote_ref" -> Git.remote_ref(repo, "refs/heads/main")
+        "entries"    -> Git.entries(repo, sha, ["README.md"])
+        "files"      -> Git.files(repo, sha, ["README.md"])
+        "blob"       -> Git.blob(repo, sha, "README.md")
+        _            -> fail("unknown operation ${operation}")
+    }
 
-    // Creates origin.git (bare, branch main) with a commit of an automation.
-    // Returns the origin's path.
+    every_operation(): string[] -> EVERY_OPERATION
+
+    remote_url(dir: string): string -> self.git(["config", "--get", "remote.origin.url"], dir)
+
+    /// The operations that did not fail as git does outside a repository, as
+    /// "<operation>: <message>". Expected: [].
+    unexpected(repo: any, sha: string, operations: string[]): string[] ->
+        operations
+            .map((operation) -> {operation: operation, message: self.attempt(repo, sha, operation)})
+            .filter((outcome) -> !self.is_outside_a_repository(outcome.message))
+            .map((outcome) -> "${outcome.operation}: ${outcome.message}")
+
+    /// The failure of git when no repository is found: "not a git repository", "not in a git
+    /// directory" (git config), or "origin" read as a path that does not appear to be a git
+    /// repository (ls-remote).
+    is_outside_a_repository(message: string): bool ->
+        message.starts_with("GIT_PERMANENT") &&
+            (message.contains("not a git repository") ||
+                message.contains("not in a git directory") ||
+                message.contains("does not appear to be a git repository"))
+
+    /// Creates origin.git (bare, branch main) with a commit of an automation. Returns the
+    /// origin's path.
     origin(root: string): string {
         var seed = fs.join(root, "seed")
+        var automation = fs.join(seed, "automations", "extract-orders")
 
         self.git(["init", "--quiet", "--bare", "-b", "main", "origin.git"], root)
         self.git(["init", "--quiet", "-b", "main", "seed"], root)
 
-        fs.write(fs.join(seed, "automations", "extract-orders", "dracarys.json"), "{\"id\": \"extract-orders\"}\n")
-        fs.write(fs.join(seed, "automations", "extract-orders", "Program.cs"), "Console.WriteLine(\"ok\");\n")
+        fs.write(fs.join(automation, "dracarys.json"), "{\"id\": \"extract-orders\"}\n")
+        fs.write(fs.join(automation, "Program.cs"), "Console.WriteLine(\"ok\");\n")
 
         self.git(["add", "."], seed)
         self.git(["commit", "--quiet", "-m", "initial"], seed)
@@ -130,7 +138,7 @@ tool GitFixture {
         return fs.join(root, "origin.git")
     }
 
-    // Writes a file in the seed, commits it and pushes it to the origin. Returns the SHA.
+    /// Writes a file in the seed, commits it and pushes it to the origin. Returns the SHA.
     commit(root: string, file: string, content: string): string {
         var seed = fs.join(root, "seed")
 
@@ -144,41 +152,19 @@ tool GitFixture {
 }
 
 test git {
-    describe clones_reads_the_full_sha_and_materializes_the_commit {
+    describe clones_and_reads_the_full_sha {
         var root = TestSupport.temp_dir("git")
         var origin = GitFixture.origin(root)
         var expected = GitFixture.git(["rev-parse", "HEAD"], fs.join(root, "seed"))
         var repo = {dir: fs.join(root, "clone")}
         var sha = Git.clone(repo, origin, "main")
-        var target = fs.join(root, "work", "command-1", "source")
+        var program = fs.read(fs.join(repo.dir, "automations", "extract-orders", "Program.cs"))
 
         are_equal(sha.size(), 40)
         is_true(sha.matches("[0-9a-f]{40}"))
         are_equal(sha, expected)
         are_equal(Git.sha(repo, "HEAD"), sha)
-
-        is_true(Git.materialize(repo, sha, target))
-        are_equal(fs.read(fs.join(target, "automations", "extract-orders", "dracarys.json")), "{\"id\": \"extract-orders\"}\n")
-        are_equal(fs.read(fs.join(target, "automations", "extract-orders", "Program.cs")), "Console.WriteLine(\"ok\");\n")
-        is_false(fs.exists("${target}.tar"))
-        is_false(dir.exists(fs.join(target, ".git")))
-
-        TestSupport.discard("git")
-    }
-
-    describe materialize_again_replaces_the_target {
-        var root = TestSupport.temp_dir("git")
-        var origin = GitFixture.origin(root)
-        var repo = {dir: fs.join(root, "clone")}
-        var sha = Git.clone(repo, origin, "main")
-        var target = fs.join(root, "work", "command-2", "source") + "/"
-
-        Git.materialize(repo, sha, target)
-        fs.write(fs.join(target, "leftover.txt"), "leftover from a previous execution\n")
-        Git.materialize(repo, sha, target)
-
-        is_false(fs.exists(fs.join(target, "leftover.txt")))
-        is_true(fs.exists(fs.join(target, "automations", "extract-orders", "Program.cs")))
+        are_equal(program, "Console.WriteLine(\"ok\");\n")
 
         TestSupport.discard("git")
     }
@@ -189,13 +175,14 @@ test git {
         var repo = {dir: fs.join(root, "clone"), timeout: "30s"}
         var first = Git.clone(repo, origin, "main")
         var second = GitFixture.commit(root, "automations/extract-orders/README.md", "version B\n")
+        var readme = fs.join(repo.dir, "automations", "extract-orders", "README.md")
 
-        are_equal(Git.remote_sha(repo, "main"), second)
+        are_equal(Git.remote_ref(repo, "refs/heads/main"), second)
         is_true(Git.fetch(repo))
         are_equal(Git.sha(repo, "origin/main"), second)
         are_equal(Git.sha(repo, "HEAD"), first)
         are_equal(Git.pull(repo), second)
-        are_equal(fs.read(fs.join(root, "clone", "automations", "extract-orders", "README.md")), "version B\n")
+        are_equal(fs.read(readme), "version B\n")
 
         TestSupport.discard("git")
     }
@@ -238,13 +225,14 @@ test git {
         var repo = {dir: fs.join(root, "clone")}
         var sha = Git.clone(repo, origin, "main")
         var other = GitFixture.commit(root, "other.txt", "other\n")
-        var ref = "refs/dracarys/reservations/issue-1"
+        var ref = "refs/heads/dracarys/classification"
+        var absent = {lease: "${ref}:"}
 
         Git.fetch(repo)
 
-        var first = Git.push(repo, "${sha}:${ref}", {lease: "${ref}:"})
-        var repeated = Git.push(repo, "${sha}:${ref}", {lease: "${ref}:"})
-        var concurrent = Git.push(repo, "${other}:${ref}", {lease: "${ref}:"})
+        var first = Git.push(repo, "${sha}:${ref}", absent)
+        var repeated = Git.push(repo, "${sha}:${ref}", absent)
+        var concurrent = Git.push(repo, "${other}:${ref}", absent)
 
         are_equal(first, {accepted: true, reason: ""})
         are_equal(repeated, {accepted: true, reason: ""})
@@ -252,7 +240,8 @@ test git {
         are_equal(concurrent.reason, "[rejected] (stale info)")
         are_equal(GitFixture.git(["--git-dir", origin, "rev-parse", ref], root), sha)
 
-        var stale = Git.push(repo, ":${ref}", {lease: "${ref}:0000000000000000000000000000000000000000"})
+        var zero = "0000000000000000000000000000000000000000"
+        var stale = Git.push(repo, ":${ref}", {lease: "${ref}:${zero}"})
 
         is_false(stale.accepted)
 
@@ -264,36 +253,37 @@ test git {
         TestSupport.discard("git")
     }
 
-    describe commit_of_the_empty_tree_travels_with_its_message {
+    describe fetch_ref_brings_one_remote_ref_with_its_commit {
         var root = TestSupport.temp_dir("git")
         var origin = GitFixture.origin(root)
         var writer = {dir: fs.join(root, "writer")}
         var reader = {dir: fs.join(root, "reader")}
-        var ref = "refs/dracarys/reservations/issue-7"
-        var local = "refs/dracarys/fetched/dracarys/reservations/issue-7"
+        var ref = "refs/heads/dracarys/classification"
+        var local = "refs/dracarys/fetched/classification"
+        var base = Git.clone(writer, origin, "main")
 
-        Git.clone(writer, origin, "main")
         Git.clone(reader, origin, "main")
-
-        var sha = Git.commit_empty_tree(writer, "{\"instance\":\"gendry-a\"}")
-
-        is_true(sha.matches("[0-9a-f]{40}"))
-        are_equal(GitFixture.git(["rev-parse", "${sha}^{tree}"], writer.dir), "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
-        are_equal(GitFixture.git(["rev-list", "--parents", "-n", "1", sha], writer.dir), sha)
-        are_equal(Git.commit_message(writer, sha), "{\"instance\":\"gendry-a\"}")
         are_equal(Git.fetch_ref(reader, ref, local), "")
 
-        is_true(Git.push(writer, "${sha}:${ref}", {lease: "${ref}:"}).accepted)
-        are_equal(Git.fetch_ref(reader, ref, local), sha)
-        are_equal(Git.sha(reader, local), sha)
-        are_equal(Git.commit_message(reader, sha), "{\"instance\":\"gendry-a\"}")
+        fs.write(fs.join(writer.dir, "automation", "x", "dracarys.json"), "{}\n")
+        GitFixture.git(["add", "--all"], writer.dir)
+        GitFixture.git(["commit", "--quiet", "-m", "first"], writer.dir)
+
+        var first = Git.sha(writer, "HEAD")
+
+        is_true(Git.push(writer, "${first}:${ref}", {lease: "${ref}:"}).accepted)
+        are_equal(Git.fetch_ref(reader, ref, local), first)
+        are_equal(Git.sha(reader, local), first)
+        are_equal(GitFixture.git(["rev-parse", "${first}^"], reader.dir), base)
         is_false(fs.exists(fs.join(reader.dir, ".git", "FETCH_HEAD")))
 
-        var replacement = Git.commit_empty_tree(writer, "{\"instance\":\"gendry-b\"}")
+        GitFixture.git(["commit", "--quiet", "--amend", "-m", "second"], writer.dir)
 
-        is_true(Git.push(writer, "${replacement}:${ref}", {lease: "${ref}:${sha}"}).accepted)
-        are_equal(Git.fetch_ref(reader, ref, local), replacement)
-        are_equal(Git.commit_message(reader, replacement), "{\"instance\":\"gendry-b\"}")
+        var second = Git.sha(writer, "HEAD")
+
+        is_true(Git.push(writer, "${second}:${ref}", {lease: "${ref}:${first}"}).accepted)
+        are_equal(Git.fetch_ref(reader, ref, local), second)
+        are_equal(GitFixture.git(["rev-parse", "${second}^"], reader.dir), base)
 
         TestSupport.discard("git")
     }
@@ -334,16 +324,6 @@ test git {
         }
 
         is_true(option.contains("GIT_PERMANENT: invalid ref"))
-
-        var message = ""
-
-        try {
-            Git.commit_message(repo, "HEAD")
-        } catch (e) {
-            message = "${e}"
-        }
-
-        is_true(message.contains("40-character SHA expected"))
         is_true(Git.is_missing_remote_ref("fatal: couldn't find remote ref refs/dracarys/x"))
         is_false(Git.is_missing_remote_ref("fatal: repository 'x' not found"))
 
@@ -377,16 +357,6 @@ test git {
         }
 
         is_true(ref.contains("GIT_PERMANENT: git rev-parse failed"))
-
-        var branch = ""
-
-        try {
-            Git.remote_sha(repo, "missing-branch")
-        } catch (e) {
-            branch = "${e}"
-        }
-
-        is_true(branch.contains("GIT_PERMANENT: git ls-remote: branch missing-branch not found on the remote"))
 
         var remote = ""
 
@@ -428,26 +398,42 @@ test git {
         TestSupport.discard("git")
     }
 
-    describe classify_by_stderr_patterns {
-        are_equal(Git.classify(128, "fatal: unable to access 'https://x/': Could not resolve host: x"), "GIT_TRANSIENT")
-        are_equal(Git.classify(128, "fatal: unable to access 'https://x/': Failed to connect to 127.0.0.1 port 1: Connection refused"), "GIT_TRANSIENT")
-        are_equal(Git.classify(128, "error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503"), "GIT_TRANSIENT")
-        are_equal(Git.classify(128, "error: RPC failed; curl 56 Recv failure: Connection reset by peer"), "GIT_TRANSIENT")
-        are_equal(Git.classify(128, "fatal: the remote end hung up unexpectedly"), "GIT_TRANSIENT")
+    describe classify_reads_the_stderr_patterns {
+        var transient = [
+            "fatal: unable to access 'https://x/': Could not resolve host: x",
+            "fatal: unable to access 'https://x/': Failed to connect to 127.0.0.1 port 1: Connection refused",
+            "error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503",
+            "error: RPC failed; curl 56 Recv failure: Connection reset by peer",
+            "fatal: the remote end hung up unexpectedly"
+        ]
+        var permanent = [
+            "fatal: Authentication failed for 'https://x/'",
+            "fatal: unable to access 'https://x/': The requested URL returned error: 403",
+            "remote: Repository not found.\nfatal: repository 'https://x/' not found",
+            "fatal: Not possible to fast-forward, aborting.",
+            "fatal: could not read Username for 'https://x': terminal prompts disabled"
+        ]
+
+        for (var stderr in transient) {
+            are_equal(Git.classify(128, stderr), "GIT_TRANSIENT")
+        }
+
         are_equal(Git.classify(-1, "timeout of 30s exceeded"), "GIT_TRANSIENT")
-        are_equal(Git.classify(128, "fatal: Authentication failed for 'https://x/'"), "GIT_PERMANENT")
-        are_equal(Git.classify(128, "fatal: unable to access 'https://x/': The requested URL returned error: 403"), "GIT_PERMANENT")
-        are_equal(Git.classify(128, "remote: Repository not found.\nfatal: repository 'https://x/' not found"), "GIT_PERMANENT")
-        are_equal(Git.classify(128, "fatal: Not possible to fast-forward, aborting."), "GIT_PERMANENT")
-        are_equal(Git.classify(128, "fatal: could not read Username for 'https://x': terminal prompts disabled"), "GIT_PERMANENT")
+
+        for (var stderr in permanent) {
+            are_equal(Git.classify(128, stderr), "GIT_PERMANENT")
+        }
+
         are_equal(Git.classify(1, "something unknown"), "GIT_PERMANENT")
         are_equal(Git.classify(-2, "executable not found: git"), "GIT_PERMANENT")
     }
 
     describe credential_goes_through_a_helper_with_the_variable_name {
-        var argv = Git.remote_argv({dir: ".", credential: "RAVEN_GITHUB_TOKEN"}, ["ls-remote", "origin"])
+        var repo = {dir: ".", credential: "RAVEN_GITHUB_TOKEN"}
+        var argv = Git.remote_argv(repo, ["ls-remote", "origin"])
         var reset = argv.index_of("credential.helper=")
         var helper = argv.index_of("credential.helper=${Git.credential_helper("RAVEN_GITHUB_TOKEN")}")
+        var without = Git.remote_argv({dir: "."}, ["fetch"])
 
         greater_than(reset, 0)
         greater_than(helper, reset)
@@ -455,9 +441,6 @@ test git {
         are_equal(argv[helper - 1], "-c")
         is_true(argv[helper].contains("$RAVEN_GITHUB_TOKEN"))
         are_equal(argv[argv.size() - 2], "ls-remote")
-
-        var without = Git.remote_argv({dir: "."}, ["fetch"])
-
         is_true(without.contains("credential.helper="))
         is_false(without.any((item) -> item.contains("password")))
     }
@@ -479,8 +462,10 @@ test git {
         // before the empty helper simulates the osxkeychain of the system configuration.
         var base = Git.remote_argv({dir: ".", credential: "HOME"}, ["credential", "fill"])
         var cut = base.index_of("git") + 1
-        var argv = [...base[..cut], "-c", "credential.helper=!f() { echo username=previous; echo password=previous; }; f", ...base[cut..]]
-        var result = Shell.must_run(["sh", "-c", "printf 'protocol=https\\nhost=dracarys.invalid\\n\\n' | \"$@\"", "sh", ...argv], {})
+        var previous = "credential.helper=!f() { echo username=previous; echo password=previous; }; f"
+        var argv = [...base[..cut], "-c", previous, ...base[cut..]]
+        var request = "printf 'protocol=https\\nhost=dracarys.invalid\\n\\n' | \"$@\""
+        var result = Shell.must_run(["sh", "-c", request, "sh", ...argv], {})
 
         is_true(result.stdout.contains("username=x-access-token"))
         is_true(result.stdout.contains("password=${env("HOME")}"))
@@ -490,10 +475,17 @@ test git {
 
     describe remote_commands_keep_only_the_repository_credential {
         var repo = {dir: "/tmp/clone", credential: "RAVEN_GITHUB_TOKEN", timeout: "30s"}
+        var local = {
+            cwd: "/tmp/clone"
+            timeout: "30s"
+            timeout_variable: ""
+            env: {GIT_CEILING_DIRECTORIES: "/tmp"}
+        }
+        var remote = local with { env_keep: ["RAVEN_GITHUB_TOKEN"] }
 
-        are_equal(Git.remote_options(repo, "/tmp/clone"), {cwd: "/tmp/clone", timeout: "30s", timeout_variable: "", env: {GIT_CEILING_DIRECTORIES: "/tmp"}, env_keep: ["RAVEN_GITHUB_TOKEN"]})
+        are_equal(Git.remote_options(repo, "/tmp/clone"), remote)
         are_equal(Git.remote_options({dir: "."}, "").env_keep, [])
-        are_equal(Git.shell_options(repo, "/tmp/clone"), {cwd: "/tmp/clone", timeout: "30s", timeout_variable: "", env: {GIT_CEILING_DIRECTORIES: "/tmp"}})
+        are_equal(Git.shell_options(repo, "/tmp/clone"), local)
         are_equal(Git.shell_options(repo, ""), {timeout: "30s", timeout_variable: ""})
     }
 
@@ -509,21 +501,23 @@ test git {
         var root = TestSupport.temp_dir("git-ceiling")
         var nested = GitFixture.nested(root)
         var before = GitFixture.snapshot(nested.outer)
+        var repo = {dir: nested.inner, credential: "", timeout: "30s"}
 
         fs.delete(fs.join(nested.inner, ".git", "HEAD"))
 
-        // The hazard is real: without the guard, git finds the outer repository
-        // (read only here).
-        var unguarded = Shell.try_run(Git.local_argv(["rev-parse", "--show-toplevel"]), {cwd: nested.inner})
+        // The hazard is real: without the guard, git finds the outer repository (read only
+        // here).
+        var top_level = ["rev-parse", "--show-toplevel"]
+        var unguarded = Shell.try_run(Git.local_argv(top_level), {cwd: nested.inner})
 
         are_equal(unguarded.exit_code, 0)
-        are_equal(unguarded.stdout.trim(), GitFixture.git(["rev-parse", "--show-toplevel"], nested.outer))
+        are_equal(unguarded.stdout.trim(), GitFixture.git(top_level, nested.outer))
 
-        var unexpected = GitFixture.unexpected({dir: nested.inner, credential: "", timeout: "30s"}, before.head, GitFixture.every_operation(), root)
+        var unexpected = GitFixture.unexpected(repo, before.head, GitFixture.every_operation())
 
         are_equal(unexpected, [])
         are_equal(GitFixture.snapshot(nested.outer), before)
-        are_equal(GitFixture.git(["config", "--get", "remote.origin.url"], nested.outer), "https://outer.invalid/outer.git")
+        are_equal(GitFixture.remote_url(nested.outer), "https://outer.invalid/outer.git")
 
         TestSupport.discard("git-ceiling")
     }
@@ -533,26 +527,29 @@ test git {
         var nested = GitFixture.nested(root)
         var before = GitFixture.snapshot(nested.outer)
         var control = {dir: nested.control, timeout: "30s"}
+        var operations = ["config", "sha", "update_ref", "fetch_ref", "push"]
+        var url = "https://control.invalid/x.git"
 
         // The guard still lets git see a bare repository in the directory itself.
-        Git.must_run_local(control, ["config", "remote.origin.url", "https://control.invalid/x.git"], "config")
-        are_equal(GitFixture.git(["config", "--get", "remote.origin.url"], nested.control), "https://control.invalid/x.git")
+        Git.must_run_local(control, ["config", "remote.origin.url", url], "config")
+        are_equal(GitFixture.remote_url(nested.control), url)
 
         fs.delete(fs.join(nested.control, "HEAD"))
 
-        are_equal(GitFixture.unexpected(control, before.head, ["config", "sha", "update_ref", "commit_empty_tree", "fetch_ref", "push"], root), [])
+        are_equal(GitFixture.unexpected(control, before.head, operations), [])
         are_equal(GitFixture.snapshot(nested.outer), before)
 
         TestSupport.discard("git-ceiling")
     }
 
     describe the_guard_holds_through_a_link_above_the_copy {
-        // As macOS /var -> /private/var: the directory is reached through a
-        // link, and git resolves the link of the ceiling.
+        // As macOS /var -> /private/var: the directory is reached through a link, and git
+        // resolves the link of the ceiling.
         var root = TestSupport.temp_dir("git-ceiling")
         var nested = GitFixture.nested(root)
         var before = GitFixture.snapshot(nested.outer)
         var link = fs.join(root, "link")
+        var operations = ["config", "sha", "update_ref", "entries", "blob", "fetch"]
 
         Shell.must_run(["ln", "-s", nested.outer, link], {timeout: "10s"})
         fs.delete(fs.join(nested.inner, ".git", "HEAD"))
@@ -560,17 +557,17 @@ test git {
         var repo = {dir: fs.join(link, "inner"), timeout: "30s"}
 
         are_equal(Git.ceiling(repo.dir), link)
-        are_equal(GitFixture.unexpected(repo, before.head, ["config", "sha", "update_ref", "reset_branch", "commit_empty_tree", "fetch"], root), [])
+        are_equal(GitFixture.unexpected(repo, before.head, operations), [])
         are_equal(GitFixture.snapshot(nested.outer), before)
 
         TestSupport.discard("git-ceiling")
     }
 
     describe the_helper_only_gets_the_credential_on_a_remote_command {
-        var root = TestSupport.agents_root()
         var state = TestSupport.temp_dir("git-credential")
-        var fixture = fs.join(root, "tests", "fixtures", "git-credential.mh")
-        var result = TestSupport.run_mhl_with_env(fixture, {"RAVEN_GITHUB_TOKEN": "fixture-secret-3"}, state)
+        var fixture = fs.join(TestSupport.agents_root(), "tests", "fixtures", "git-credential.mh")
+        var environment = {"RAVEN_GITHUB_TOKEN": "fixture-secret-3"}
+        var result = TestSupport.run_mhl_with_env(fixture, environment, state)
         var lines = result.stdout.split("\n")
 
         are_equal(result.exit_code, 0)
@@ -581,40 +578,34 @@ test git {
     }
 
     describe rejection_reads_the_porcelain_reason {
-        are_equal(Git.rejection("To /tmp/origin.git\n!\tabc:refs/dracarys/x\t[rejected] (stale info)\nDone\n"), "[rejected] (stale info)")
-        are_equal(Git.rejection("To /tmp/origin.git\n*\tabc:refs/dracarys/x\t[new reference]\nDone\n"), "")
+        var rejected = "To /tmp/origin.git\n!\tabc:refs/dracarys/x\t[rejected] (stale info)\nDone\n"
+        var accepted = "To /tmp/origin.git\n*\tabc:refs/dracarys/x\t[new reference]\nDone\n"
+
+        are_equal(Git.rejection(rejected), "[rejected] (stale info)")
+        are_equal(Git.rejection(accepted), "")
     }
 
-    describe materialize_rejects_root_target_and_invalid_sha {
-        var root = ""
+    describe verified_sha_trims_the_output_and_refuses_a_short_sha {
+        var sha = "0123456789abcdef0123456789abcdef01234567"
+        var message = ""
 
         try {
-            Git.materialize({dir: "."}, "0000000000000000000000000000000000000000", "/")
+            Git.verified_sha("0123456\n")
         } catch (e) {
-            root = "${e}"
+            message = "${e}"
         }
 
-        is_true(root.contains("invalid target for materialize"))
-
-        var sha = ""
-
-        try {
-            Git.materialize({dir: "."}, "HEAD", "/tmp/dracarys-target")
-        } catch (e) {
-            sha = "${e}"
-        }
-
-        is_true(sha.contains("40-character SHA expected"))
+        are_equal(Git.verified_sha(" ${sha}\n"), sha)
+        are_equal(message, "GIT_PERMANENT: 40-character SHA expected: \"0123456\"")
     }
 
-    describe absolute_paths {
+    describe absolute_keeps_an_absolute_path_and_joins_a_relative_one {
         are_equal(Git.absolute("/a/b"), "/a/b")
         are_equal(Git.absolute("C:\\data"), "C:\\data")
         are_equal(Git.absolute("rel/x"), fs.join(os.cwd(), "rel/x"))
-        are_equal(Git.without_trailing_slash("/a/b/"), "/a/b")
-        are_equal(Git.without_trailing_slash("/"), "/")
     }
-    describe materialize_paths_extracts_only_the_given_paths {
+
+    describe entries_files_and_blob_read_the_commit_without_the_work_tree {
         var root = TestSupport.temp_dir("git")
         var origin = GitFixture.origin(root)
         var repo = {dir: fs.join(root, "clone")}
@@ -623,73 +614,40 @@ test git {
         GitFixture.commit(root, "automations/other/dracarys.json", "{\"id\": \"other\"}\n")
 
         var sha = Git.clone(repo, origin, "main")
-        var target = fs.join(root, "work", "command-3", "source")
+        var paths = ["automations/extract-orders", "profiles", "automations/missing"]
+        var other = fs.join(repo.dir, "automations", "other", "dracarys.json")
 
-        are_equal(Git.entries(repo, sha, ["automations/extract-orders", "profiles", "automations/missing"]), ["automations/extract-orders", "profiles"])
-        are_equal(Git.files(repo, sha, ["automations", "profiles"]), ["automations/extract-orders/Program.cs", "automations/extract-orders/dracarys.json", "automations/other/dracarys.json", "profiles/linux.json"])
+        fs.write(other, "changed in the work tree\n")
+
+        are_equal(Git.entries(repo, sha, paths), ["automations/extract-orders", "profiles"])
+        are_equal(Git.files(repo, sha, ["automations", "profiles"]), [
+            "automations/extract-orders/Program.cs",
+            "automations/extract-orders/dracarys.json",
+            "automations/other/dracarys.json",
+            "profiles/linux.json"
+        ])
         are_equal(Git.blob(repo, sha, "automations/other/dracarys.json"), "{\"id\": \"other\"}\n")
 
-        is_true(Git.materialize_paths(repo, sha, ["automations/extract-orders", "profiles"], target))
-        is_true(fs.exists(fs.join(target, "automations", "extract-orders", "Program.cs")))
-        is_true(fs.exists(fs.join(target, "profiles", "linux.json")))
-        is_false(fs.exists(fs.join(target, "automations", "other")))
-        is_false(fs.exists("${target}.tar"))
-
         TestSupport.discard("git")
     }
 
-    describe reset_branch_discards_changes_and_untracked_files {
+    describe remote_ref_reads_a_ref_of_the_remote_before_and_after_a_push {
         var root = TestSupport.temp_dir("git")
         var origin = GitFixture.origin(root)
         var repo = {dir: fs.join(root, "clone")}
         var base = Git.clone(repo, origin, "main")
-        var program = fs.join(repo.dir, "automations", "extract-orders", "Program.cs")
+        var ref = "refs/heads/dracarys/classification"
 
-        fs.write(program, "changed\n")
-        fs.write(fs.join(repo.dir, "automations", "extract-orders", "obj", "x.txt"), "build\n")
+        fs.write(fs.join(repo.dir, "automation", "x", "dracarys.json"), "{}\n")
+        GitFixture.git(["add", "--all"], repo.dir)
+        GitFixture.git(["commit", "--quiet", "-m", "classify"], repo.dir)
 
-        is_true(Git.reset_branch(repo, "fix/42-extract-orders", base))
-        are_equal(fs.read(program), "Console.WriteLine(\"ok\");\n")
-        is_false(fs.exists(fs.join(repo.dir, "automations", "extract-orders", "obj")))
-        are_equal(GitFixture.git(["rev-parse", "--abbrev-ref", "HEAD"], repo.dir), "fix/42-extract-orders")
-        are_equal(Git.sha(repo, "HEAD"), base)
+        var sha = Git.sha(repo, "HEAD")
 
-        TestSupport.discard("git")
-    }
-
-    describe stage_commit_archive_and_push_a_change {
-        var root = TestSupport.temp_dir("git")
-        var origin = GitFixture.origin(root)
-        var repo = {dir: fs.join(root, "clone")}
-        var base = Git.clone(repo, origin, "main")
-
-        Git.reset_branch(repo, "fix/42-extract-orders", base)
-
-        are_equal(Git.stage_all(repo), [])
-
-        fs.write(fs.join(repo.dir, "automations", "extract-orders", "Program.cs"), "Console.WriteLine(\"fixed\");\n")
-        fs.write(fs.join(repo.dir, "automations", "extract-orders", "Seletor çã.cs"), "// new\n")
-
-        are_equal(Git.stage_all(repo), ["automations/extract-orders/Program.cs", "automations/extract-orders/Seletor çã.cs"])
-
-        var sha = Git.commit_staged(repo, "Gendry", "gendry@dracarys.localhost", "Fix #42 (extract-orders): selector")
-
-        are_not_equal(sha, base)
-        are_equal(Git.commit_message(repo, sha), "Fix #42 (extract-orders): selector")
-        are_equal(GitFixture.git(["log", "-1", "--format=%an <%ae>", sha], repo.dir), "Gendry <gendry@dracarys.localhost>")
-
-        var file = fs.join(root, "candidate.tar")
-        var target = fs.join(root, "extracted")
-
-        is_true(Git.archive(repo, sha, file))
-        dir.create(target)
-        Shell.must_run(["tar", "-x", "-f", file, "-C", target], {timeout: "60s"})
-        are_equal(fs.read(fs.join(target, "automations", "extract-orders", "Program.cs")), "Console.WriteLine(\"fixed\");\n")
-
-        are_equal(Git.remote_ref(repo, "refs/heads/fix/42-extract-orders"), "")
+        are_equal(Git.remote_ref(repo, ref), "")
         are_equal(Git.remote_ref(repo, "refs/heads/main"), base)
-        is_true(Git.push(repo, "${sha}:refs/heads/fix/42-extract-orders", {lease: "refs/heads/fix/42-extract-orders:"}).accepted)
-        are_equal(Git.remote_ref(repo, "refs/heads/fix/42-extract-orders"), sha)
+        is_true(Git.push(repo, "${sha}:${ref}", {lease: "${ref}:"}).accepted)
+        are_equal(Git.remote_ref(repo, ref), sha)
 
         TestSupport.discard("git")
     }
@@ -704,113 +662,32 @@ test git {
         fs.write(file, "hello\n")
         are_equal(Git.hash_object(file), "ce013625030ba8dba906f756967f9e9ca394464a")
 
-        var messages = []
+        var classifications = []
 
         for (var path in ["", "-x", fs.join(root, "missing.txt")]) {
             try {
                 Git.hash_object(path)
-                messages += ["none"]
+                classifications += ["none"]
             } catch (e) {
-                messages += ["${e}".split(":")[0]]
+                classifications += ["${e}".split(":")[0]]
             }
         }
 
-        are_equal(messages, ["GIT_PERMANENT", "GIT_PERMANENT", "GIT_PERMANENT"])
+        are_equal(classifications, ["GIT_PERMANENT", "GIT_PERMANENT", "GIT_PERMANENT"])
 
         TestSupport.discard("git")
     }
 
-    // F09-T03: the source commit of Samwell's selection.
-    describe last_change_is_the_last_commit_of_the_first_parents_that_changed_the_path {
-        var root = TestSupport.temp_dir("git")
-        var seed = fs.join(root, "seed")
-        var repo = {dir: fs.join(root, "clone")}
-
-        GitFixture.origin(root)
-
-        var initial = GitFixture.git(["rev-parse", "HEAD"], seed)
-        var outside = GitFixture.commit(root, "profiles/linux.json", "{}\n")
-
-        // A commit outside the folder is not a change of the folder.
-        Git.clone(repo, fs.join(root, "origin.git"), "main")
-        are_equal(Git.last_change(repo, outside, "automations/extract-orders"), initial)
-        are_equal(Git.last_change(repo, outside, "profiles"), outside)
-        are_equal(Git.last_change(repo, initial, "profiles"), "")
-
-        // A commit inside the folder becomes the last change; the older commit still answers for itself.
-        var inside = GitFixture.commit(root, "automations/extract-orders/Program.cs", "Console.WriteLine(\"changed\");\n")
-
-        Git.fetch(repo)
-        are_equal(Git.last_change(repo, inside, "automations/extract-orders"), inside)
-        are_equal(Git.last_change(repo, inside, "automations/extract-orders/dracarys.json"), initial)
-        are_equal(Git.last_change(repo, outside, "automations/extract-orders"), initial)
-
-        // A merge brings the change of a side branch while main changed only
-        // another folder: the folder of the merge is the side's, so git log
-        // without --first-parent would answer the side commit. By first
-        // parents, the merge is the last change.
-        GitFixture.git(["checkout", "--quiet", "-b", "side", inside], seed)
-        fs.write(fs.join(seed, "automations", "extract-orders", "Side.cs"), "// side\n")
-        GitFixture.git(["add", "."], seed)
-        GitFixture.git(["commit", "--quiet", "-m", "side change"], seed)
-
-        var side = GitFixture.git(["rev-parse", "HEAD"], seed)
-
-        GitFixture.git(["checkout", "--quiet", "main"], seed)
-        fs.write(fs.join(seed, "profiles", "linux.json"), "{\"os\": \"linux\"}\n")
-        GitFixture.git(["add", "."], seed)
-        GitFixture.git(["commit", "--quiet", "-m", "main change outside the folder"], seed)
-        GitFixture.git(["merge", "--quiet", "--no-ff", "-m", "merge side", "side"], seed)
-
-        var merge = GitFixture.git(["rev-parse", "HEAD"], seed)
-
-        GitFixture.git(["push", "--quiet", fs.join(root, "origin.git"), "main"], seed)
-        Git.fetch(repo)
-        are_not_equal(merge, side)
-        are_equal(GitFixture.git(["log", "-1", "--format=%H", merge, "--", "automations/extract-orders"], seed), side)
-        are_equal(Git.last_change(repo, merge, "automations/extract-orders"), merge)
-
-        // The path is literal: a pattern matches no folder.
-        are_equal(Git.last_change(repo, merge, "automations/extract-*"), "")
-        are_equal(Git.last_change(repo, merge, "automations/missing"), "")
-
-        var messages = []
-
-        for (var path in ["", "-x", "/etc", "a/../b"]) {
-            try {
-                Git.last_change(repo, merge, path)
-            } catch (e) {
-                messages += ["${e}".contains("GIT_PERMANENT: invalid path in the commit")]
-            }
-        }
-
-        try {
-            Git.last_change(repo, "HEAD", "automations")
-        } catch (e) {
-            messages += ["${e}".contains("GIT_PERMANENT: 40-character SHA expected")]
-        }
-
-        are_equal(messages, [true, true, true, true, true])
-
-        TestSupport.discard("git")
-    }
-
-    describe remote_ref_and_archive_refuse_bad_arguments {
-        var messages = []
+    describe remote_ref_refuses_a_ref_outside_refs {
+        var message = ""
 
         try {
             Git.remote_ref({dir: "."}, "heads/main")
         } catch (e) {
-            messages += ["${e}"]
+            message = "${e}"
         }
 
-        try {
-            Git.archive({dir: "."}, "0123456789012345678901234567890123456789", "-o")
-        } catch (e) {
-            messages += ["${e}"]
-        }
-
-        are_equal(messages, ["GIT_PERMANENT: ref outside refs/: heads/main", "GIT_PERMANENT: invalid archive file"])
+        are_equal(message, "GIT_PERMANENT: ref outside refs/: heads/main")
     }
 
     describe paths_of_a_commit_never_become_options_nor_leave_the_tree {

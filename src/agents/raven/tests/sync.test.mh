@@ -1,141 +1,500 @@
-// Process tests of the sync loop, raven/sync.mh (F04-T04, F04-CA07, F04-CA08).
-// Hooks do not run under mhl test and Name.run refuses a loop workflow, so each
-// case runs `mhl run raven/sync.mh` with a controlled environment (the env: option
-// of cmd.exec), --env-file /dev/null and its own --state-dir, against a local bare
-// repository. The database of each case is its own file, read by a separate
-// process (tests/fixtures/sync-runs.mh).
+// Tests of the Sync tool, raven/lib/sync.mh (F04-T01, F04-T02, F04-T03), against local
+// bare repositories (tests/sync-support.mh) and the Raven's test database
+// (Schemas.recreate). The loop runs as a process in raven-sync.test.mh, and the
+// FakeGitHub scenarios are in src/tests/e2e/sync.test.mh.
+import {Agent} from "../../common/db.mh"
+import {Git} from "../../common/git.mh"
+import {Shell} from "../../common/shell.mh"
+import {Sync} from "../lib/sync.mh"
+import {SyncOperations} from "../lib/sync-operations.mh"
+import {SyncRuns} from "../lib/sync-runs.mh"
+import {SyncConfig} from "../lib/types.mh"
+import {Schemas} from "../../tests/schemas.mh"
 import {SyncSupport} from "../../tests/sync-support.mh"
 import {TestSupport} from "../../tests/support.mh"
-import {Shell} from "../../common/shell.mh"
 
-tool SyncLoopCase {
-    // A case directory with an origin at A: {root, data, db, state, a}.
-    prepare(name: string): any {
-        var root = TestSupport.temp_dir(name)
-        var a = SyncSupport.origin(root)
+tool SyncFixture {
+    /// Makes the origin hang: git upload-pack blocks opening a FIFO in place of
+    /// packed-refs, after the clone has created its directory. Returns the FIFO.
+    hang_origin(root: string): string {
+        var fifo = fs.join(root, "origin.git", "packed-refs")
 
-        dir.create(fs.join(root, "db"))
+        Shell.must_run(["mkfifo", fifo], {timeout: "10s"})
 
-        return {root: root, data: fs.join(root, "data"), db: fs.join(root, "db", "raven.db"), state: fs.join(root, "state"), a: a}
+        return fifo
     }
 
-    environment(c: any): any -> SyncSupport.environment(c.data, c.db, SyncSupport.url(c.root))
+    /// Opens the FIFO for reading and writing, which never blocks, so a reader still
+    /// blocked on it goes on.
+    release(fifo: string): bool {
+        Shell.must_run(["sh", "-c", "exec 3<>\"$1\"; exec 3>&-", "sh", fifo], {timeout: "10s"})
 
-    // The values that must not appear anywhere: the token of the environment.
-    leaks(result: any, c: any, runs: any[]): string[] -> TestSupport.occurrences(["ghp_k9q2_raven_process"], {stdout: result.stdout, stderr: result.stderr, runs: json.stringify(runs)}, c.state)
+        return true
+    }
 
-    // The startup message on stderr, after the agreed prefix.
-    message(stderr: string): string {
-        var parts = stderr.trim().split("invalid configuration at startup: ")
+    /// The row of sync_run with that id.
+    row(run: number): any -> SyncRuns.all().find((row) -> row.id == run)
 
-        return if (parts.size() == 2) parts[1] else ""
+    /// The message thrown by a sync with config, or "" when it throws nothing.
+    failure_message(config: SyncConfig): string {
+        try {
+            Sync.synchronize(config)
+        } catch (e) {
+            return "${e}"
+        }
+
+        return ""
     }
 }
 
-test sync_loop {
-    describe f04_ca08_max_cycles_2_ends_with_0_after_two_recorded_runs {
-        var c = SyncLoopCase.prepare("sync-loop-cycles")
-        var result = SyncSupport.run_loop(SyncLoopCase.environment(c) with { DRACARYS_MAX_CYCLES: "2" }, c.state)
-        var runs = SyncSupport.runs(c.db, fs.join(c.root, "dump"))
+test sync {
+    describe f04_ca01_first_run_clones_and_publishes_the_version {
+        Schemas.recreate(Agent.Raven)
 
-        are_equal(result.exit_code, 0)
-        is_true(result.stdout.contains("raven sync started; interrupted runs closed: 0"))
-        is_true(result.stdout.contains("sync run 1: succeeded after 1 attempt(s) (clone); available: ${c.a}"))
-        is_true(result.stdout.contains("sync run 2: succeeded after 1 attempt(s) (fetch); available: ${c.a}"))
-        is_true(result.stdout.contains("loop \"RavenSync\" ran 2 iteration(s), stopped: break"))
-        are_equal(runs.map((row) -> {id: row.id, status: row.status, commit_sha: row.commit_sha, attempts: row.attempts}), [
-            {id: 1, status: "succeeded", commit_sha: c.a, attempts: 1},
-            {id: 2, status: "succeeded", commit_sha: c.a, attempts: 1}
-        ])
-        are_equal(SyncSupport.rev(fs.join(c.data, "monorepo"), "refs/dracarys/available"), c.a)
-        are_equal(SyncLoopCase.leaks(result, c, runs), [])
+        var root = TestSupport.temp_dir("sync-clone")
+        var a = SyncSupport.origin(root)
+        var config = SyncSupport.config(root)
+        var outcome = Sync.synchronize(config)
+        var row = SyncFixture.row(outcome.run)
+        var timestamp = "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
 
-        TestSupport.discard("sync-loop-cycles")
+        are_equal(outcome.status, "succeeded")
+        are_equal(outcome.attempts, 1)
+        are_equal(outcome.operations, ["clone"])
+        are_equal(outcome.commit_sha, a)
+        are_equal(outcome.available, a)
+        are_equal(SyncSupport.rev(config.dir, "HEAD"), a)
+        are_equal(SyncSupport.rev(config.dir, "refs/dracarys/available"), a)
+        are_equal(
+            {
+                status: row.status
+                branch: row.branch
+                commit_sha: row.commit_sha
+                attempts: row.attempts
+                failed_operation: row.failed_operation
+                error: row.error
+            },
+            {
+                status: "succeeded"
+                branch: "main"
+                commit_sha: a
+                attempts: 1
+                failed_operation: null
+                error: null
+            }
+        )
+        is_true(row.started_at.matches(timestamp))
+        is_true(row.ended_at.matches(timestamp))
+
+        TestSupport.discard("sync-clone")
     }
 
-    describe a_failed_run_is_recorded_and_the_process_still_ends_with_0 {
-        var c = SyncLoopCase.prepare("sync-loop-failure")
-        var environment = SyncLoopCase.environment(c) with { DRACARYS_MONOREPO_URL: "file://${fs.join(c.root, "missing.git")}" }
-        var result = SyncSupport.run_loop(environment, c.state)
-        var runs = SyncSupport.runs(c.db, fs.join(c.root, "dump"))
+    describe f04_ca02_unchanged_remote_fetches_and_does_not_pull {
+        Schemas.recreate(Agent.Raven)
 
-        are_equal(result.exit_code, 0)
-        is_true(result.stdout.contains("sync run 1: failed at clone after 1 attempt(s) (clone); available: none: monorepo unavailable for execution: GIT_PERMANENT: git clone failed"))
-        are_equal(runs.size(), 1)
-        are_equal({status: runs[0].status, failed_operation: runs[0].failed_operation}, {status: "failed", failed_operation: "clone"})
-        is_false(fs.exists(fs.join(c.data, "monorepo")))
+        var root = TestSupport.temp_dir("sync-unchanged")
+        var a = SyncSupport.origin(root)
+        var config = SyncSupport.config(root)
 
-        TestSupport.discard("sync-loop-failure")
+        Sync.synchronize(config)
+
+        var outcome = Sync.synchronize(config)
+
+        are_equal(outcome.status, "succeeded")
+        are_equal(outcome.operations, ["fetch"])
+        are_equal(outcome.available, a)
+        are_equal(SyncSupport.rev(config.dir, "refs/dracarys/available"), a)
+        are_equal(SyncRuns.all().map((row) -> row.status), ["succeeded", "succeeded"])
+
+        TestSupport.discard("sync-unchanged")
     }
 
-    describe f04_ca07_an_unexpected_error_in_one_iteration_does_not_end_the_process {
+    describe updated_remote_fetches_pulls_and_publishes_the_new_commit {
+        Schemas.recreate(Agent.Raven)
+
+        var root = TestSupport.temp_dir("sync-updated")
+        var config = SyncSupport.config(root)
+
+        SyncSupport.origin(root)
+        Sync.synchronize(config)
+
+        var b = SyncSupport.commit(root, "B")
+        var outcome = Sync.synchronize(config)
+
+        are_equal(outcome.status, "succeeded")
+        are_equal(outcome.operations, ["fetch", "pull"])
+        are_equal(outcome.commit_sha, b)
+        are_equal(SyncSupport.rev(config.dir, "HEAD"), b)
+        are_equal(SyncSupport.rev(config.dir, "refs/dracarys/available"), b)
+        are_equal(SyncFixture.row(outcome.run).commit_sha, b)
+
+        TestSupport.discard("sync-updated")
+    }
+
+    describe fetch_failure_on_a_removed_remote_keeps_the_last_version {
+        Schemas.recreate(Agent.Raven)
+
+        var root = TestSupport.temp_dir("sync-fetch")
+        var a = SyncSupport.origin(root)
+        var config = SyncSupport.config(root)
+
+        Sync.synchronize(config)
+        SyncSupport.remove_origin(root)
+
+        var outcome = Sync.synchronize(config)
+        var row = SyncFixture.row(outcome.run)
+
+        are_equal(outcome.status, "failed")
+        are_equal(outcome.failed_operation, "fetch")
+        are_equal(outcome.attempts, 1)
+        are_equal(outcome.operations, ["fetch"])
+        is_true(outcome.error.starts_with("GIT_PERMANENT: git fetch failed"))
+        are_equal(outcome.available, a)
+        are_equal(SyncSupport.rev(config.dir, "refs/dracarys/available"), a)
+        are_equal(
+            {
+                status: row.status
+                failed_operation: row.failed_operation
+                attempts: row.attempts
+                commit_sha: row.commit_sha
+            },
+            {status: "failed", failed_operation: "fetch", attempts: 1, commit_sha: null}
+        )
+        are_equal(row.error, outcome.error)
+        not_null(row.ended_at)
+
+        TestSupport.discard("sync-fetch")
+    }
+
+    describe fetch_failure_is_retried_when_its_classification_is_listed {
+        Schemas.recreate(Agent.Raven)
+
+        var root = TestSupport.temp_dir("sync-fetch-retry")
+        var a = SyncSupport.origin(root)
+        var retry_failures = ["GIT_TRANSIENT", "GIT_PERMANENT"]
+        var config = SyncSupport.config(root) with { retry_failures: retry_failures }
+
+        Sync.synchronize(config)
+        SyncSupport.remove_origin(root)
+
+        var outcome = Sync.synchronize(config)
+
+        are_equal(outcome.status, "failed")
+        are_equal(outcome.attempts, 2)
+        are_equal(outcome.operations, ["fetch", "fetch"])
+        are_equal(outcome.failed_operation, "fetch")
+        are_equal(SyncSupport.rev(config.dir, "refs/dracarys/available"), a)
+        are_equal(SyncFixture.row(outcome.run).attempts, 2)
+
+        TestSupport.discard("sync-fetch-retry")
+    }
+
+    describe pull_failure_repeats_only_the_pull_and_keeps_the_last_version {
+        Schemas.recreate(Agent.Raven)
+
+        var root = TestSupport.temp_dir("sync-pull")
+        var a = SyncSupport.origin(root)
+        var config = SyncSupport.config(root) with { retry_failures: ["GIT_PERMANENT"] }
+
+        Sync.synchronize(config)
+        SyncSupport.diverge(root, "C")
+
+        var outcome = Sync.synchronize(config)
+
+        are_equal(outcome.status, "failed")
+        are_equal(outcome.failed_operation, "pull")
+        are_equal(outcome.attempts, 2)
+        are_equal(outcome.operations, ["fetch", "pull", "pull"])
+        is_true(outcome.error.starts_with("GIT_PERMANENT: git pull failed"))
+        is_true(outcome.error.contains("fast-forward"))
+        are_equal(outcome.available, a)
+        are_equal(SyncSupport.rev(config.dir, "HEAD"), a)
+        are_equal(SyncSupport.rev(config.dir, "refs/dracarys/available"), a)
+        are_equal(SyncFixture.row(outcome.run).failed_operation, "pull")
+
+        TestSupport.discard("sync-pull")
+    }
+
+    describe permanent_pull_failure_is_not_retried_by_default {
+        Schemas.recreate(Agent.Raven)
+
+        var root = TestSupport.temp_dir("sync-pull-once")
+        var config = SyncSupport.config(root)
+
+        SyncSupport.origin(root)
+        Sync.synchronize(config)
+        SyncSupport.diverge(root, "C")
+
+        var outcome = Sync.synchronize(config)
+
+        are_equal(outcome.attempts, 1)
+        are_equal(outcome.operations, ["fetch", "pull"])
+        are_equal(outcome.failed_operation, "pull")
+
+        TestSupport.discard("sync-pull-once")
+    }
+
+    describe f04_ca05_clone_failure_leaves_no_copy_and_marks_the_monorepo_unavailable {
+        Schemas.recreate(Agent.Raven)
+
+        var root = TestSupport.temp_dir("sync-clone-failure")
+        var config = SyncSupport.config(root) with { retry_failures: ["GIT_PERMANENT"] }
+        var outcome = Sync.synchronize(config)
+        var row = SyncFixture.row(outcome.run)
+
+        are_equal(outcome.status, "failed")
+        are_equal(outcome.failed_operation, "clone")
+        are_equal(outcome.attempts, 2)
+        are_equal(outcome.operations, ["clone", "clone"])
+        is_true(outcome.error.starts_with("monorepo unavailable for execution: GIT_PERMANENT: git clone failed"))
+        is_null(outcome.available)
+        is_false(fs.exists(config.dir))
+        is_null(SyncOperations.available_version(config.dir))
+        are_equal(
+            {status: row.status, failed_operation: row.failed_operation, attempts: row.attempts},
+            {status: "failed", failed_operation: "clone", attempts: 2}
+        )
+        is_true(row.error.starts_with("monorepo unavailable for execution: "))
+
+        TestSupport.discard("sync-clone-failure")
+    }
+
+    describe clone_timeout_is_transient_retried_and_leaves_nothing_behind {
+        Schemas.recreate(Agent.Raven)
+
+        var root = TestSupport.temp_dir("sync-clone-timeout")
+        var config = SyncSupport.config(root) with { timeout: "1ms" }
+
+        SyncSupport.origin(root)
+
+        var outcome = Sync.synchronize(config)
+
+        are_equal(outcome.status, "failed")
+        are_equal(outcome.attempts, 2)
+        are_equal(outcome.operations, ["clone", "clone"])
+        is_true(outcome.error.contains("GIT_TRANSIENT: git clone failed (timeout of 1ms exceeded)"))
+        is_false(fs.exists(config.dir))
+
+        TestSupport.discard("sync-clone-timeout")
+    }
+
+    describe a_clone_killed_by_the_timeout_leaves_nothing_behind {
+        Schemas.recreate(Agent.Raven)
+
+        var root = TestSupport.temp_dir("sync-clone-killed")
+        var config = SyncSupport.config(root) with {
+            timeout: "1s"
+            max_attempts: 1
+        }
+
+        SyncSupport.origin(root)
+
+        var fifo = SyncFixture.hang_origin(root)
+        var outcome = Sync.synchronize(config)
+
+        SyncFixture.release(fifo)
+
+        are_equal(outcome.failed_operation, "clone")
+        is_true(outcome.error.contains("GIT_TRANSIENT: git clone failed (timeout of 1s exceeded)"))
+        is_false(fs.exists(config.dir))
+
+        TestSupport.discard("sync-clone-killed")
+    }
+
+    describe a_corrupt_copy_is_not_deleted_and_the_clone_is_refused {
+        Schemas.recreate(Agent.Raven)
+
+        var root = TestSupport.temp_dir("sync-corrupt")
+        var config = SyncSupport.config(root) with { retry_failures: ["GIT_PERMANENT"] }
+        var operator_file = fs.join(config.dir, "keep.txt")
+
+        SyncSupport.origin(root)
+        fs.write(operator_file, "operator file\n")
+
+        var outcome = Sync.synchronize(config)
+
+        are_equal(outcome.status, "failed")
+        are_equal(outcome.failed_operation, "clone")
+        is_true(outcome.error.contains("already exists and is not an empty directory"))
+        is_true(outcome.error.starts_with("monorepo unavailable for execution: GIT_PERMANENT"))
+        are_equal(fs.read(operator_file), "operator file\n")
+        are_equal(SyncOperations.copy_state(config.dir), "corrupt")
+
+        TestSupport.discard("sync-corrupt")
+    }
+
+    describe an_empty_directory_is_cloned_into {
+        Schemas.recreate(Agent.Raven)
+
+        var root = TestSupport.temp_dir("sync-empty")
+        var a = SyncSupport.origin(root)
+        var config = SyncSupport.config(root)
+
+        dir.create(config.dir)
+
+        var outcome = Sync.synchronize(config)
+
+        are_equal(outcome.status, "succeeded")
+        are_equal(SyncSupport.rev(config.dir, "refs/dracarys/available"), a)
+
+        TestSupport.discard("sync-empty")
+    }
+
+    describe a_branch_missing_on_the_remote_is_a_permanent_failure {
+        Schemas.recreate(Agent.Raven)
+
+        var root = TestSupport.temp_dir("sync-branch")
+        var a = SyncSupport.origin(root)
+        var config = SyncSupport.config(root)
+        var clone = Sync.synchronize(config with { branch: "missing-branch" })
+
+        are_equal(clone.failed_operation, "clone")
+        is_true(clone.error.contains("GIT_PERMANENT: git clone failed"))
+
+        var rename = ["--git-dir", fs.join(root, "origin.git"), "branch", "-m", "main", "renamed"]
+
+        Sync.synchronize(config)
+        SyncSupport.git(rename, root)
+
+        var fetch = Sync.synchronize(config)
+
+        are_equal(fetch.failed_operation, "fetch")
+        are_equal(fetch.error, "GIT_PERMANENT: branch main not found on the remote after git fetch")
+        are_equal(fetch.available, a)
+
+        TestSupport.discard("sync-branch")
+    }
+
+    describe an_unexpected_error_closes_the_run_as_failed_and_is_thrown {
         if (SyncSupport.is_root()) {
             incomplete("running as root: a directory without permission can still be read")
         } else {
-            var c = SyncLoopCase.prepare("sync-loop-unexpected")
-            var base = fs.join(c.root, "background")
-            var environment = SyncLoopCase.environment(c) with { DRACARYS_MAX_CYCLES: "2", RAVEN_INTERVAL: "2s" }
+            Schemas.recreate(Agent.Raven)
 
-            dir.create(c.data)
-            Shell.must_run(["chmod", "000", c.data], {timeout: "10s"})
-            SyncSupport.start(environment, c.state, base)
+            var root = TestSupport.temp_dir("sync-permission")
+            var locked = fs.join(root, "locked")
+            var config = SyncSupport.config(root) with { dir: fs.join(locked, "monorepo") }
 
-            var first = SyncSupport.wait_for("${base}.log", "sync iteration failed", 60)
+            dir.create(locked)
+            Shell.must_run(["chmod", "000", locked], {timeout: "10s"})
 
-            Shell.must_run(["chmod", "755", c.data], {timeout: "10s"})
+            var message = SyncFixture.failure_message(config)
 
-            var ended = SyncSupport.wait_for("${base}.exit", "\n", 60)
-            var log = fs.read("${base}.log")
-            var runs = SyncSupport.runs(c.db, fs.join(c.root, "dump"))
+            Shell.must_run(["chmod", "755", locked], {timeout: "10s"})
 
-            is_true(first)
-            is_true(ended)
-            are_equal(fs.read("${base}.exit").trim(), "0")
-            is_true(log.contains("sync iteration failed: sync run 1 failed at unknown"))
-            is_true(log.contains("sync run 2: succeeded after 1 attempt(s) (clone); available: ${c.a}"))
-            are_equal(runs.map((row) -> {status: row.status, failed_operation: row.failed_operation}), [
-                {status: "failed", failed_operation: "unknown"},
-                {status: "succeeded", failed_operation: null}
-            ])
+            var row = SyncRuns.all()[0]
 
-            TestSupport.discard("sync-loop-unexpected")
+            is_true(message.contains("failed at unknown"))
+            are_equal(
+                {status: row.status, failed_operation: row.failed_operation, attempts: row.attempts},
+                {status: "failed", failed_operation: "unknown", attempts: 0}
+            )
+            is_true(row.error.starts_with("monorepo unavailable for execution: "))
+
+            TestSupport.discard("sync-permission")
         }
     }
 
-    describe invalid_configuration_ends_with_1_before_the_first_run {
-        var c = SyncLoopCase.prepare("sync-loop-invalid")
-        var environment = SyncLoopCase.environment(c) with { RAVEN_INTERVAL: "5 minutes", RAVEN_BRANCH: "" }
-        var result = SyncSupport.run_loop(environment, c.state)
+    describe a_url_with_embedded_credentials_is_refused_before_the_run {
+        Schemas.recreate(Agent.Raven)
 
-        are_equal(result.exit_code, 1)
-        are_equal(SyncLoopCase.message(result.stderr), "RAVEN_BRANCH: missing; RAVEN_INTERVAL: expected format: <n>ms, <n>s, <n>m or <n>h, with n an integer greater than zero (for example, 30s)")
-        is_false(result.stderr.contains("5 minutes"))
-        is_false(fs.exists(c.db))
-        is_false(fs.exists(c.data))
+        var root = TestSupport.temp_dir("sync-url")
+        var url = "https://x-access-token:ghp_k9q2_embedded@github.com/owner/repo.git"
+        var config = SyncSupport.config(root) with { url: url }
+        var message = SyncFixture.failure_message(config)
 
-        TestSupport.discard("sync-loop-invalid")
+        is_true(message.contains("monorepo URL: credentials embedded in the URL are not accepted"))
+        is_false(message.contains("k9q2"))
+        are_equal(SyncRuns.all(), [])
+        is_false(fs.exists(config.dir))
+
+        TestSupport.discard("sync-url")
     }
 
-    describe max_cycles_is_validated_at_startup {
-        var c = SyncLoopCase.prepare("sync-loop-max")
-        var result = SyncSupport.run_loop(SyncLoopCase.environment(c) with { DRACARYS_MAX_CYCLES: "0" }, c.state)
+    describe a_missing_credential_is_refused_before_the_run {
+        Schemas.recreate(Agent.Raven)
 
-        are_equal(result.exit_code, 1)
-        are_equal(SyncLoopCase.message(result.stderr), "DRACARYS_MAX_CYCLES: expected format: integer greater than or equal to 1")
+        var root = TestSupport.temp_dir("sync-credential")
+        var config = SyncSupport.config(root) with { credential: "DRACARYS_TEST_UNSET_TOKEN" }
+        var message = SyncFixture.failure_message(config)
 
-        TestSupport.discard("sync-loop-max")
+        is_true(message.contains("DRACARYS_TEST_UNSET_TOKEN: missing"))
+        are_equal(SyncRuns.all(), [])
+        is_true(Sync.require_credential(""))
+
+        TestSupport.discard("sync-credential")
     }
 
-    describe a_monorepo_url_with_embedded_credentials_is_refused_at_startup {
-        var c = SyncLoopCase.prepare("sync-loop-url")
-        var environment = SyncLoopCase.environment(c) with { DRACARYS_MONOREPO_URL: "https://x-access-token:ghp_k9q2_embedded@github.com/owner/repo.git" }
-        var result = SyncSupport.run_loop(environment, c.state)
+    describe retry_follows_the_classification_and_the_configured_list {
+        var transient = "GIT_TRANSIENT: git fetch failed (exit 128): fatal: unable to access 'http://127.0.0.1:18080/fixtures/x.git/': The requested URL returned error: 503"
+        var permanent = "GIT_PERMANENT: git pull failed (exit 128): fatal: Not possible to fast-forward, aborting."
 
-        are_equal(result.exit_code, 1)
-        are_equal(SyncLoopCase.message(result.stderr), "DRACARYS_MONOREPO_URL: credentials embedded in the URL are not accepted")
-        are_equal(TestSupport.occurrences(["ghp_k9q2_embedded", "x-access-token"], {stdout: result.stdout, stderr: result.stderr}, c.state), [])
-        is_false(fs.exists(c.db))
+        is_true(Sync.is_retryable(transient, ["GIT_TRANSIENT"]))
+        is_false(Sync.is_retryable(permanent, ["GIT_TRANSIENT"]))
+        is_true(Sync.is_retryable(permanent, ["GIT_TRANSIENT", "GIT_PERMANENT"]))
+        is_false(Sync.is_retryable(transient, []))
+        is_false(Sync.is_retryable("disk full", ["GIT_TRANSIENT"]))
+        is_true(Sync.is_retryable("disk full", ["GIT_PERMANENT"]))
+    }
 
-        TestSupport.discard("sync-loop-url")
+    describe stderr_of_the_sync_failures_is_classified {
+        var unavailable = "fatal: unable to access 'http://127.0.0.1:18080/fixtures/x.git/': The requested URL returned error: 503"
+        var unresolved = "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com"
+        var not_empty = "fatal: destination path '/data/monorepo' already exists and is not an empty directory."
+        var not_a_repository = "fatal: '/x/origin.git' does not appear to be a git repository\nfatal: Could not read from remote repository."
+        var missing_branch = "warning: Could not find remote branch nope to clone.\nfatal: Remote branch nope not found in upstream origin"
+        var forbidden = "fatal: unable to access 'http://127.0.0.1:18080/fixtures/x.git/': The requested URL returned error: 403"
+
+        are_equal(Git.classify(128, unavailable), "GIT_TRANSIENT")
+        are_equal(Git.classify(-1, "timeout of 2m exceeded"), "GIT_TRANSIENT")
+        are_equal(Git.classify(128, unresolved), "GIT_TRANSIENT")
+        are_equal(Git.classify(128, not_empty), "GIT_PERMANENT")
+        are_equal(Git.classify(128, not_a_repository), "GIT_PERMANENT")
+        are_equal(Git.classify(128, missing_branch), "GIT_PERMANENT")
+        are_equal(Git.classify(128, "fatal: Not possible to fast-forward, aborting."), "GIT_PERMANENT")
+        are_equal(Git.classify(128, forbidden), "GIT_PERMANENT")
+    }
+
+    describe failure_text_marks_the_monorepo_unavailable_only_without_a_version {
+        var available = "27cfe5cd9df527957b193a885fb3b71758b70d49"
+
+        are_equal(
+            Sync.failure_text("GIT_TRANSIENT: x", null),
+            "monorepo unavailable for execution: GIT_TRANSIENT: x"
+        )
+        are_equal(Sync.failure_text("GIT_TRANSIENT: x", available), "GIT_TRANSIENT: x")
+        are_equal(Sync.failure_text(Schemas.repeat("e", 5000), available).size(), 2000)
+    }
+
+    describe a_run_is_logged_in_one_line {
+        var succeeded = {
+            run: 7
+            status: "succeeded"
+            commit_sha: "b"
+            failed_operation: "fetch"
+            error: "GIT_TRANSIENT: x"
+            attempts: 2
+            available: "b"
+            operations: ["fetch", "fetch", "pull"]
+        }
+        var failed = {
+            run: 8
+            status: "failed"
+            commit_sha: ""
+            failed_operation: "clone"
+            error: "monorepo unavailable for execution: GIT_TRANSIENT: y"
+            attempts: 2
+            available: null
+            operations: ["clone", "clone"]
+        }
+
+        are_equal(
+            Sync.log_line(succeeded),
+            "sync run 7: succeeded after 2 attempt(s) (fetch, fetch, pull); available: b"
+        )
+        are_equal(
+            Sync.log_line(failed),
+            "sync run 8: failed at clone after 2 attempt(s) (clone, clone); available: none: monorepo unavailable for execution: GIT_TRANSIENT: y"
+        )
     }
 }

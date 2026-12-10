@@ -1,0 +1,26 @@
+import {Config, Variable} from "../../common/config.mh"
+import {CommonVariables} from "../../common/variables.mh"
+
+/// The Three-Eyed Raven's variables (F01-T08): the common ones, then its own, in the order
+/// of src/agents/VARIABLES.md. ValidateRaven checks them at startup, and the sync loop
+/// checks them again in its on session_start.
+export tool RavenConfig {
+    const RETRY_CLASSIFICATIONS = ["GIT_TRANSIENT", "GIT_PERMANENT"]
+    const DEFAULT_RETRY = "GIT_TRANSIENT"
+
+    /// The declaration of every variable the Raven reads.
+    declaration(): Variable[] -> [
+        ...CommonVariables.declaration(),
+        CommonVariables.absolute_path("RAVEN_DB"),
+        Config.text("RAVEN_BRANCH"),
+        Config.duration("RAVEN_INTERVAL"),
+        Config.integer("RAVEN_MAX_ATTEMPTS", 1),
+        Config.duration("RAVEN_ATTEMPT_TIMEOUT"),
+        Config.optional(Config.list("RAVEN_RETRY_FAILURES", RETRY_CLASSIFICATIONS), DEFAULT_RETRY),
+        // Reads the repository and opens the classification pull requests.
+        CommonVariables.credential("RAVEN_GITHUB_TOKEN")
+    ]
+
+    /// The problems of the values in raw. A pure rule: it never reads the environment.
+    problems(raw: any): string[] -> Config.problems(self.declaration(), raw)
+}

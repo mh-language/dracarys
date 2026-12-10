@@ -2,7 +2,5 @@
   "id": "extract-orders",
   "kind": "console",
   "profile": "linux-dotnet8-x64",
-  "project": "extract-orders.csproj",
-  "arguments": ["--dracarys-parameters", "{parameters}", "--dracarys-result", "{result}"],
-  "result": "file"
+  "project": "extract-orders.csproj"
 }

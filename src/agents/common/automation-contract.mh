@@ -1,0 +1,296 @@
+// The contract is src/tests/test-monorepo/AUTOMATION-CONTRACT.md.
+
+/// The pure rules of the minimal automation contract and the formatter of its three files.
+/// Each automation is a folder automation/<id>/ whose manifest, automation/<id>/dracarys.json,
+/// has id, kind, profile and project. Each profile is profiles/<profile>.json, with os,
+/// architecture, runtime, build_tool and requires_desktop. The index, dracarys.json at the
+/// root of the monorepo, maps each automation id to its manifest and each profile id to its
+/// file. An index, a manifest or a profile with a missing field, an unknown field or a value
+/// outside the contract is rejected.
+export tool AutomationContract {
+    const INDEX_FILE = "dracarys.json"
+
+    // The fields of each file in the order of the contract, which the formatter follows.
+    const INDEX_FIELDS = ["automations", "profiles"]
+    const MANIFEST_FIELDS = ["id", "kind", "profile", "project"]
+    const PROFILE_FIELDS = ["os", "architecture", "runtime", "build_tool", "requires_desktop"]
+
+    const KINDS = ["console", "winforms"]
+    const OPERATING_SYSTEMS = ["windows", "linux"]
+    const ARCHITECTURES = ["x86", "x64", "arm64"]
+    const BUILD_TOOLS = ["msbuild", "dotnet"]
+
+    // An automation id and a profile id, matched against the whole text.
+    const ID_PATTERN = "[A-Za-z0-9][A-Za-z0-9._-]*"
+    const ID_RULE = "must match ^${ID_PATTERN}$"
+
+    // .NETFramework X.Y or X.Y.Z, Microsoft.NETCore.App X.Y or Microsoft.WindowsDesktop.App X.Y.
+    const FRAMEWORK_RUNTIME_PATTERN = "\\.NETFramework [0-9]+\\.[0-9]+(\\.[0-9]+)?"
+    const SHARED_RUNTIME_PATTERN = "Microsoft\\.(NETCore|WindowsDesktop)\\.App [0-9]+\\.[0-9]+"
+    const PROJECT_FILE_PATTERN = "(.+/)?[^/]+\\.csproj"
+
+    const NOT_AN_OBJECT = "not a JSON object"
+    const RUNTIME_PROBLEM =
+        "runtime must be .NETFramework X.Y[.Z], Microsoft.NETCore.App X.Y or " +
+        "Microsoft.WindowsDesktop.App X.Y"
+    const PROJECT_PROBLEM =
+        "project must be the path of a .csproj inside the automation folder, relative to it, " +
+        "with / as separator"
+    const INDENT_STEP = "  "
+
+    /// The index of the monorepo, at its root.
+    index_file(): string -> INDEX_FILE
+
+    index_fields(): string[] -> INDEX_FIELDS
+
+    manifest_fields(): string[] -> MANIFEST_FIELDS
+
+    profile_fields(): string[] -> PROFILE_FIELDS
+
+    /// An automation id: the name of its folder in automation/.
+    is_automation_id(text: string): bool -> text.matches(ID_PATTERN)
+
+    /// A profile id: its key in the index.
+    is_profile_id(text: string): bool -> text.matches(ID_PATTERN)
+
+    /// The path of an automation's manifest, relative to the root of the monorepo.
+    manifest_path(id: string): string -> "automation/${id}/dracarys.json"
+
+    /// The path of a profile's file, relative to the root of the monorepo.
+    profile_path(id: string): string -> "profiles/${id}.json"
+
+    /// The automation folder: the folder of its manifest.
+    manifest_folder(path: string): string -> path.split("/")[..^1].join("/")
+
+    /// The problems of the index as a whole: with any of them, the index does not follow the
+    /// contract (INVALID_INDEX).
+    index_problems(value: any): string[] {
+        var shape = self.shape_problems(value, INDEX_FIELDS)
+
+        return if (shape.is_empty()) self.index_value_problems(value) else shape
+    }
+
+    /// The problems of the text of the index, prefixed with its name, or "" when the index
+    /// follows the contract or is absent (null): without an index, the Raven creates one.
+    index_problem(text: string): string {
+        if (text == null) {
+            return ""
+        }
+
+        var problems = self.index_problems(self.parse(text))
+
+        return if (problems.is_empty()) "" else "${INDEX_FILE}: ${problems.join("; ")}"
+    }
+
+    /// The problems of an automation entry of the index: its id and its manifest's path.
+    automation_entry_problems(id: string, path: any): string[] ->
+        self.entry_problems(self.is_automation_id(id), path, self.manifest_path(id))
+
+    /// The problems of a profile entry of the index: its id and its file's path.
+    profile_entry_problems(id: string, path: any): string[] ->
+        self.entry_problems(self.is_profile_id(id), path, self.profile_path(id))
+
+    /// The valid profile entries of a valid index: id → path.
+    profile_paths(index: any): any {
+        var paths = {}
+
+        for (var id in index.profiles.keys()) {
+            var path = index.profiles.get(id)
+
+            if (self.profile_entry_problems(id, path).is_empty()) {
+                paths[id] = path
+            }
+        }
+
+        return paths
+    }
+
+    /// The problems of the manifest of the automation whose folder is automation/<id>.
+    manifest_problems(id: string, value: any): string[] {
+        var shape = self.shape_problems(value, MANIFEST_FIELDS)
+
+        return if (shape.is_empty()) self.manifest_value_problems(id, value) else shape
+    }
+
+    /// The problems of a profile.
+    profile_problems(value: any): string[] {
+        var shape = self.shape_problems(value, PROFILE_FIELDS)
+
+        return if (shape.is_empty()) self.profile_value_problems(value) else shape
+    }
+
+    /// The text of the index: automations, then profiles, each with its keys in ordinal order.
+    /// The entries are written as they are, so the ones that the Raven did not create stay.
+    /// Fails when the index does not follow the contract.
+    format_index(index: any): string {
+        self.require_contract(INDEX_FILE, self.index_problems(index))
+
+        return self.file_text(index, INDEX_FIELDS)
+    }
+
+    /// The text of a manifest. Fails when the manifest does not follow the contract.
+    format_manifest(manifest: any): string {
+        // A manifest to write is checked against its own id, as if it were its folder's name.
+        var id =
+            if (is_object(manifest) && is_string(manifest.get("id"))) manifest.get("id") else ""
+
+        self.require_contract("manifest", self.manifest_problems(id, manifest))
+
+        return self.file_text(manifest, MANIFEST_FIELDS)
+    }
+
+    /// The text of a profile. Fails when the profile does not follow the contract.
+    format_profile(profile: any): string {
+        self.require_contract("profile", self.profile_problems(profile))
+
+        return self.file_text(profile, PROFILE_FIELDS)
+    }
+
+    // The value of a JSON text, or null when the text is not JSON.
+    internal parse(text: string): any {
+        try {
+            return json.parse(text)
+        } catch (e) {
+            return null
+        }
+    }
+
+    // Not an object, or else its missing and unknown fields, in this order.
+    internal shape_problems(value: any, fields: string[]): string[] ->
+        if (is_object(value)) self.field_problems(value, fields) else [NOT_AN_OBJECT]
+
+    internal field_problems(value: any, fields: string[]): string[] {
+        var keys = value.keys()
+        var missing = fields.filter((field) -> !keys.contains(field))
+        var unknown = keys.filter((key) -> !fields.contains(key))
+
+        return [
+            ...missing.map((field) -> "missing field ${field}"),
+            ...unknown.map((key) -> "unknown field ${key}")
+        ]
+    }
+
+    internal index_value_problems(index: any): string[] -> self.failed_checks([
+        self.object_problem("automations", index.automations, "automation ids and manifest paths"),
+        self.object_problem("profiles", index.profiles, "profile ids and profile paths")
+    ])
+
+    internal manifest_value_problems(id: string, manifest: any): string[] -> self.failed_checks([
+        self.manifest_id_problem(id, manifest.id),
+        self.choice_problem("kind", manifest.kind, KINDS),
+        self.id_problem("profile", manifest.profile),
+        self.project_problem(manifest.project)
+    ])
+
+    internal profile_value_problems(profile: any): string[] -> self.failed_checks([
+        self.choice_problem("os", profile.os, OPERATING_SYSTEMS),
+        self.choice_problem("architecture", profile.architecture, ARCHITECTURES),
+        self.runtime_problem(profile.runtime),
+        self.choice_problem("build_tool", profile.build_tool, BUILD_TOOLS),
+        if (is_bool(profile.requires_desktop)) "" else "requires_desktop must be a boolean"
+    ])
+
+    internal entry_problems(is_valid_id: bool, path: any, expected_path: string): string[] ->
+        self.failed_checks([
+            if (is_valid_id) "" else "the id ${ID_RULE}",
+            if (path == expected_path) "" else "the path must be ${expected_path}"
+        ])
+
+    internal manifest_id_problem(folder_id: string, id: any): string {
+        if (!is_string(id) || id != folder_id) {
+            return "id must be the name of the automation folder"
+        }
+
+        return if (self.is_automation_id(folder_id)) "" else "id ${ID_RULE}"
+    }
+
+    internal id_problem(field: string, value: any): string ->
+        if (is_string(value) && self.is_profile_id(value)) "" else "${field} ${ID_RULE}"
+
+    internal project_problem(project: any): string ->
+        if (is_string(project) && self.is_project_path(project)) "" else PROJECT_PROBLEM
+
+    internal runtime_problem(runtime: any): string ->
+        if (is_string(runtime) && self.is_runtime(runtime)) "" else RUNTIME_PROBLEM
+
+    internal object_problem(field: string, value: any, content: string): string ->
+        if (is_object(value)) "" else "${field} must be an object of ${content}"
+
+    internal choice_problem(field: string, value: any, choices: string[]): string ->
+        if (choices.contains(value)) "" else "${field} must be ${self.choice_text(choices)}"
+
+    // "a or b", "a, b or c".
+    internal choice_text(choices: string[]): string ->
+        "${choices[..^1].join(", ")} or ${choices[choices.size() - 1]}"
+
+    // The checks give "" when they pass.
+    internal failed_checks(checks: string[]): string[] ->
+        checks.filter((check) -> !check.is_empty())
+
+    internal is_runtime(text: string): bool ->
+        text.matches(FRAMEWORK_RUNTIME_PATTERN) || text.matches(SHARED_RUNTIME_PATTERN)
+
+    // A .csproj inside the automation folder, relative to it, with / as separator.
+    internal is_project_path(path: string): bool ->
+        self.is_inner_path(path) && path.matches(PROJECT_FILE_PATTERN)
+
+    // A relative path with / as separator, without empty, "." or ".." segments.
+    internal is_inner_path(path: string): bool {
+        if (path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains(":")) {
+            return false
+        }
+
+        return path.split("/").all((segment) -> self.is_plain_segment(segment))
+    }
+
+    internal is_plain_segment(segment: string): bool ->
+        !segment.is_empty() && segment != "." && segment != ".."
+
+    internal require_contract(file: string, problems: string[]): bool {
+        if (!problems.is_empty()) {
+            fail("${file} does not follow the contract: ${problems.join("; ")}")
+        }
+
+        return true
+    }
+
+    // json.stringify writes compact JSON, so it serves only for the values: the formatter
+    // writes two-space indentation, the keys in the given order and a final line break.
+    internal file_text(value: any, keys: string[]): string ->
+        "${self.object_text(value, keys, "")}\n"
+
+    // An object whose first line is at indent: one key per line, in the given order.
+    internal object_text(value: any, keys: string[], indent: string): string {
+        if (keys.is_empty()) {
+            return "{}"
+        }
+
+        var inner = "${indent}${INDENT_STEP}"
+        var members = keys.map((key) -> self.member_text(key, value.get(key), inner))
+
+        return self.block_text("{", members, indent, "}")
+    }
+
+    internal member_text(key: string, value: any, indent: string): string ->
+        "${indent}${json.stringify(key)}: ${self.value_text(value, indent)}"
+
+    // A value whose line is at indent: an object with its keys in ordinal order, an array
+    // with one item per line, and any other value as json.stringify writes it.
+    internal value_text(value: any, indent: string): string {
+        if (is_object(value)) {
+            return self.object_text(value, value.keys(), indent)
+        }
+
+        if (!is_array(value) || value.is_empty()) {
+            return json.stringify(value)
+        }
+
+        var inner = "${indent}${INDENT_STEP}"
+        var items = value.map((item) -> "${inner}${self.value_text(item, inner)}")
+
+        return self.block_text("[", items, indent, "]")
+    }
+
+    internal block_text(open: string, lines: string[], indent: string, close: string): string ->
+        "${open}\n${lines.join(",\n")}\n${indent}${close}"
+}

@@ -1,0 +1,116 @@
+// The work of the sync loop, raven/sync.mh (F04-E02), outside its control flow. The
+// configuration is read from the environment at the point of use, on every iteration, so
+// it never lands in the checkpoint, and it never holds the credential.
+import {Config, Variable} from "../../common/config.mh"
+import {Agent, Db, Sqlite} from "../../common/db.mh"
+import {Monorepo} from "../../common/monorepo.mh"
+import {RavenConfig} from "raven-config.mh"
+import {Sync} from "sync.mh"
+import {SyncRuns} from "sync-runs.mh"
+import {SyncConfig, SyncOutcome} from "types.mh"
+
+/// The text of the Raven's schema. A file-sourced prompt is resolved relative to this
+/// file, so the loop applies the schema from any working directory; the schema has no
+/// ${...}.
+export prompt RavenSchemaSql() from "../schema.sql"
+
+/// The startup of the sync loop, one sync per iteration and the wait between runs.
+export tool SyncLoop {
+    // The names of the variables of a run's configuration.
+    const DATA_DIR = "DRACARYS_DATA_DIR"
+    const MONOREPO_URL = "DRACARYS_MONOREPO_URL"
+    const BRANCH = "RAVEN_BRANCH"
+    const MAX_ATTEMPTS = "RAVEN_MAX_ATTEMPTS"
+    const RETRY_FAILURES = "RAVEN_RETRY_FAILURES"
+
+    // The credential stays out: SyncConfig holds only its name, and the git child reads it.
+    const RUN_VARIABLES = [DATA_DIR, MONOREPO_URL, BRANCH, MAX_ATTEMPTS, RETRY_FAILURES]
+
+    // Only for tests: the number of iterations after which the loop ends.
+    const MAX_CYCLES = "DRACARYS_MAX_CYCLES"
+
+    /// Starts the loop, in on session_start: validates the configuration, with
+    /// DRACARYS_MAX_CYCLES, applies the schema and closes the runs left in progress.
+    /// Returns a log line.
+    start(): string {
+        Config.require_valid([...RavenConfig.declaration(), self.max_cycles_variable()])
+        Db.open(Agent.Raven)
+        Db.enable_wal()
+        Sqlite.execScript(RavenSchemaSql())
+
+        var closed = SyncRuns.recover()
+
+        return "raven sync started; interrupted runs closed: ${closed}"
+    }
+
+    /// One iteration: runs one sync and logs its outcome. A failure is logged instead of
+    /// thrown, so an iteration never takes the process down.
+    run_cycle(): bool {
+        try {
+            self.cycle()
+        } catch (e) {
+            log.error("sync iteration failed: ${e}")
+        }
+
+        return true
+    }
+
+    /// The configuration of a run, read from the environment.
+    config(): SyncConfig {
+        var declaration = RavenConfig.declaration()
+        var values = {}
+
+        for (var name in RUN_VARIABLES) {
+            values[name] = Config.read(declaration, name)
+        }
+
+        return self.config_from(values)
+    }
+
+    /// The configuration of a run from values, which maps each variable to the text read,
+    /// already validated. A pure rule of config().
+    config_from(values: any): SyncConfig -> {
+        dir: Monorepo.copy_dir(values.get(DATA_DIR, ""))
+        url: values.get(MONOREPO_URL, "")
+        branch: values.get(BRANCH, "")
+        max_attempts: Config.to_integer(values.get(MAX_ATTEMPTS, "1"))
+        retry_failures: Config.to_list(values.get(RETRY_FAILURES, ""))
+        credential: "RAVEN_GITHUB_TOKEN"
+        timeout_variable: "RAVEN_ATTEMPT_TIMEOUT"
+    }
+
+    /// DRACARYS_MAX_CYCLES, or 0 (no limit) when it is missing. start() validated it.
+    max_cycles(): number {
+        var text = env(MAX_CYCLES).trim()
+
+        return if (text.is_empty()) 0 else Config.to_integer(text)
+    }
+
+    /// Whether the iteration numbered cycles is the last one. A max_cycles of 0 means no
+    /// limit.
+    is_last(cycles: number, max_cycles: number): bool -> max_cycles > 0 && cycles >= max_cycles
+
+    /// Waits RAVEN_INTERVAL, read at the point of use.
+    wait(): bool {
+        time.sleep(Config.read(RavenConfig.declaration(), "RAVEN_INTERVAL"))
+
+        return true
+    }
+
+    internal max_cycles_variable(): Variable -> Config.optional(Config.integer(MAX_CYCLES, 1), "")
+
+    internal cycle(): SyncOutcome {
+        Db.open(Agent.Raven)
+
+        var outcome = Sync.synchronize(self.config())
+        var line = Sync.log_line(outcome)
+
+        if (Sync.has_succeeded(outcome)) {
+            log.info(line)
+        } else {
+            log.warn(line)
+        }
+
+        return outcome
+    }
+}

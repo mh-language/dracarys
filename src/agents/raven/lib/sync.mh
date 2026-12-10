@@ -1,0 +1,215 @@
+// A sync run of the monorepo copy (F04-E01): steps 1 to 4 and 6 of "Passo a passo do
+// Three-Eyed Raven" in doc/solucao.md. The git operations of each attempt are in
+// sync-operations.mh, and the sync_run records in sync-runs.mh.
+//
+// - A run makes up to max_attempts attempts, the initial one included. A new attempt
+//   repeats only the operation that failed (clone, fetch or pull), never the whole run:
+//   on a pull failure, the fetch runs once and the pull fails in both attempts. It
+//   happens only when the failure's classification (GIT_TRANSIENT or GIT_PERMANENT, from
+//   Git) is in retry_failures (RAVEN_RETRY_FAILURES).
+// - The token never passes through here: synchronize reads it once, with sensitive: true,
+//   only to check it and mark it for masking.
+// - A failure while no version is available records "monorepo unavailable for
+//   execution".
+import {Config} from "../../common/config.mh"
+import {Git} from "../../common/git.mh"
+import {Shell} from "../../common/shell.mh"
+import {SyncOperations} from "sync-operations.mh"
+import {SyncRuns} from "sync-runs.mh"
+import {SyncAttempt, SyncConfig, SyncOutcome} from "types.mh"
+
+/// One sync run of the local copy: its attempts and their record in sync_run. It never
+/// opens pull requests nor calls the GitHub API.
+export tool Sync {
+    // The values of SyncOutcome.status, the same as those of sync_run.status.
+    const IN_PROGRESS = "in_progress"
+    const SUCCEEDED = "succeeded"
+    const FAILED = "failed"
+
+    // The failed_operation of a run that failed before its first git operation.
+    const UNKNOWN = "unknown"
+
+    const UNAVAILABLE = "monorepo unavailable for execution"
+
+    /// Runs one sync: records the start, makes the attempts and records the conclusion or
+    /// the failure. A git failure comes back as a failed outcome. An unexpected error (the
+    /// copy cannot be inspected, the database fails) closes the run as failed and is
+    /// thrown again, for the loop to log it.
+    synchronize(config: SyncConfig): SyncOutcome {
+        self.require_url(config.url)
+        self.require_credential(config.credential)
+
+        return self.run_attempts(config, self.new_outcome(SyncRuns.start(config.branch)))
+    }
+
+    /// A run that has just started, before its first attempt.
+    new_outcome(run: number): SyncOutcome -> {
+        run: run
+        status: IN_PROGRESS
+        commit_sha: ""
+        failed_operation: ""
+        error: ""
+        attempts: 0
+        available: null
+        operations: []
+    }
+
+    /// Whether the run succeeded.
+    has_succeeded(outcome: SyncOutcome): bool -> outcome.status == SUCCEEDED
+
+    /// Whether the error of a failed attempt has a classification listed in retry_failures.
+    is_retryable(error: string, retry_failures: string[]): bool ->
+        retry_failures.contains(Git.classification(error))
+
+    /// The error recorded on failure, summarized. Without an available version, the
+    /// monorepo is unavailable for execution, and the error says so first.
+    failure_text(error: string, available: string): string {
+        var text = Shell.summary(error)
+
+        return if (available == null) "${UNAVAILABLE}: ${text}" else text
+    }
+
+    /// Reads the credential with sensitive: true, which masks it from here on, and checks
+    /// that it is set. The value never leaves this method.
+    require_credential(name: string): bool {
+        if (name.is_empty()) {
+            return true
+        }
+
+        if (Config.env_value(Config.credential(name)).trim().is_empty()) {
+            fail("${name}: missing")
+        }
+
+        return true
+    }
+
+    /// The log line of a run.
+    log_line(outcome: SyncOutcome): string {
+        var attempts = "after ${outcome.attempts} attempt(s) (${outcome.operations.join(", ")})"
+        var available = "available: ${outcome?.available ?? "none"}"
+
+        if (self.has_succeeded(outcome)) {
+            return "sync run ${outcome.run}: succeeded ${attempts}; ${available}"
+        }
+
+        var failure = "failed at ${outcome.failed_operation} ${attempts}; ${available}"
+
+        return "sync run ${outcome.run}: ${failure}: ${outcome.error}"
+    }
+
+    // outcome and operation stay in this method's scope, so that the catch records where
+    // an unexpected error stopped the run.
+    internal run_attempts(config: SyncConfig, started: SyncOutcome): SyncOutcome {
+        var outcome = started
+        var operation = UNKNOWN
+
+        try {
+            operation = SyncOperations.first_operation(SyncOperations.copy_state(config.dir))
+
+            var retrying = true
+
+            while (retrying) {
+                outcome = outcome with { attempts: outcome.attempts + 1 }
+                SyncRuns.record_attempt(outcome.run, outcome.attempts)
+
+                var result = SyncOperations.attempt(config, operation)
+
+                operation = result.operation
+                outcome = self.outcome_after(outcome, result)
+
+                if (!result.ok) {
+                    self.report_failed_attempt(outcome)
+                }
+
+                retrying = self.can_retry(config, outcome, result)
+            }
+
+            return self.close(config, outcome)
+        } catch (e) {
+            self.record_unexpected_failure(config, outcome, operation, "${e}")
+            fail("sync run ${outcome.run} failed at ${operation}: ${e}")
+        }
+    }
+
+    internal outcome_after(outcome: SyncOutcome, result: SyncAttempt): SyncOutcome {
+        var operations = [...outcome.operations, ...result.operations]
+
+        if (result.ok) {
+            return outcome with {
+                status: SUCCEEDED
+                commit_sha: result.commit_sha
+                available: result.commit_sha
+                operations: operations
+            }
+        }
+
+        return outcome with {
+            status: FAILED
+            failed_operation: result.operation
+            error: Shell.summary(result.error)
+            operations: operations
+        }
+    }
+
+    internal report_failed_attempt(outcome: SyncOutcome): bool {
+        var attempt = "attempt ${outcome.attempts} failed at ${outcome.failed_operation}"
+
+        SyncRuns.record_failed_attempt(outcome.run, outcome.failed_operation, outcome.error)
+        log.warn("sync run ${outcome.run}: ${attempt}: ${outcome.error}")
+
+        return true
+    }
+
+    internal can_retry(config: SyncConfig, outcome: SyncOutcome, result: SyncAttempt): bool ->
+        !result.ok
+            && outcome.attempts < config.max_attempts
+            && self.is_retryable(result.error, config.retry_failures)
+
+    // On failure, the available version is read from the copy, and its absence goes into
+    // the error.
+    internal close(config: SyncConfig, outcome: SyncOutcome): SyncOutcome {
+        if (self.has_succeeded(outcome)) {
+            SyncRuns.record_success(outcome)
+
+            return outcome
+        }
+
+        var available = self.available_or_null(config.dir)
+        var closed = outcome with {
+            available: available
+            error: self.failure_text(outcome.error, available)
+        }
+
+        SyncRuns.record_failure(closed)
+
+        return closed
+    }
+
+    internal record_unexpected_failure(config: SyncConfig, outcome: SyncOutcome, operation: string, error: string): number {
+        var failed = outcome with {
+            status: FAILED
+            failed_operation: operation
+            error: self.failure_text(error, self.available_or_null(config.dir))
+        }
+
+        return SyncRuns.record_failure(failed)
+    }
+
+    // Also null when the version cannot be read, since the run is closing as failed.
+    internal available_or_null(path: string): string {
+        try {
+            return SyncOperations.available_version(path)
+        } catch (e) {
+            return null
+        }
+    }
+
+    // Without citing the URL, which may hold the credential.
+    internal require_url(url: string): bool {
+        if (Config.has_embedded_credentials(url)) {
+            fail("monorepo URL: credentials embedded in the URL are not accepted")
+        }
+
+        return true
+    }
+}

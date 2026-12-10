@@ -1,12 +1,6 @@
 <Solution>
-  <Folder Name="/api/">
-    <Project Path="api/Dracarys.Api/Dracarys.Api.csproj" />
-    <Project Path="api/Dracarys.Api.Tests/Dracarys.Api.Tests.csproj" />
-  </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/FakeGitHub/FakeGitHub.csproj" />
-    <Project Path="tests/FakeTargetApp/FakeTargetApp.csproj" />
-    <Project Path="tests/FakeAiProvider/FakeAiProvider.csproj" />
     <Project Path="tests/Dracarys.Fakes.Tests/Dracarys.Fakes.Tests.csproj" />
   </Folder>
 </Solution>

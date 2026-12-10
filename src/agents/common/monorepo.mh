@@ -1,0 +1,92 @@
+import {Git} from "git.mh"
+import {Shell, ShellResult} from "shell.mh"
+
+/// The copy of the monorepo kept by the Three-Eyed Raven: DRACARYS_DATA_DIR/monorepo, a clone
+/// that the Raven's sync operations keep (raven/lib/sync-operations.mh), whose available
+/// version is refs/dracarys/available. Only the Raven writes to the copy. A copy counts as
+/// valid only when git, under Git's guard, finds it to be a repository of its own, so no
+/// caller ever acts on another repository.
+export tool Monorepo {
+    const MISSING = "missing"
+    const VALID = "valid"
+    const CORRUPT = "corrupt"
+    const AVAILABLE_REF = "refs/dracarys/available"
+
+    // The prefix of the copy in its work tree, the top of that work tree and the git
+    // directory, with the links resolved and "/" also on Windows.
+    const LAYOUT_QUERY = ["rev-parse", "--show-prefix", "--show-toplevel", "--absolute-git-dir"]
+
+    /// The local copy, inside the instance's data directory.
+    copy_dir(data_dir: string): string -> fs.join(data_dir, "monorepo")
+
+    /// The ref of the available version in the copy.
+    available_ref(): string -> AVAILABLE_REF
+
+    /// missing: the path does not exist. valid: a repository of its own, whose git directory
+    /// is its .git. corrupt: a file in its place, a directory without .git (an empty one
+    /// included), or a .git that does not make it a repository of its own: HEAD missing or a
+    /// broken .git, a .git file or link to another git directory, a copy that git sees inside
+    /// another work tree. Fails when git cannot run (timeout, missing executable): the copy
+    /// could not be inspected, and no caller should clone over it.
+    copy_state(path: string): string {
+        if (!fs.exists(path)) {
+            return MISSING
+        }
+
+        if (!dir.exists(path) || !fs.exists(fs.join(path, ".git"))) {
+            return CORRUPT
+        }
+
+        // Under Git's guard, a broken .git never leads git to a repository above the copy.
+        return self.repository_state(self.run_git(path, LAYOUT_QUERY))
+    }
+
+    /// valid or corrupt, from the result of the layout query run in a copy that has .git: git
+    /// that refuses the directory (exit > 0) makes it corrupt. Fails, classified, when git could
+    /// not run (a negative code of Shell).
+    repository_state(result: ShellResult): string {
+        if (result.exit_code < 0) {
+            fail(Git.failure_message("rev-parse", result))
+        }
+
+        var is_valid = result.exit_code == 0 && self.is_own_repository(result.stdout)
+
+        return if (is_valid) VALID else CORRUPT
+    }
+
+    /// The rule on the output of the layout query: the copy is the top of its work tree
+    /// (empty prefix) and the git directory is <top>/.git.
+    is_own_repository(stdout: string): bool {
+        var lines = stdout.split("\n").map((line) -> line.trim())
+
+        if (lines.size() < 3) {
+            return false
+        }
+
+        return lines[0].is_empty() && !lines[1].is_empty() && lines[2] == "${lines[1]}/.git"
+    }
+
+    /// The full SHA of refs/dracarys/available, or null when the copy is not valid or the ref
+    /// does not exist. A copy that is not valid is never read.
+    available_version(path: string): string ->
+        if (self.copy_state(path) == VALID) self.available_sha(path) else null
+
+    internal available_sha(path: string): string {
+        var args = ["rev-parse", "--verify", "--quiet", "${AVAILABLE_REF}^{commit}"]
+        var result = self.run_git(path, args)
+
+        if (result.exit_code == 0) {
+            return Git.verified_sha(result.stdout)
+        }
+
+        // --verify --quiet exits 1 without a message when the ref does not exist.
+        if (result.exit_code == 1 && result.stderr.trim().is_empty()) {
+            return null
+        }
+
+        fail(Git.failure_message("rev-parse", result))
+    }
+
+    internal run_git(path: string, args: string[]): ShellResult ->
+        Shell.try_run(Git.local_argv(args), Git.shell_options({dir: path}, path))
+}

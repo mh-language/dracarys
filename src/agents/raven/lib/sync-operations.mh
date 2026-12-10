@@ -1,0 +1,210 @@
+// The git operations of a sync attempt on the local copy of the monorepo (F04-E01).
+//
+// - The local copy is <DRACARYS_DATA_DIR>/monorepo, a clone of RAVEN_BRANCH. The available
+//   version is refs/dracarys/available in that copy, moved by git update-ref (atomic) only
+//   after a successful attempt. A failure never moves or deletes it, so the last valid
+//   version stays available.
+// - The limit of timeout_variable (RAVEN_ATTEMPT_TIMEOUT) applies per git command,
+//   because time.now() has one-second resolution: an attempt that resumes at the fetch
+//   and goes on to the pull runs two remote commands, each one limited.
+// - The token never passes through here. SyncConfig.credential is the NAME of the
+//   variable, which the Git credential helper reads in the environment of the git child
+//   (Shell keeps only that credential).
+// - A clone that fails on a directory that was absent or empty leaves nothing behind,
+//   because a timeout kills git with SIGKILL before git removes what it wrote. A corrupt
+//   copy (a non-empty directory without .git) is never deleted: git refuses the clone
+//   (GIT_PERMANENT) until someone removes it.
+// - Only the Raven's loop writes to the copy.
+import {Git, Repository} from "../../common/git.mh"
+import {Monorepo} from "../../common/monorepo.mh"
+import {SyncAttempt, SyncConfig} from "types.mh"
+
+/// The git operations of a sync attempt on the local copy: clone; or fetch and, only when
+/// the remote moved, pull --ff-only; then the publication of the available version.
+export tool SyncOperations {
+    // The values of SyncAttempt.operation.
+    const CLONE = "clone"
+    const FETCH = "fetch"
+    const PULL = "pull"
+
+    const PERMANENT = "GIT_PERMANENT"
+
+    // The failure of Git.sha for a ref that does not resolve.
+    const MISSING_REF = "git rev-parse failed (exit 1)"
+
+    /// The state of the copy at path: missing, valid or corrupt (Monorepo.copy_state).
+    copy_state(path: string): string -> Monorepo.copy_state(path)
+
+    /// The full SHA of refs/dracarys/available in the copy at path, or null.
+    available_version(path: string): string -> Monorepo.available_version(path)
+
+    /// The Repository of the copy, for the Git commands.
+    repository(config: SyncConfig): Repository -> {
+        dir: config.dir
+        credential: config.credential
+        timeout_variable: config.timeout_variable
+        timeout: config?.timeout ?? ""
+    }
+
+    /// The first operation of a run: fetch on a valid copy, clone otherwise. A corrupt
+    /// copy also goes to the clone, which git refuses on a non-empty directory, so the
+    /// Raven never deletes it.
+    first_operation(state: string): string -> if (state == "valid") FETCH else CLONE
+
+    /// One attempt, from operation to the end. It never throws: a failure comes back with
+    /// the operation where it happened.
+    attempt(config: SyncConfig, operation: string): SyncAttempt {
+        var repository = self.repository(config)
+
+        if (operation == CLONE) {
+            return self.attempt_clone(config, repository)
+        }
+
+        if (operation == FETCH) {
+            return self.attempt_fetch(config, repository)
+        }
+
+        if (operation == PULL) {
+            return self.attempt_pull(config, repository, [])
+        }
+
+        var error = "${PERMANENT}: unknown sync operation: ${operation}"
+
+        return self.failed_attempt(operation, [], error)
+    }
+
+    /// Whether the path is absent or an empty directory.
+    is_absent_or_empty(path: string): bool ->
+        !fs.exists(path) || (dir.exists(path) && dir.list(path).is_empty())
+
+    /// Removes what a failed clone left at path. Only called when the path was absent or
+    /// empty before the clone, so all it holds came from that clone; a directory that
+    /// existed stays, empty.
+    discard_partial_clone(path: string, existed: bool): bool {
+        if (!dir.exists(path)) {
+            return true
+        }
+
+        dir.clear(path)
+
+        if (!existed) {
+            dir.delete(path)
+        }
+
+        return true
+    }
+
+    internal attempt_clone(config: SyncConfig, repository: Repository): SyncAttempt {
+        try {
+            var cloned = self.clone(config, repository)
+
+            self.publish(repository, cloned)
+
+            return self.succeeded_attempt(CLONE, cloned, [CLONE])
+        } catch (e) {
+            return self.failed_attempt(CLONE, [CLONE], "${e}")
+        }
+    }
+
+    // Pulls only when the fetch brought a commit that HEAD does not have.
+    internal attempt_fetch(config: SyncConfig, repository: Repository): SyncAttempt {
+        try {
+            var remote = self.fetch(config, repository)
+            var local = Git.sha(repository, "HEAD")
+
+            if (local != remote) {
+                return self.attempt_pull(config, repository, [FETCH])
+            }
+
+            self.publish(repository, local)
+
+            return self.succeeded_attempt(FETCH, local, [FETCH])
+        } catch (e) {
+            return self.failed_attempt(FETCH, [FETCH], "${e}")
+        }
+    }
+
+    internal attempt_pull(config: SyncConfig, repository: Repository, earlier: string[]): SyncAttempt {
+        var operations = [...earlier, PULL]
+
+        try {
+            var pulled = self.pull(config, repository)
+
+            self.publish(repository, pulled)
+
+            return self.succeeded_attempt(PULL, pulled, operations)
+        } catch (e) {
+            return self.failed_attempt(PULL, operations, "${e}")
+        }
+    }
+
+    internal succeeded_attempt(operation: string, commit_sha: string, operations: string[]): SyncAttempt -> {
+        ok: true
+        operation: operation
+        commit_sha: commit_sha
+        error: ""
+        operations: operations
+    }
+
+    internal failed_attempt(operation: string, operations: string[], error: string): SyncAttempt -> {
+        ok: false
+        operation: operation
+        commit_sha: ""
+        error: error
+        operations: operations
+    }
+
+    // git clone --branch. A failure on a directory that was absent or empty removes what
+    // the clone left there.
+    internal clone(config: SyncConfig, repository: Repository): string {
+        var existed = fs.exists(config.dir)
+        var was_absent_or_empty = self.is_absent_or_empty(config.dir)
+
+        try {
+            return Git.clone(repository, config.url, config.branch)
+        } catch (e) {
+            if (was_absent_or_empty) {
+                self.discard_partial_clone(config.dir, existed)
+            }
+
+            fail("${e}")
+        }
+    }
+
+    // git fetch, then the SHA of origin/<branch>.
+    internal fetch(config: SyncConfig, repository: Repository): string {
+        Git.fetch(repository)
+
+        return self.remote_branch_sha(config, repository)
+    }
+
+    // git pull --ff-only must bring HEAD to origin/<branch>. A copy on another local
+    // branch does not get there, and fails.
+    internal pull(config: SyncConfig, repository: Repository): string {
+        var pulled = Git.pull(repository)
+        var remote = self.remote_branch_sha(config, repository)
+
+        if (pulled != remote) {
+            fail("${PERMANENT}: git pull did not bring the copy to origin/${config.branch}")
+        }
+
+        return pulled
+    }
+
+    // A branch missing on the remote (removed there, or a wrong RAVEN_BRANCH) is permanent.
+    internal remote_branch_sha(config: SyncConfig, repository: Repository): string {
+        try {
+            return Git.sha(repository, "refs/remotes/origin/${config.branch}")
+        } catch (e) {
+            if ("${e}".contains(MISSING_REF)) {
+                fail("${PERMANENT}: branch ${config.branch} not found on the remote after git fetch")
+            }
+
+            fail("${e}")
+        }
+    }
+
+    // Moves refs/dracarys/available to the commit, atomically (git update-ref).
+    internal publish(repository: Repository, sha: string): bool ->
+        Git.update_ref(repository, Monorepo.available_ref(), sha)
+}

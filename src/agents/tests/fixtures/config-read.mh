@@ -1,29 +1,33 @@
 // Fixture of the Config process test of masking. The test starts this run with
-// DRACARYS_INSTANCE_ID (text), DROGON_RAVEN_TOKEN and DROGON_GITHUB_TOKEN
-// (credentials) set to 5-character values, below the length of the runtime's
-// automatic masking rule. Config.require_valid reads the first two; Config.read
-// reads the third. Lines on stdout: "text: <value>" and "validated: <value>",
-// read again without sensitive, and "read: <value>", as Config.read returns it.
+// RAVEN_BRANCH (text), RAVEN_GITHUB_TOKEN and GITHUB_TOKEN (credentials) set to
+// 5-character values, below the length of the runtime's automatic masking rule.
+// Config.require_valid reads the first two, and Config.read reads the third.
 import {Config, Variable} from "../../common/config.mh"
 
 tool ConfigReadFixture {
-    validated(): Variable[] -> [Config.text("DRACARYS_INSTANCE_ID"), Config.credential("DROGON_RAVEN_TOKEN")]
+    /// The variables that Config.require_valid reads.
+    validated(): Variable[] ->
+        [Config.text("RAVEN_BRANCH"), Config.credential("RAVEN_GITHUB_TOKEN")]
 
-    read_only(): Variable[] -> [Config.credential("DROGON_GITHUB_TOKEN")]
+    /// The variable that only Config.read reads.
+    read_only(): Variable[] -> [Config.credential("GITHUB_TOKEN")]
 
-    // Without sensitive: a value comes out masked only when an earlier read marked it.
+    /// The value read without sensitive, which comes out masked only when an earlier read
+    /// marked it.
     plain(name: string): string -> env(name)
 }
 
-/// Validates and reads variables, and prints them as they come out in the log.
+/// Validates and reads variables, and prints them as they come out in the log:
+/// "text: <value>" and "validated: <value>", read again without sensitive, and
+/// "read: <value>", as Config.read returns it.
 workflow ConfigRead {
     step Validate {
         Config.require_valid(ConfigReadFixture.validated())
     }
 
     step Print {
-        log("text: ${ConfigReadFixture.plain("DRACARYS_INSTANCE_ID")}")
-        log("validated: ${ConfigReadFixture.plain("DROGON_RAVEN_TOKEN")}")
-        log("read: ${Config.read(ConfigReadFixture.read_only(), "DROGON_GITHUB_TOKEN")}")
+        log("text: ${ConfigReadFixture.plain("RAVEN_BRANCH")}")
+        log("validated: ${ConfigReadFixture.plain("RAVEN_GITHUB_TOKEN")}")
+        log("read: ${Config.read(ConfigReadFixture.read_only(), "GITHUB_TOKEN")}")
     }
 }
